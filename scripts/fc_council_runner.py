@@ -116,7 +116,8 @@ def audit_batch_distribution(npz_path: Path) -> Dict[str, Any]:
                 out["positive_outcome_row_share"] = round(float(np.mean(o_arr > 0)), 4)
 
             # Enrich with sibling metrics.json (effective per-subsystem gradient contribution) & manifest.json (lag/retention)
-            met_p = p.parent / "metrics.json"
+            iteration = training_iteration_dir(p)
+            met_p = iteration / "metrics.json"
             if met_p.is_file():
                 try:
                     met = json.loads(met_p.read_text(encoding="utf-8"))
@@ -125,11 +126,14 @@ def audit_batch_distribution(npz_path: Path) -> Dict[str, Any]:
                             out[mk] = met[mk]
                 except Exception:
                     pass
-            man_p = p.parent.parent / "manifest.json"
+            man_p = iteration.parent / "manifest.json"
             if man_p.is_file():
                 try:
                     man = json.loads(man_p.read_text(encoding="utf-8"))
                     hist = man.get("history") or []
+                    number = iteration.name.removeprefix("iter_")
+                    if number.isdecimal():
+                        hist = [h for h in hist if str(h.get("iteration")) == str(int(number))]
                     if hist:
                         ex = (hist[-1].get("telemetry") or {}).get("extra") or {}
                         for ek in (
@@ -146,6 +150,19 @@ def audit_batch_distribution(npz_path: Path) -> Dict[str, Any]:
             return out
     except Exception as exc:
         return {"ok": False, "error": f"{type(exc).__name__}:{exc}", "path": str(p)}
+
+
+def training_iteration_dir(batch: Path) -> Path:
+    """Resolve the original iteration of an archived learner batch, including numbered arms."""
+    if batch.parent.name == "audit":
+        matches = []
+        for iteration in batch.parent.parent.glob("rl_*/iter_*"):
+            number = iteration.name.removeprefix("iter_")
+            if number.isdecimal() and batch.name == f"{iteration.parent.name[3:]}{int(number)}.npz":
+                matches.append(iteration)
+        if len(matches) == 1:
+            return matches[0]
+    return batch.parent
 
 
 def find_latest_training_batch(runs_dir: Path) -> Optional[Path]:

@@ -662,14 +662,16 @@ def digest_subsystem_obs_action_scout(
         latest_batch = any_batches[0] if any_batches else None
 
     metrics_path: Optional[Path] = None
-    if latest_batch is not None and (latest_batch.parent / "metrics.json").is_file():
-        metrics_path = latest_batch.parent / "metrics.json"
+    iteration = council.training_iteration_dir(latest_batch) if latest_batch else None
+    if iteration is not None:
+        if (iteration / "metrics.json").is_file():
+            metrics_path = iteration / "metrics.json"
     else:
         m_cands = _find_latest_matching(runs_dir, ("online_rl/*/iter_*/metrics.json", "**/metrics.json"))
         metrics_path = m_cands[0] if m_cands else None
 
     # Track engine_sha256 & wave count across manifests
-    manifests = _find_latest_matching(runs_dir, ("online_rl/*/manifest.json",))
+    manifests = _find_latest_matching(runs_dir, ("online_rl/*/manifest.json", "v*_*/rl_*/manifest.json"))
     unique_shas: List[str] = []
     current_engine_sha = ""
     completed_wave_count = 0
@@ -679,7 +681,7 @@ def digest_subsystem_obs_action_scout(
             continue
         sha = str(m.get("engine_sha256") or "").strip()[:16]
         if sha:
-            if not current_engine_sha:
+            if (iteration is None and not current_engine_sha) or (iteration and mp.parent == iteration.parent):
                 current_engine_sha = sha
             if sha not in unique_shas:
                 unique_shas.append(sha)
@@ -775,6 +777,18 @@ def digest_subsystem_obs_action_scout(
                             if sid == common.SUB_CITY_PURCHASE:
                                 hold_rate = round(float(np.mean(chosen_verbs == VERB_PURCHASE_HOLD)), 4)
                                 sub_entry["hold_rate"] = hold_rate
+                                # Repeated prompts (including plot buys) can hide regular spending.
+                                if {"episode_id", "turn"} <= keys:
+                                    episode = z["episode_id"]
+                                    buys = idx_nt[np.isin(chosen_verbs, [13, 14])]
+                                    pairs = np.column_stack((episode[buys], z["turn"][buys]))
+                                    turns = np.unique(pairs, axis=0)
+                                    _, counts = np.unique(turns[:, 0], return_counts=True)
+                                    sub_entry.update(
+                                        episodes_total=int(np.unique(episode).size),
+                                        episodes_buy_unit_or_building=int(counts.size),
+                                        episodes_buy_on_multiple_turns=int(np.sum(counts >= 2)),
+                                    )
                                 if n_nt >= 5 and hold_rate > 0.90:
                                     flag = {
                                         "subsystem": sname,

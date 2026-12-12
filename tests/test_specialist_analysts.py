@@ -562,3 +562,37 @@ def test_bug69_specialist_digesters_exclude_h2h_and_separate_arms(tmp_path: Path
     assert d_ref["kd_integrity"]["pooled_kd"] == 0.5
 
 
+
+
+def test_scout_uses_matching_archived_iteration_and_engine(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    _, unrelated, _ = _write_sample_batch_and_metrics(runs)
+    arm = runs / "v13_trial" / "rl_awr"
+    batch = arm.parent / "audit" / "awr4.npz"
+    metrics = arm / "iter_0004" / "metrics.json"
+    batch.parent.mkdir(parents=True)
+    metrics.parent.mkdir(parents=True)
+    metrics.write_text(json.dumps({"mem_gru_grad_norm": 0.77}))
+    history = [{"iteration": i, "telemetry": {"extra": {"stale_chunks_dropped": i}}} for i in (4, 5)]
+    (arm / "manifest.json").write_text(json.dumps({"engine_sha256": "abcd", "history": history}))
+    np.savez(batch, decision_id=np.arange(5), sub_id=[3] * 5, episode_id=[1, 1, 1, 2, 3], turn=[10, 10, 20, 11, 12],
+             chosen_idx=[1, 1, 1, 0, 1], cand_mask=[[True, True]] * 5,
+             cand_verb=[[12, 13], [12, 14], [12, 13], [12, 13], [12, 15]])
+    os.utime(unrelated, (2000000000, 2000000000))
+    d = spec.digest_subsystem_obs_action_scout(tmp_path, runs)
+    assert d["sources"]["latest_batch_npz"] == str(batch)
+    assert d["sources"]["latest_metrics_json"] == str(metrics)
+    assert d["engine_tracking"]["current_engine_sha256"] == "abcd"
+    assert d["metrics_telemetry"]["mem_gru_grad_norm"] == 0.77
+    distribution = spec.council.audit_batch_distribution(batch)
+    assert distribution["mem_gru_grad_norm"] == 0.77
+    assert distribution["stale_chunks_dropped"] == 4
+    purchase = d["per_subsystem"]["SUB_CITY_PURCHASE"]
+    assert purchase["episodes_total"] == 3
+    assert purchase["episodes_buy_unit_or_building"] == 1
+    assert purchase["episodes_buy_on_multiple_turns"] == 1
+    metrics.unlink()
+    (arm / "manifest.json").unlink()
+    d = spec.digest_subsystem_obs_action_scout(tmp_path, runs)
+    assert d["sources"]["latest_metrics_json"] is None
+    assert not d["engine_tracking"]["current_engine_sha256"]
