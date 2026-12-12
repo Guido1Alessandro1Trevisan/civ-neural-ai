@@ -284,6 +284,17 @@ def summarize_antithetic_pair(rows: Sequence[Mapping[str, Any]]) -> Dict[str, An
     }
 
 
+ES_DIFFICULTIES = ("king", "emperor", "immortal", "deity")
+
+
+def es_difficulty(args: argparse.Namespace) -> str:
+    """Opponent difficulty for ES training openings (the neural seat always stays Prince)."""
+    d = str(getattr(args, "difficulty", "king") or "king").strip().lower()
+    if d not in ES_DIFFICULTIES:
+        raise ValueError(f"--difficulty must be one of {ES_DIFFICULTIES}, got {d!r}")
+    return d
+
+
 def pair_seed_start(args: argparse.Namespace, pair_idx: int) -> int:
     """First opening seed for one antithetic pair.
 
@@ -338,7 +349,7 @@ def _run_pair_on_vm(
         f"--checkpoint {rr}/weights/{plus_ckpt.name}",
         f"--champion {rr}/weights/{minus_ckpt.name}",
         f"--tag {args.tag}_p{pair_idx:02d}",
-        "--difficulties king",
+        f"--difficulties {es_difficulty(args)}",
         f"--maps {args.maps}",
         f"--seed-start {pair_seed_start(args, pair_idx)}",
         f"--global-seed-start {pair_seed_start(args, pair_idx)}",
@@ -583,6 +594,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--step-scale", type=float, default=0.22)
     ap.add_argument("--noise-seed-base", type=int, default=50001)
     ap.add_argument("--turns", type=int, default=330)
+    ap.add_argument("--difficulty", default="king", choices=ES_DIFFICULTIES,
+                    help="Opponent difficulty for training openings (neural seat stays Prince)")
     ap.add_argument("--vms", type=int, default=20)
     ap.add_argument("--fleet-offset", type=int, default=0)
     ap.add_argument("--workers-per-vm", type=int, default=96)

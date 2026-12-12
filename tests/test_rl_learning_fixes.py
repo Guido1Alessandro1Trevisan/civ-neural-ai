@@ -4091,3 +4091,55 @@ def test_gpu_learner_fail_closed_when_cuda_unavailable(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="CUDA required"):
         trainer.cmd_train(fake_args)
 
+
+def test_fleet_binary_upload_falls_back_to_writable_worker_dir(monkeypatch, tmp_path):
+    """Regression test for Bug #164: fallback to /home/guido/civ5-work/bin when /home/guido/civ is root-owned."""
+    import hashlib
+    import subprocess
+    import fc_eval_fleet
+
+    local_bin = tmp_path / "v15-jobs-avx2"
+    local_bin.write_bytes(b"fake-elf-binary")
+    expected_sha = hashlib.sha256(local_bin.read_bytes()).hexdigest()
+
+    cands = fc_eval_fleet._candidate_remote_binary_paths("/home/guido/civ/runs/bin/v15-jobs-avx2")
+    assert cands == [
+        "/home/guido/civ/runs/bin/v15-jobs-avx2",
+        "/home/guido/civ5-work/bin/v15-jobs-avx2",
+        "/tmp/fc_fleet_bin/v15-jobs-avx2",
+    ]
+
+    # 1) Upload falls back when primary mkdir fails with Permission denied
+    scp_targets = []
+
+    def fake_run(cmd, **kw):
+        remote_cmd = cmd[-1]
+        if "mkdir -p /home/guido/civ/runs/bin" in remote_cmd:
+            raise subprocess.CalledProcessError(1, cmd, stderr="mkdir: cannot create directory '/home/guido/civ/runs': Permission denied")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(fc_eval_fleet.subprocess, "run", fake_run)
+    monkeypatch.setattr(fc_eval_fleet, "_scp_to", lambda files, ip, dest, timeout=0: scp_targets.append(dest))
+
+    chosen = fc_eval_fleet._upload_verified_binary_with_fallback(
+        "10.0.0.1", "civ5-rl-big-w4", local_bin, cands, expected_sha, "missing"
+    )
+    assert chosen == "/home/guido/civ5-work/bin/v15-jobs-avx2"
+    assert len(scp_targets) == 1 and scp_targets[0].startswith("/home/guido/civ5-work/bin/v15-jobs-avx2.tmp.")
+
+    # 2) Subsequent probe finds the cached fallback binary immediately without re-uploading
+    def fake_probe_run(cmd, **kw):
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=f"FOUND /home/guido/civ5-work/bin/v15-jobs-avx2 {expected_sha}\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(fc_eval_fleet.subprocess, "run", fake_probe_run)
+    rc, matched, reason = fc_eval_fleet._probe_remote_binary(
+        "10.0.0.1", cands, expected_sha, connect_timeout=5, cmd_timeout=10.0
+    )
+    assert rc == 0 and matched == "/home/guido/civ5-work/bin/v15-jobs-avx2" and reason == "ok"
+
+

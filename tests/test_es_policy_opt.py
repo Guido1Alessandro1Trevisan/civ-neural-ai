@@ -146,3 +146,14 @@ def test_generation_stops_before_releasing_leases_on_cleanup_failure(tmp_path, m
         es.run_es_generation(args)
     assert stopped == vms
     assert released == vms[:1]
+
+
+def test_es_difficulty_defaults_to_king_and_rejects_unknown():
+    import argparse
+    import pytest
+    assert es.es_difficulty(argparse.Namespace()) == "king"
+    assert es.es_difficulty(argparse.Namespace(difficulty="Emperor")) == "emperor"
+    with pytest.raises(ValueError):
+        es.es_difficulty(argparse.Namespace(difficulty="settler"))
+    src = Path(es.__file__).read_text()
+    assert '"--difficulties king"' not in src and "--difficulties {es_difficulty(args)}" in src

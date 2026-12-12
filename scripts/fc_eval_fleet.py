@@ -804,6 +804,114 @@ def _remote_weight_names(checkpoint: str, champion: Optional[str]) -> Tuple[str,
     return checkpoint, champion
 
 
+def _candidate_remote_binary_paths(binary: str) -> List[str]:
+    """Ordered remote binary paths, falling back to writable worker dirs when requested parent is root-owned (Bug #164)."""
+    name = Path(binary).name
+    out: List[str] = [binary]
+    for fb in (f"/home/guido/civ5-work/bin/{name}", f"/tmp/fc_fleet_bin/{name}"):
+        if fb not in out:
+            out.append(fb)
+    return out
+
+
+def _probe_remote_binary(
+    ip: str,
+    candidates: Sequence[str],
+    expected_sha: str,
+    *,
+    connect_timeout: int,
+    cmd_timeout: float,
+) -> Tuple[int, Optional[str], str]:
+    """Check candidate remote paths in one SSH call; returns `(rc, matched_path, reason)`."""
+    checks = (
+        "found=0; "
+        + " ".join(
+            f"if [ -x {shlex.quote(p)} ]; then echo \"FOUND {p} $(sha256sum {shlex.quote(p)} | awk '{{print $1}}')\"; found=1; fi;"
+            for p in candidates
+        )
+        + " if [ $found -eq 0 ]; then echo NEED_BIN; fi"
+    )
+    chk = subprocess.run(
+        [*_ssh_base(ip, connect_timeout=connect_timeout), checks],
+        capture_output=True,
+        text=True,
+        timeout=cmd_timeout,
+    )
+    if chk.returncode != 0:
+        return chk.returncode, None, "ssh_error"
+    stale_shas: List[str] = []
+    for raw_line in chk.stdout.splitlines():
+        line = raw_line.strip()
+        if not line or line == "NEED_BIN":
+            continue
+        parts = line.split()
+        if len(parts) == 3 and parts[0] == "FOUND":
+            cand_path, rem_sha = parts[1], parts[2]
+        elif len(parts) == 1 and candidates:
+            cand_path, rem_sha = candidates[0], parts[0]
+        else:
+            continue
+        if not expected_sha or rem_sha == expected_sha:
+            return 0, cand_path, "ok"
+        stale_shas.append(f"{cand_path}:{rem_sha[:12]}")
+    if stale_shas:
+        return 0, None, f"stale sha ({', '.join(stale_shas)} != {expected_sha[:12]})"
+    return 0, None, "missing"
+
+
+def _upload_verified_binary_with_fallback(
+    ip: str,
+    name: str,
+    local_bin: Path,
+    candidates: Sequence[str],
+    expected_sha: str,
+    reason: str,
+) -> Optional[str]:
+    """Upload `local_bin` to the first writable remote candidate path (atomic install + sha verify)."""
+    last_exc: Optional[Exception] = None
+    for idx, cand in enumerate(candidates):
+        if idx == 0:
+            print(
+                f"[fleet] {name} uploading verified binary {local_bin.name} -> {cand} ({reason})...",
+                flush=True,
+            )
+        else:
+            print(
+                f"[fleet] {name} retrying binary upload to writable fallback {cand}...",
+                flush=True,
+            )
+        tmp_remote = f"{cand}.tmp.{os.getpid()}"
+        try:
+            subprocess.run(
+                [*_ssh_base(ip), f"mkdir -p {shlex.quote(str(Path(cand).parent))}"],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=SSH_PREP_TIMEOUT_SEC,
+            )
+            _scp_to([local_bin], ip, tmp_remote, timeout=SCP_TIMEOUT_SEC)
+            verify_cmd = f"chmod +x {shlex.quote(tmp_remote)}"
+            if expected_sha:
+                verify_cmd += f' && test "$(sha256sum {shlex.quote(tmp_remote)} | awk \'{{print $1}}\')" = {shlex.quote(expected_sha)}'
+            verify_cmd += f" && mv -f {shlex.quote(tmp_remote)} {shlex.quote(cand)}"
+            subprocess.run(
+                [*_ssh_base(ip), verify_cmd],
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=SSH_PREP_TIMEOUT_SEC,
+            )
+            return cand
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
+            last_exc = exc
+            stderr_snip = ""
+            if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+                stderr_snip = f" ({exc.stderr.strip()[:120]})"
+            print(f"[fleet] {name} upload to {cand} failed{stderr_snip}", flush=True)
+    print(f"[fleet] {name} binary upload failed on all candidate paths ({last_exc}); skipping VM.", flush=True)
+    return None
+
+
 def _start_and_prepare_vm(
     name: str,
     zone: str,
@@ -871,11 +979,12 @@ def _start_and_prepare_vm(
     ip = pre_ip
     machine_type = pre_machine_type
     effective_binary = binary
-    local_bin = REPO_ROOT / "runs" / "bin" / Path(binary).name
+    local_bin = Path(binary) if Path(binary).is_file() else (REPO_ROOT / "runs" / "bin" / Path(binary).name)
     expected_sha = ""
     if local_bin.is_file():
         import hashlib
         expected_sha = hashlib.sha256(local_bin.read_bytes()).hexdigest()
+    remote_bin_candidates = _candidate_remote_binary_paths(binary)
 
     ssh_ready = False
     while True:
@@ -915,15 +1024,13 @@ def _start_and_prepare_vm(
             remaining = boot_deadline - time.monotonic()
             if remaining <= 0.0:
                 break
-            chk_cmd = (
-                f"if [ -x {binary} ]; then sha256sum {binary} | awk '{{print $1}}'; else echo NEED_BIN; fi"
-            )
             try:
-                chk = subprocess.run(
-                    [*_ssh_base(ip, connect_timeout=min(15, max(1, int(remaining)))), chk_cmd],
-                    capture_output=True,
-                    text=True,
-                    timeout=min(SSH_PREP_TIMEOUT_SEC, max(1.0, remaining)),
+                chk_rc, matched_path, probe_reason = _probe_remote_binary(
+                    ip,
+                    remote_bin_candidates,
+                    expected_sha,
+                    connect_timeout=min(15, max(1, int(remaining))),
+                    cmd_timeout=min(SSH_PREP_TIMEOUT_SEC, max(1.0, remaining)),
                 )
             except subprocess.TimeoutExpired:
                 sleep_s = min(3.0, max(0.0, boot_deadline - time.monotonic()))
@@ -932,36 +1039,25 @@ def _start_and_prepare_vm(
                 time.sleep(sleep_s)
                 continue
 
-            rem_sha = chk.stdout.strip()
-            effective_binary = binary
-
-            if chk.returncode == 0 and rem_sha != "NEED_BIN" and (not expected_sha or rem_sha == expected_sha):
+            if chk_rc == 0 and matched_path is not None:
+                effective_binary = matched_path
                 ssh_ready = True
                 break
-            elif chk.returncode == 0 and local_bin.is_file():
-                reason = "missing" if rem_sha == "NEED_BIN" else f"stale sha ({rem_sha[:12]} != {expected_sha[:12]})"
-                print(
-                    f"[fleet] {name} uploading verified binary {local_bin.name} -> {effective_binary} ({reason})...",
-                    flush=True,
+            elif chk_rc == 0 and local_bin.is_file():
+                uploaded_path = _upload_verified_binary_with_fallback(
+                    ip,
+                    name,
+                    local_bin,
+                    remote_bin_candidates,
+                    expected_sha,
+                    probe_reason,
                 )
-                try:
-                    subprocess.run(
-                        [*_ssh_base(ip), f"mkdir -p {Path(effective_binary).parent}"],
-                        check=True,
-                        timeout=SSH_PREP_TIMEOUT_SEC,
-                    )
-                    _scp_to([local_bin], ip, effective_binary, timeout=SCP_TIMEOUT_SEC)
-                    subprocess.run(
-                        [*_ssh_base(ip), f"chmod +x {effective_binary}"],
-                        check=True,
-                        timeout=SSH_PREP_TIMEOUT_SEC,
-                    )
-                except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-                    print(f"[fleet] {name} binary upload failed ({exc}); skipping VM.", flush=True)
+                if uploaded_path is None:
                     return {"name": name, "zone": zone, "ip": ip, "usable": False}
+                effective_binary = uploaded_path
                 ssh_ready = True
                 break
-            elif chk.returncode == 0:
+            elif chk_rc == 0:
                 print(f"[fleet] {name} missing binary {effective_binary}; skipping.", flush=True)
                 return {"name": name, "zone": zone, "ip": ip, "usable": False}
 
