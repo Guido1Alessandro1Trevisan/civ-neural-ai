@@ -1109,6 +1109,46 @@ def capital_event_direction(row: Mapping[str, Any], seat: int) -> int:
     return 0
 
 
+def parse_war_trace(summary_csv: Union[Path, str], events_csv: Union[Path, str], step: int = 10) -> Dict[str, Any]:
+    """Compact all-major war trace for offline declaration-hazard audits (post-game analytics only).
+
+    Records, on a `step`-turn grid, each major's alive flag, military might, cities and land, plus every
+    major-vs-major declaration and peace event with its turn. Never fed to a policy or a live decision.
+    """
+    out: Dict[str, Any] = {"step": int(step), "grid": {}, "dows": [], "peaces": [], "grand": {}}
+    sp, ep = Path(summary_csv), Path(events_csv)
+    if not sp.is_file() or not ep.is_file():
+        return out
+    with open(sp, "r", encoding="utf-8", errors="replace") as fp:
+        for row in csv.DictReader(fp):
+            t = int(_fv(row, "turn", default=-1))
+            pid = int(_fv(row, "player", "seat", default=-1))
+            if t < 0 or pid < 0 or pid >= 8 or t % step != 0:
+                continue
+            out["grid"].setdefault(str(t), {})[str(pid)] = [
+                int(_fv(row, "alive")), int(_fv(row, "military_might")), int(_fv(row, "cities")), int(_fv(row, "land")),
+                int(_fv(row, "military_units")),
+            ]
+            gs = str(row.get("grand_strategy", "") or "").replace("AIGRANDSTRATEGY_", "")
+            if gs and gs != "-":
+                out["grand"].setdefault(str(pid), {})[str(t)] = gs
+    with open(ep, "r", encoding="utf-8", errors="replace") as fp:
+        for row in csv.DictReader(fp):
+            etype = str(row.get("type", "")).strip().lower()
+            if etype not in ("dow", "peace"):
+                continue
+            a_id = int(_fv(row, "a", default=-1))
+            b_id = int(_fv(row, "b", default=-1))
+            if not (0 <= a_id < 8 and 0 <= b_id < 8):
+                continue
+            t = int(_fv(row, "turn", default=-1))
+            if etype == "dow":
+                out["dows"].append([t, a_id, b_id, str(row.get("detail", ""))[:24]])
+            else:
+                out["peaces"].append([t, a_id, b_id])
+    return out
+
+
 def parse_events_csv(events_csv: Path, seat: int = 0) -> Dict[str, Any]:
     """Parse `events.csv` for official victory, DoWs, captures, capital loss, and `v25_3` X-Ray telemetry."""
     xray = parse_xray_events_csv(events_csv, seat=seat)
@@ -3010,6 +3050,7 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "seat_dows_initiated": int(e_info["xray"]["seat_dows_initiated"]),
             "seat_dows_received": e_info["xray"]["seat_dows_received"],
             "seat_dows_source": str(e_info["xray"]["seat_dows_source"]),
+            "war_trace": parse_war_trace(sum_csv, ev_csv),
             "xray_events_present": bool(e_info["xray"]["xray_events_present"]),
             "nc_turn": e_info["xray"]["nc_turn"],
             "edu_turn": e_info["xray"]["edu_turn"],
