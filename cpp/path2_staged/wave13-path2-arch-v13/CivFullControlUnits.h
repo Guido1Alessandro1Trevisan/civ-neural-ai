@@ -522,7 +522,9 @@ struct TurnThreatMap {
     std::vector<int>          dirtyAdjPlots;
     bool                      dirty;
 
-    TurnThreatMap() : dirty(true) {
+    TeamTypes                 observer;
+
+    TurnThreatMap() : dirty(true), observer(NO_TEAM) {
         unitEntries.reserve(32);
         cityEntries.reserve(8);
         dirtyThreatPlots.reserve(256);
@@ -587,7 +589,19 @@ struct TurnThreatMap {
         adjStr[ui] += addStr;
     }
 
+    // A visible attacker does not disclose terrain or cities at its destinations.
+    // Derive coastal access from known water only, even for a visible city.
+    static bool IsKnownCoastalCity(const CvPlot* plot, TeamTypes team) {
+        if (!IsPlotVisible(plot, team) || !plot->isCity()) return false;
+        for (int d = 0; d < static_cast<int>(NUM_DIRECTION_TYPES); ++d) {
+            const CvPlot* neighbor = plotDirection(plot->getX(), plot->getY(), static_cast<DirectionTypes>(d));
+            if (IsPlotRevealed(neighbor, team) && neighbor->isWater()) return true;
+        }
+        return false;
+    }
+
     void Rebuild(PlayerTypes ePlayer, TeamTypes eTeam) {
+        observer = eTeam;
         const int numPlots = GC.getMap().numPlots();
         if (static_cast<int>(threatR2.size()) != numPlots) {
             threatR2.assign(static_cast<size_t>(std::max(0, numPlots)), 0);
@@ -657,11 +671,11 @@ struct TurnThreatMap {
                 if ((!e.isEmbarked && (!bV26On || e.isCombat)) || (bV26On && e.isCombat && e.isEmbarked)) {
                     for (int d = 0; d < static_cast<int>(NUM_DIRECTION_TYPES); ++d) {
                         const CvPlot* pAdj = plotDirection(e.x, e.y, static_cast<DirectionTypes>(d));
-                        if (pAdj == NULL) continue;
+                        if (!IsPlotRevealed(pAdj, eTeam)) continue;
                         if (e.isEmbarked && pAdj->isWater()) continue;
                         if (!e.isEmbarked && e.range == 0) {
                             if (!e.isWater && pAdj->isWater()) continue;
-                            if (e.isWater && !pAdj->isWater() && !(pAdj->isCity() && pAdj->isCoastalLand())) continue;
+                            if (e.isWater && !pAdj->isWater() && !IsKnownCoastalCity(pAdj, observer)) continue;
                         }
                         AddAdj(pAdj->GetPlotIndex(), 1, e.isEmbarked ? std::max(1, (e.str1x * 5) / 10) : e.str1x);
                     }
@@ -676,14 +690,14 @@ struct TurnThreatMap {
                     for (int dx = -stampR; dx <= stampR; ++dx) {
                         for (int dy = -stampR; dy <= stampR; ++dy) {
                             const CvPlot* pT = plotXYWithRangeCheck(e.x, e.y, dx, dy, stampR);
-                            if (pT == NULL) continue;
+                            if (!IsPlotRevealed(pT, eTeam)) continue;
                             const int dist = plotDistance(e.x, e.y, pT->getX(), pT->getY());
                             if (dist <= 0 || dist > stampR) continue;
                             if (e.isEmbarked) {
                                 if (pT->isWater()) continue;
                             } else if (e.range == 0) {
                                 if (!e.isWater && pT->isWater()) continue;
-                                if (e.isWater && !pT->isWater() && !(pT->isCity() && pT->isCoastalLand())) continue;
+                                if (e.isWater && !pT->isWater() && !IsKnownCoastalCity(pT, observer)) continue;
                             }
                             const bool canReach = e.isEmbarked
                                 ? (dist <= 3)
@@ -721,7 +735,7 @@ struct TurnThreatMap {
                     for (int dx = -2; dx <= 2; ++dx) {
                         for (int dy = -2; dy <= 2; ++dy) {
                             const CvPlot* pT = plotXYWithRangeCheck(c.x, c.y, dx, dy, 2);
-                            if (pT == NULL) continue;
+                            if (!IsPlotRevealed(pT, eTeam)) continue;
                             const int dist = plotDistance(c.x, c.y, pT->getX(), pT->getY());
                             if (dist <= 0 || dist > 2) continue;
                             AddThreatR2(pT->GetPlotIndex(), c.threatVal);
@@ -736,7 +750,7 @@ struct TurnThreatMap {
     }
 
     void EnsureBuilt(PlayerTypes ePlayer, TeamTypes eTeam) {
-        if (dirty) {
+        if (dirty || observer != eTeam) {
             Rebuild(ePlayer, eTeam);
         }
     }
@@ -756,7 +770,7 @@ struct TurnThreatMap {
     }
 
     int EstimateThreat(const CvPlot* pPlot, int iRadius = 2) const {
-        if (pPlot == NULL) return 0;
+        if (observer == NO_TEAM || !IsPlotRevealed(pPlot, observer)) return 0;
         if (iRadius == 2) {
             const int idx = pPlot->GetPlotIndex();
             if (idx >= 0 && idx < static_cast<int>(threatR2.size())) {
@@ -779,7 +793,7 @@ struct TurnThreatMap {
                 if (pPlot->isWater()) continue;
             } else if (e.range == 0) {
                 if (!e.isWater && pPlot->isWater()) continue;
-                if (e.isWater && !pPlot->isWater() && !(pPlot->isCity() && pPlot->isCoastalLand())) continue;
+                if (e.isWater && !pPlot->isWater() && !IsKnownCoastalCity(pPlot, observer)) continue;
             }
             const int dist = plotDistance(cx, cy, e.x, e.y);
             if (dist <= 0 || dist > iRadius) continue;
@@ -808,7 +822,7 @@ struct TurnThreatMap {
     // to a water/embarkation tile up to iRadius (default 4) so fast Frigates/Caravels/Privateers
     // never read as hexThreat=0 on embarkation hexes!
     int EstimateNavalThreat(const CvPlot* pPlot, int iRadius = 4) const {
-        if (pPlot == NULL || !pPlot->isWater()) return 0;
+        if (observer == NO_TEAM || !IsPlotRevealed(pPlot, observer) || !pPlot->isWater()) return 0;
         const int cx = pPlot->getX();
         const int cy = pPlot->getY();
         int threat = 0;
@@ -3731,7 +3745,7 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                 }
             }
 
-            // Scan unimproved / pillaged owned plots + neutral road corridors + revealed Antiquity Sites (for Archaeologists!)
+            // Live ownership, build legality and work features require a visible destination.
             const int workRadius = (bSeaWorker || isArchaeologist) ? 10 : 6;
             struct WorkTarget {
                 CvPlot*    plot;
@@ -3746,7 +3760,7 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
             for (int dx = -workRadius; dx <= workRadius; ++dx) {
                 for (int dy = -workRadius; dy <= workRadius; ++dy) {
                     CvPlot* pLoop = plotXYWithRangeCheck(curX, curY, dx, dy, workRadius);
-                    if (pLoop == NULL || pLoop == pCurPlot || !pLoop->isRevealed(eTeam)) continue;
+                    if (pLoop == NULL || pLoop == pCurPlot || !pLoop->isVisible(eTeam)) continue;
                     const bool isOwnPlot = (pLoop->getOwner() == ePlayer);
                     const bool isNeutralPlot = !pLoop->isOwned();
                     if (!isOwnPlot && !isNeutralPlot && !isArchaeologist) continue;
@@ -3881,7 +3895,7 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                     for (int dx = -remoteRad; dx <= remoteRad; ++dx) {
                         for (int dy = -remoteRad; dy <= remoteRad; ++dy) {
                             CvPlot* pLoop = plotXYWithRangeCheck(pCity->getX(), pCity->getY(), dx, dy, remoteRad);
-                            if (pLoop == NULL || !pLoop->isRevealed(eTeam) || pLoop->getOwner() != ePlayer ||
+                            if (pLoop == NULL || !pLoop->isVisible(eTeam) || pLoop->getOwner() != ePlayer ||
                                 pLoop->isCity() || pLoop->isWater() || pLoop->isImpassable(eTeam)) {
                                 continue;
                             }
