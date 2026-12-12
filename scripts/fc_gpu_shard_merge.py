@@ -123,11 +123,59 @@ def permute_crn_scores_within_openings(
     }
 
 
+def rewrite_cf_score_from_official_outcome(src_npz: Path, dst_npz: Path) -> Dict[str, Any]:
+    """Replace cf_score with binary official_outcome (1.0 win, 0.0 loss) streaming without full RAM load."""
+    if src_npz.resolve() == dst_npz.resolve():
+        raise ValueError("rewrite requires a separate destination")
+    with np.load(src_npz, allow_pickle=False) as z:
+        if "official_outcome" not in z.files or "episode_id" not in z.files or "seed" not in z.files:
+            raise ValueError("missing official_outcome, episode_id, or seed")
+        oo = z["official_outcome"]
+        ids = z["episode_id"]
+        seeds = z["seed"]
+        if oo.ndim != 1 or not np.isfinite(oo).all():
+            raise ValueError("invalid official_outcome")
+        win_score = (oo > 0).astype(np.float32)
+        uniq, first = np.unique(ids, return_index=True)
+        ep_wins = win_score[first] > 0.5
+        ep_seeds = seeds[first]
+        n_mixed = sum(
+            1 for s in np.unique(ep_seeds)
+            if ep_wins[ep_seeds == s].any() and (~ep_wins[ep_seeds == s]).any()
+        )
+    dst_npz.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(src_npz) as src, zipfile.ZipFile(
+        dst_npz, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
+    ) as dst:
+        wrote_cf = False
+        for name in src.namelist():
+            key = name.removesuffix(".npy")
+            with dst.open(name, "w", force_zip64=True) as out:
+                if key == "cf_score":
+                    np.lib.format.write_array(out, win_score, allow_pickle=False)
+                    wrote_cf = True
+                else:
+                    with src.open(name) as inp:
+                        shutil.copyfileobj(inp, out, length=2**20)
+        if not wrote_cf:
+            with dst.open("cf_score.npy", "w", force_zip64=True) as out:
+                np.lib.format.write_array(out, win_score, allow_pickle=False)
+    return {
+        "score_source": "official_outcome",
+        "n_episodes": int(len(uniq)),
+        "n_wins": int(ep_wins.sum()),
+        "n_mixed_openings": int(n_mixed),
+        "out_path": str(dst_npz),
+    }
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Merge per-VM RL shards on GPU VM (85 GB RAM) + build permuted control")
     ap.add_argument("--shards-dir", required=True, help="Directory containing per-VM shard_*.npz files")
     ap.add_argument("--out-real", required=True, help="Output merged real batch .npz")
     ap.add_argument("--out-perm", default="", help="Optional output within-opening permuted-score control .npz")
+    ap.add_argument("--score-source", choices=("cf_score", "official_outcome"), default="cf_score",
+                    help="Score column placed in cf_score before optional within-opening permutation")
     ap.add_argument("--max-decisions", type=int, default=0, help="0 = keep all complete episodes")
     ap.add_argument("--perm-seed", type=int, default=20261212)
     args = ap.parse_args(argv)
@@ -141,13 +189,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if any(t.get("cp_leak") != 0 for t in telemetry):
         raise ValueError("missing or nonzero actor leak count")
     out_real = Path(args.out_real)
+    raw_merged = out_real.with_suffix(".raw.npz") if args.score_source == "official_outcome" else out_real
     merge_meta = fc_online_rl.merge_and_validate_npz_shards(
         shards,
-        out_real,
+        raw_merged,
         observed_cp_leak=sum(t["cp_leak"] for t in telemetry),
         max_decisions=int(args.max_decisions),
     )
-    res: Dict[str, Any] = {"merge_meta": merge_meta, "n_shards": len(shards)}
+    res: Dict[str, Any] = {"merge_meta": merge_meta, "n_shards": len(shards), "score_source": args.score_source}
+    if args.score_source == "official_outcome":
+        res["outcome_rewrite_meta"] = rewrite_cf_score_from_official_outcome(raw_merged, out_real)
+        raw_merged.unlink(missing_ok=True)
     if args.out_perm:
         res["perm_meta"] = permute_crn_scores_within_openings(
             out_real, Path(args.out_perm), seed=int(args.perm_seed)

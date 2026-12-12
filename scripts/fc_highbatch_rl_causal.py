@@ -209,24 +209,28 @@ def train_arm_on_gpu(
     out_dir: Path,
     args: argparse.Namespace,
 ) -> Path:
-    """Merge shards directly on the 85 GB Spot A100 VM and train 1-epoch critic-free CRN-GRPO AWR."""
-    arm_dir = out_dir / f"gpu_{arm}"
+    """Merge shards directly on the 85 GB Spot A100 VM and train 1-epoch critic-free CRN-GRPO."""
+    arm_prefix = getattr(args, "arm_prefix", "gpu")
+    loss_name = getattr(args, "loss", "awr")
+    score_source = getattr(args, "score_source", "cf_score")
+    ema_kl_coef = float(getattr(args, "ema_kl_coef", 0.20))
+    arm_dir = out_dir / f"{arm_prefix}_{arm}"
     (arm_dir / "iter_0001").mkdir(parents=True, exist_ok=True)
     cfg = fc_online_rl.OnlineRLConfig(
-        lineage_id=f"hbrl_{args.tag}_{arm}",
+        lineage_id=f"hbrl_{args.tag}_{arm_prefix}_{arm}",
         work_dir=arm_dir,
         init_cvfc=str(base_ckpt),
-        loss="awr",
+        loss=loss_name,
         crn_grpo_weight=1.0,
         vf_coef=0.0,
         actor_mode="batch",
         dry_run=False,
         lr=float(args.lr),
-        epochs=1,
+        epochs=int(getattr(args, "epochs", 1)),
         anchor_mode="dual_anchor",
         dual_anchor_sub12_coef=0.40,
         dual_anchor_sub1_peace_coef=0.10,
-        ema_kl_coef=0.20,
+        ema_kl_coef=ema_kl_coef,
         max_sub_kl_stop=0.15,
         cap_risk_aux_coef=0.0,
         bptt_len=1,
@@ -239,18 +243,18 @@ def train_arm_on_gpu(
     student_out = arm_dir / f"student_{arm}.cvfc"
     remote_dir = None
     try:
-        lineage.fleet.acquire_and_start_gpu(fc_online_rl.parse_gpu_vm_spec(gpu_vm_name), note=f"hb-rl:{arm}")
+        lineage.fleet.acquire_and_start_gpu(fc_online_rl.parse_gpu_vm_spec(gpu_vm_name), note=f"hb-rl:{arm_prefix}_{arm}")
         gpu_info = lineage.fleet.active_gpu_vm
         ip = gpu_info["ip"]
         lineage._sync_gpu_code_once(ip, gpu_vm_name)
-        remote_dir = f"/tmp/fc_hbrl/{arm}_{time.time_ns()}"
+        remote_dir = f"/tmp/fc_hbrl/{arm_prefix}_{arm}_{time.time_ns()}"
         subprocess.run(
             [*fc_eval_fleet._ssh_base(ip, connect_timeout=20), f"mkdir -p {remote_dir}/shards"],
             check=True,
         )
         # Upload compressed per-VM shards + merger script directly to 85 GB A100 VM
         fc_eval_fleet._scp_to([f for p in train_shards for f in (p, p.with_suffix(".json"))], ip, f"{remote_dir}/shards", timeout=300.0)
-        fc_eval_fleet._scp_to([REPO_ROOT / "scripts" / "fc_gpu_shard_merge.py", REPO_ROOT / "scripts" / "fc_online_rl.py", REPO_ROOT / "scripts" / "fc_lab_coord.py"], ip, f"{cfg.remote_repo_dir}/scripts")
+        fc_eval_fleet._scp_to([REPO_ROOT / "scripts" / "fc_gpu_shard_merge.py", REPO_ROOT / "scripts" / "fc_online_rl.py", REPO_ROOT / "scripts" / "fc_lab_coord.py", REPO_ROOT / "scripts" / "fc_real_bnw_rl.py"], ip, f"{cfg.remote_repo_dir}/scripts")
 
         # Merge ON THE 85 GB A100 VM (zero 15 GB controller RAM usage!)
         gpu_python = lineage._resolve_gpu_python_once(ip, gpu_vm_name)
@@ -258,6 +262,7 @@ def train_arm_on_gpu(
             f"cd {shlex.quote(cfg.remote_repo_dir)} && "
             f"PYTHONPATH=src:scripts {shlex.quote(gpu_python)} scripts/fc_gpu_shard_merge.py "
             f"--shards-dir {remote_dir}/shards "
+            f"--score-source {shlex.quote(score_source)} "
             f"--out-real {remote_dir}/real.npz "
             + (f"--out-perm {remote_dir}/perm.npz --perm-seed 20261212" if arm == "perm" else "")
         )
@@ -281,8 +286,8 @@ def train_arm_on_gpu(
         student, metrics = lineage._run_gpu_train_step_once(1, base_ckpt, base_ckpt, student_out, tel, cfg)
         if student != student_out or not student_out.is_file():
             raise RuntimeError("missing student output")
-        (arm_dir / "train_metrics.json").write_text(json.dumps({"ok": True, "metrics": vars(metrics)}, indent=2, default=str))
-        print(f"[hb-rl:{arm}] GPU train complete -> {student_out}", flush=True)
+        (arm_dir / "train_metrics.json").write_text(json.dumps({"ok": True, "loss": loss_name, "score_source": score_source, "metrics": vars(metrics)}, indent=2, default=str))
+        print(f"[hb-rl:{arm_prefix}_{arm}] GPU train complete -> {student_out}", flush=True)
     finally:
         try:
             if remote_dir:
@@ -309,6 +314,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--fleet-offset", type=int, default=0)
     ap.add_argument("--workers-per-vm", type=int, default=96)
     ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--shards-dir", default="", help="Optional existing zero-leak shards directory to reuse (zero CPU cost)")
+    ap.add_argument("--loss", choices=("awr", "cispo", "ppo"), default="awr")
+    ap.add_argument("--score-source", choices=("cf_score", "official_outcome"), default="cf_score")
+    ap.add_argument("--ema-kl-coef", type=float, default=0.20)
+    ap.add_argument("--epochs", type=int, default=1)
+    ap.add_argument("--arm-prefix", default="gpu")
     ap.add_argument("--tag", default="hbrl_1007")
     ap.add_argument("--collect-only", action="store_true")
     args = ap.parse_args(argv)
@@ -316,9 +327,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.group_k != 4 or args.games_per_vm % 4 or not 0 < args.holdout_shards < args.n_shards:
         ap.error("require complete K=4 groups and disjoint training/holdout shards")
     out_dir = Path(args.out_dir).resolve()
-    shards_dir = out_dir / "shards"
-    shards = collect_shards(args, shards_dir)
-    print(f"[hb-rl] Collected {len(shards)} zero-leak shards into {shards_dir}", flush=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if args.shards_dir:
+        shards_dir = Path(args.shards_dir).resolve()
+        shards = sorted(shards_dir.glob("shard_*.npz"))
+        if len(shards) != int(args.n_shards):
+            raise RuntimeError(f"Expected {args.n_shards} existing shards in {shards_dir}, found {len(shards)}")
+        for sp in shards:
+            meta = json.loads(sp.with_suffix(".json").read_text(encoding="utf-8"))
+            validate_actor_telemetry(meta, int(args.games_per_vm))
+        print(f"[hb-rl] Reusing {len(shards)} verified zero-leak shards from {shards_dir} (zero CPU cost)", flush=True)
+    else:
+        shards_dir = out_dir / "shards"
+        shards = collect_shards(args, shards_dir)
+        print(f"[hb-rl] Collected {len(shards)} zero-leak shards into {shards_dir}", flush=True)
     seen = set()
     for path in shards:
         with np.load(path, allow_pickle=False) as z:

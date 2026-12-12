@@ -60,6 +60,45 @@ def compute_stratified_opening_margins(
     return out
 
 
+def select_episode_indices(
+    e_mask: np.ndarray,
+    turns: np.ndarray,
+    subs: np.ndarray,
+    multi: np.ndarray,
+    *,
+    mode: str = "early_first16",
+) -> List[np.ndarray]:
+    """Select holdout decision indices within one episode.
+
+    - `early_first16`: legacy pred_0103 selection (first 16 nontrivial rows <T180 for SUB 1/3/11).
+    - `spread_t0_240`: turn-spread selection across T0..240 in 30-turn bins (up to 3 rows per
+      (30-turn bin, sub) across SUB 0,1,2,3,9,11,12,14) to prevent T0..30 early-turn crowding.
+    """
+    chosen: List[np.ndarray] = []
+    if mode == "early_first16":
+        for h in (1, 3, 11):
+            sel = np.flatnonzero(e_mask & (turns < 180) & (subs == h) & multi)[:16]
+            if len(sel):
+                chosen.append(sel)
+        return chosen
+    if mode == "spread_t0_240":
+        base_m = e_mask & (turns < 240) & multi
+        for h in (0, 1, 2, 3, 9, 11, 12, 14):
+            hm = base_m & (subs == h)
+            if not hm.any():
+                continue
+            for tb in range(8):
+                lo, hi = tb * 30, (tb + 1) * 30
+                sel = np.flatnonzero(hm & (turns >= lo) & (turns < hi))
+                if len(sel) > 3:
+                    pick = np.linspace(0, len(sel) - 1, 3, dtype=np.int64)
+                    sel = sel[pick]
+                if len(sel):
+                    chosen.append(sel)
+        return chosen
+    raise ValueError(f"Unknown selection mode: {mode}")
+
+
 def main():
     import torch
     from civ_ai.civ5.models.pure_civformer import load_cvfc_binary
@@ -68,6 +107,10 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out-dir", default="runs/arb1007_hbrl")
     ap.add_argument("--base-checkpoint", default="runs/arb990/train/bc.cvfc")
+    ap.add_argument("--real-checkpoint", default="")
+    ap.add_argument("--perm-checkpoint", default="")
+    ap.add_argument("--selection-mode", choices=("early_first16", "spread_t0_240"), default="early_first16")
+    ap.add_argument("--save-name", default="causal_eval.json")
     args = ap.parse_args()
     torch.set_num_threads(min(4, torch.get_num_threads()))
     root = Path(args.out_dir)
@@ -79,20 +122,22 @@ def main():
         with np.load(sp, allow_pickle=False) as z:
             train_seeds.update(map(int, np.unique(z["seed"])))
     seen = set()
+    real_ckpt = args.real_checkpoint or str(root / "gpu_real" / "student_real.cvfc")
+    perm_ckpt = args.perm_checkpoint or str(root / "gpu_perm" / "student_perm.cvfc")
     nets = [
         load_cvfc_binary(args.base_checkpoint).eval(),
-        load_cvfc_binary(str(root / "gpu_real" / "student_real.cvfc")).eval(),
-        load_cvfc_binary(str(root / "gpu_perm" / "student_perm.cvfc")).eval(),
+        load_cvfc_binary(real_ckpt).eval(),
+        load_cvfc_binary(perm_ckpt).eval(),
     ]
     names = ["bc", "real", "perm"]
 
-    # Collect up to 48 nontrivial SUB 1/3/11 decisions per held-out episode (turn < 180)
     per_ep_diffs = {}
     per_ep_strata = {}
     ep_meta = {}
     kl_vals = {n: [] for n in names}
     flips_vs_bc = {n: [] for n in names}
     flips_real_vs_perm = []
+    turn_samples = []
     total_rows = 0
 
     for sp in holdout_shards:
@@ -116,14 +161,12 @@ def main():
                 if not (np.all(seeds[e_mask] == seeds[idx0]) and np.all(wins[e_mask] == wins[idx0])):
                     raise ValueError("inconsistent episode labels")
                 ep_meta[ep_key] = {"seed": int(seeds[idx0]), "win": bool(wins[idx0])}
-                for h in (1, 3, 11):
-                    sel = np.flatnonzero(e_mask & (t < 180) & (sub == h) & multi)[:16]
-                    if len(sel):
-                        chosen_indices.append(sel)
+                chosen_indices.extend(select_episode_indices(e_mask, t, sub, multi, mode=args.selection_mode))
             if not chosen_indices:
                 continue
-            idx = np.sort(np.concatenate(chosen_indices))
+            idx = np.sort(np.unique(np.concatenate(chosen_indices)))
             total_rows += len(idx)
+            turn_samples.append(t[idx].astype(np.int32))
 
             d = {k: z[k][idx] for k in (
                 "world_feat", "world_mask", "world_type", "world_hex_qr", "world_rel_packed",
@@ -214,8 +257,17 @@ def main():
         boots_s = [float(np.mean(ds_arr[rng_s.integers(0, len(ds_arr), size=len(ds_arr))])) for _ in range(4000)]
         ci90_strat = np.percentile(boots_s, [5, 95]).tolist()
 
+    all_t = np.concatenate(turn_samples) if turn_samples else np.empty((0,), dtype=np.int32)
     out = {
+        "selection_mode": args.selection_mode,
+        "real_checkpoint": real_ckpt,
+        "perm_checkpoint": perm_ckpt,
         "n_rows": int(total_rows),
+        "turn_quantiles": (
+            {f"p{q}": int(np.percentile(all_t, q)) for q in (10, 25, 50, 75, 90)}
+            if len(all_t)
+            else {}
+        ),
         "n_episodes": len(per_ep_diffs),
         "n_openings_total": len(groups),
         "n_mixed_openings": len(D),
@@ -235,7 +287,7 @@ def main():
         "greedy_flip_vs_bc": {n: round(float(np.mean(flips_vs_bc[n])), 4) for n in names},
         "greedy_real_vs_perm": round(float(np.mean(flips_real_vs_perm)), 4),
     }
-    (root / "causal_eval.json").write_text(json.dumps(out, indent=2) + "\n")
+    (root / args.save_name).write_text(json.dumps(out, indent=2) + "\n")
     print(json.dumps(out, indent=2))
 
 

@@ -4280,17 +4280,23 @@ def resolve_plan_regime_soft_targets(
       - G0 {0,2}  (`EARLY_EXPANSION`):       `(wf0[:, 0] <= 80/330) & peaceful & solvent`,      wt 1.0
       - G1 {1,3,4}(`PEACEFUL_MACRO`):        residual peaceful solvent mid-game,                wt 1.0
     """
-    wf = _to_numpy_array(world_feat, dtype=np.float32)
-    if wf.ndim == 3:
-        if wf.shape[1] < 1 or wf.shape[2] <= _EMP_EF_IS_UNHAPPY:
-            raise ValueError(f"Expected world_feat [N, L>=1, D>={_EMP_EF_IS_UNHAPPY + 1}], got {wf.shape}")
-        wf0 = wf[:, 0, :]
-    elif wf.ndim == 2:
-        if wf.shape[1] <= _EMP_EF_IS_UNHAPPY:
-            raise ValueError(f"Expected world_feat_emp [N, D>={_EMP_EF_IS_UNHAPPY + 1}], got {wf.shape}")
-        wf0 = wf
+    raw_arr = world_feat
+    if hasattr(raw_arr, "ndim") and int(raw_arr.ndim) == 3:
+        if int(raw_arr.shape[1]) < 1 or int(raw_arr.shape[2]) <= _EMP_EF_IS_UNHAPPY:
+            raise ValueError(f"Expected world_feat [N, L>=1, D>={_EMP_EF_IS_UNHAPPY + 1}], got {tuple(raw_arr.shape)}")
+        wf0 = _to_numpy_array(raw_arr[:, 0, :], dtype=np.float32)
     else:
-        raise ValueError(f"Expected 2D or 3D world_feat, got shape {wf.shape}")
+        wf = _to_numpy_array(raw_arr, dtype=np.float32)
+        if wf.ndim == 3:
+            if wf.shape[1] < 1 or wf.shape[2] <= _EMP_EF_IS_UNHAPPY:
+                raise ValueError(f"Expected world_feat [N, L>=1, D>={_EMP_EF_IS_UNHAPPY + 1}], got {wf.shape}")
+            wf0 = wf[:, 0, :]
+        elif wf.ndim == 2:
+            if wf.shape[1] <= _EMP_EF_IS_UNHAPPY:
+                raise ValueError(f"Expected world_feat_emp [N, D>={_EMP_EF_IS_UNHAPPY + 1}], got {wf.shape}")
+            wf0 = wf
+        else:
+            raise ValueError(f"Expected 2D or 3D world_feat, got shape {wf.shape}")
 
     n = int(wf0.shape[0])
     gold = np.expm1(np.maximum(wf0[:, _EMP_EF_GOLD_LOG], 0.0) * 8.0)
@@ -4353,8 +4359,9 @@ def resolve_plan_regime_targets_from_batch(
         cap_risk_targets = resolve_cap_risk_targets_from_batch(data, horizon=20)
     cl = cap_risk_targets[0] if cap_risk_targets is not None else None
     cv = cap_risk_targets[1] if cap_risk_targets is not None else None
+    wf_src = data["world_feat_emp"] if "world_feat_emp" in data else data["world_feat"]
     return resolve_plan_regime_soft_targets(
-        data["world_feat"],
+        wf_src,
         cap_risk_label=cl,
         cap_risk_valid=cv,
         force_space_closing=False,
@@ -5161,19 +5168,35 @@ def _join_rl_shards(shards: List[Dict[str, np.ndarray]]) -> Dict[str, np.ndarray
             for k, parts in arrays.items() if sum(map(len, parts)) == rows}
 
 
-class _HostRelations:
-    """Stage only requested packed rows when the full relation table cannot fit."""
-    def __init__(self, packed, device):
-        self.packed = packed
+class _HostTensor:
+    """Stage an oversized host tensor by minibatch to prevent GPU VRAM OOM."""
+    def __init__(self, tensor, device, dtype=None):
+        self.tensor = tensor
         self.device = device
+        self.dtype = dtype if dtype is not None else tensor.dtype
+        self.shape = tensor.shape
+        self.ndim = tensor.ndim
+        self.nbytes = tensor.nbytes
 
-    def __getitem__(self, idx):
-        if not isinstance(idx, slice):
-            idx = idx.cpu()
-        return self.packed[idx].to(self.device)
+    def _cpu_key(self, key):
+        if isinstance(key, tuple):
+            return tuple(k.cpu() if hasattr(k, "cpu") else k for k in key)
+        return key.cpu() if hasattr(key, "cpu") else key
+
+    def __getitem__(self, key):
+        out = self.tensor[self._cpu_key(key)]
+        return out.to(self.device, dtype=self.dtype)
 
     def index_select(self, dim, idx):
-        return self.packed.index_select(dim, idx.cpu()).to(self.device)
+        out = self.tensor.index_select(dim, idx.cpu() if hasattr(idx, "cpu") else idx)
+        return out.to(self.device, dtype=self.dtype)
+
+
+class _HostRelations(_HostTensor):
+    """Stage only requested packed rows when the full relation table cannot fit."""
+    def __init__(self, packed, device):
+        super().__init__(packed, device, dtype=packed.dtype)
+        self.packed = packed
 
 
 def cmd_train(args: argparse.Namespace) -> int:
@@ -5357,35 +5380,46 @@ def cmd_train(args: argparse.Namespace) -> int:
     del raw_shards
     N = int(data["sub_id"].shape[0])
     feat_dt = torch.bfloat16 if use_bf16 else torch.float32
+    emp_wf0_np = np.ascontiguousarray(data["world_feat"][:, 0, :])
+    data["world_feat_emp"] = emp_wf0_np
 
-    wf = torch.from_numpy(data["world_feat"]).to(dev, dtype=feat_dt)
-    wt = torch.from_numpy(data["world_type"].astype(np.uint8, copy=False)).to(dev)
-    wm = torch.from_numpy(data["world_mask"].astype(np.bool_, copy=False)).to(dev)
-    wqr = torch.from_numpy(data["world_hex_qr"].astype(np.int16, copy=False)).to(dev)
-    packed = torch.from_numpy(data["world_rel_packed"].astype(np.uint8, copy=False))
+    wf_cpu = torch.from_numpy(data.pop("world_feat"))
+    if dev.type == "cuda" and wf_cpu.nbytes > torch.cuda.mem_get_info(dev)[0] // 3:
+        print(f"[bnw-rl-train] staging {wf_cpu.nbytes} bytes of world_feat by minibatch", flush=True)
+        wf = _HostTensor(wf_cpu, dev, dtype=feat_dt)
+    else:
+        wf = wf_cpu.to(dev, dtype=feat_dt)
+        del wf_cpu
+    wt = torch.from_numpy(data.pop("world_type").astype(np.uint8, copy=False)).to(dev)
+    wm = torch.from_numpy(data.pop("world_mask").astype(np.bool_, copy=False)).to(dev)
+    wqr = torch.from_numpy(data.pop("world_hex_qr").astype(np.int16, copy=False)).to(dev)
+    packed = torch.from_numpy(data.pop("world_rel_packed").astype(np.uint8, copy=False))
     # At 2.1M decisions the packed relations alone take 18 GiB. Allow for
     # candidates, anchors and training activations on a 40 GiB A100.
-    if dev.type == "cuda" and packed.nbytes > torch.cuda.mem_get_info(dev)[0] // 2:
+    if dev.type == "cuda" and packed.nbytes > torch.cuda.mem_get_info(dev)[0] // 3:
         print(f"[bnw-rl-train] staging {packed.nbytes} bytes of relations by minibatch", flush=True)
         wrel_p = _HostRelations(packed, dev)
     else:
         wrel_p = packed.to(dev)
+        del packed
     l_world_stored = int(wf.shape[1])
     world_len_t: Optional[torch.Tensor] = (
         torch.from_numpy(data["world_len"].astype(np.int16, copy=False)).to(dev)
         if "world_len" in data
         else None
     )
-    mp = torch.from_numpy(data["mem_prev"].astype(np.float32, copy=False)).to(dev, dtype=feat_dt)
-    af = torch.from_numpy(data["act_feat"].astype(np.float32, copy=False)).to(dev, dtype=feat_dt)
-    aqr = torch.from_numpy(data["act_qr"].astype(np.int16, copy=False)).to(dev)
+    mp = torch.from_numpy(data.pop("mem_prev")).to(dev, dtype=feat_dt)
+    af = torch.from_numpy(data.pop("act_feat")).to(dev, dtype=feat_dt)
+    aqr = torch.from_numpy(data.pop("act_qr").astype(np.int16, copy=False)).to(dev)
     sid = torch.from_numpy(data["sub_id"].astype(np.uint8, copy=False)).to(dev)
-    cf = torch.from_numpy(data["cand_feat"].astype(np.float32, copy=False)).to(dev, dtype=feat_dt)
-    cv = torch.from_numpy(data["cand_verb"].astype(np.uint8, copy=False)).to(dev)
-    cp = torch.from_numpy(data["cand_ptr"].astype(np.int16, copy=False)).to(dev)
-    cr = torch.from_numpy(data["cand_rel_qr"].astype(np.int16, copy=False)).to(dev)
-    cm = torch.from_numpy(data["cand_mask"].astype(np.bool_, copy=False)).to(dev)
+    cf = torch.from_numpy(data.pop("cand_feat")).to(dev, dtype=feat_dt)
+    cv = torch.from_numpy(data.pop("cand_verb").astype(np.uint8, copy=False)).to(dev)
+    cp = torch.from_numpy(data.pop("cand_ptr").astype(np.int16, copy=False)).to(dev)
+    cr = torch.from_numpy(data.pop("cand_rel_qr").astype(np.int16, copy=False)).to(dev)
+    cm = torch.from_numpy(data.pop("cand_mask").astype(np.bool_, copy=False)).to(dev)
     act = torch.from_numpy(data["chosen_idx"].astype(np.int64, copy=False)).to(dev)
+    import gc
+    gc.collect()
     mc_returns_t = torch.from_numpy(data["returns"].astype(np.float32, copy=False)).to(dev)
     ret = mc_returns_t
     diff_id = (
@@ -5834,7 +5868,7 @@ def cmd_train(args: argparse.Namespace) -> int:
                 smdp_dones,
                 smdp_ep_ids,
                 plan_probs=batch_plan_probs_np,
-                world_feat_emp=data["world_feat"][:, 0, :],
+                world_feat_emp=emp_wf0_np,
                 commit_interval=plan_commit_interval,
                 gamma=gamma_turn_eff,
                 lam_opt=plan_smdp_lambda,

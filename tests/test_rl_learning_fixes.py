@@ -4016,3 +4016,47 @@ def test_merged_rl_batch_no_copy_and_exact_relation_staging():
     for width in (64, 96, 128, 192):
         unpack = trainer._unpack_rel_2bit_varlen_gpu
         assert torch.equal(unpack(staged[idx], 192, width), unpack(packed[idx], 192, width))
+
+
+def test_host_tensor_and_plan_regime_zero_full_world_cast():
+    """Bug #153 regression: _HostTensor matches dense indexing and plan targets slice token 0 first."""
+    import fc_real_bnw_rl as trainer
+    import torch
+    import numpy as np
+
+    rng = np.random.default_rng(153)
+    wf_np = rng.normal(size=(8, 192, 24)).astype(np.float16)
+    wf_t = torch.from_numpy(wf_np)
+    ht = trainer._HostTensor(wf_t, torch.device("cpu"), dtype=torch.bfloat16)
+    idx = torch.tensor([5, 1, 7, 1])
+    assert ht.shape == wf_t.shape
+    assert ht.nbytes == wf_t.nbytes
+    assert torch.equal(ht[1:5, :64], wf_t[1:5, :64].to(torch.bfloat16))
+    assert torch.equal(ht[idx, :96], wf_t[idx, :96].to(torch.bfloat16))
+    assert torch.equal(ht[idx, 0, :], wf_t[idx, 0, :].to(torch.bfloat16))
+    assert torch.equal(ht.index_select(0, idx), wf_t[idx].to(torch.bfloat16))
+
+    # Plan regime soft targets must slice [:, 0, :] BEFORE converting to float32 (no 38 GiB full cast)
+    class _SpyWorldFeat:
+        ndim = 3
+        shape = wf_np.shape
+
+        def __init__(self, arr):
+            self._arr = arr
+            self.sliced = False
+
+        def __getitem__(self, key):
+            assert isinstance(key, tuple) and key[1] == 0
+            self.sliced = True
+            return self._arr[key]
+
+        def __array__(self, dtype=None):
+            raise AssertionError("Must slice [:, 0, :] before full-array conversion")
+
+    spy = _SpyWorldFeat(wf_np)
+    q_spy = trainer.resolve_plan_regime_soft_targets(spy)
+    q_ref = trainer.resolve_plan_regime_soft_targets(wf_np[:, 0, :])
+    assert spy.sliced is True
+    assert np.allclose(q_spy, q_ref, atol=1e-6)
+    q_emp = trainer.resolve_plan_regime_targets_from_batch({"world_feat_emp": wf_np[:, 0, :]})
+    assert np.allclose(q_emp, q_ref, atol=1e-6)
