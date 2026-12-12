@@ -1976,3 +1976,31 @@ def test_council_p0_1_p0_2_p0_5_and_timeout_cp_leak_guards(tmp_path: Path, monke
     assert lin._stream_run_namespace() == f"arch_factorial_2x2_v9/armD_varlen_bptt8_{expected_eng8}"
 
 
+
+
+def test_source_opening_survives_actor_pack_and_mixed_shards(tmp_path):
+    import fc_real_bnw_rl as learner
+
+    bank = [{"bank_seed": 2200000 + i, "load_save": f"save{i}", "horizon_turns": 24}
+            for i in range(12)]
+    jobs = worker.build_jobs_from_mix_spec({}, total_games=48, seed_start=2400000,
+                                           group_k=2, scenario_entries=bank, scenario_share=1)
+    samples = []
+    for job in jobs:
+        rows = _make_sample_records(episode_id=job["episode_id"], seed=job["seed"])
+        for row in rows:
+            row["source_seed"] = job["source_seed"]
+        samples.extend(rows)
+    path = tmp_path / "scenario.npz"
+    worker.pack_31key_batch_npz(samples, path)
+    with np.load(path) as data:
+        shard = {k: data[k] for k in ("sub_id", "seed", "source_seed")}
+    assert len(np.unique(shard["seed"])) == 24
+    assert len(np.unique(shard["source_seed"])) == 12
+    # A legacy full game from the same opening also belongs in that partition.
+    mixed = learner._join_rl_shards([shard, {"sub_id": np.zeros(8), "seed": np.full(8, 2200000)}])
+    groups = learner.validation_openings(mixed, len(samples) + 8)
+    assert np.all(groups[-8:] == 2200000)
+    train, val, _ = learner.build_stratified_seed_val_split(groups, val_frac=.2, rng_seed=33)
+    assert len(train) and len(val)
+    assert set(groups[train]).isdisjoint(groups[val])

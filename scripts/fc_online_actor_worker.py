@@ -292,7 +292,7 @@ EXPECTED_31_KEYS: Tuple[str, ...] = (
     "world_rel_packed",
     "world_type",
 )
-OPTIONAL_EXTRA_KEYS: Tuple[str, ...] = ("behavior_temp", "world_len")
+OPTIONAL_EXTRA_KEYS: Tuple[str, ...] = ("behavior_temp", "world_len", "source_seed")
 
 
 # ============================================================================
@@ -536,7 +536,7 @@ def compute_r6_space_tech_turn_deltas(
         if not cand_turns:
             continue
         t_acq = min(cand_turns)
-        if (not official_win) and cap_loss_turn is not None and float(cap_loss_turn) > 0.0 and float(t_acq) >= float(cap_loss_turn):
+        if cap_loss_turn is not None and float(cap_loss_turn) > 0.0 and float(t_acq) >= float(cap_loss_turn):
             continue
         rem = R6_SPACE_TECH_CAP_SCALED - total
         if rem <= 1e-12:
@@ -627,7 +627,7 @@ def compute_r6_space_milestone_turn_deltas(
     """Compute exact-turn R6 Apollo (`+0.04`) and SS-part delivery (`+0.05` each, cap `+0.30`) deltas.
 
     Strictly causal: an event at turn `t` only applies the `0.25x` post-capital-loss gate if
-    `cap_loss_turn <= t` (and not an official win). Preserves exact conservation via `r_tot - sum_inter`.
+    `cap_loss_turn <= t`. Preserves exact conservation via `r_tot - sum_inter`.
     """
     deltas: Dict[int, float] = {}
     total = 0.0
@@ -2318,6 +2318,14 @@ def build_jobs_from_mix_spec(
                 "is_scenario": bool(is_scen),
             }
             if load_save_p:
+                # Preserve distinct rollout/CRN ids. Group validation by the source
+                # opening across all snapshots, replicas and worker mount paths.
+                bank_seed = int(scen_entry.get("bank_seed") or 0)
+                if bank_seed <= 0:
+                    # Older banks lack map seeds. Use a separate negative namespace.
+                    digest = hashlib.sha256(Path(load_save_p).name.encode()).digest()
+                    bank_seed = -1 - (int.from_bytes(digest[:8], "little") >> 1)
+                job_rec["source_seed"] = bank_seed
                 job_rec["load_save"] = load_save_p
                 job_rec["save_turn"] = int(scen_entry.get("save_turn", 0) or 0) if scen_entry is not None else 0
             jobs.append(job_rec)
@@ -2478,6 +2486,7 @@ def pack_31key_batch_npz(
         "plan_probs": plan_p,
         "returns": ret,
         "seed": seeds,
+        "source_seed": np.fromiter((s.get("source_seed", s["seed"]) for s in samples), dtype=np.int64, count=n),
         "sub_id": sid,
         "turn": turns,
         "turn_reward": turn_rew,
@@ -2850,6 +2859,7 @@ def run_one_game_job(
                     # Exact termination vs truncation (Playbook §3.3): truncated scenario rollouts
                     # ending alive keep done=False so GAE bootstraps with V(s_last)!
                     rec["done"] = False if is_truncated_ep else bool(t_i == last_t)
+                    rec["source_seed"] = job.get("source_seed", seed_i)
                     rec["episode_id"] = ep_id
                     rec["ret"] = float(g_by_t[t_i])
                     rec["diff_id"] = did_i

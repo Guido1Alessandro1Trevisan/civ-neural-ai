@@ -1956,7 +1956,8 @@ inline float ScoreWorkerBuild(CvPlayer& kPlayer,
         bool adjCityOrRoute = false;
         for (int d = 0; d < static_cast<int>(NUM_DIRECTION_TYPES); ++d) {
             const CvPlot* pAdj = plotDirection(px, py, static_cast<DirectionTypes>(d));
-            if (pAdj != NULL && (pAdj->getOwner() == ePlayer || !pAdj->isOwned()) &&
+            if (pAdj != NULL && pAdj->isVisible(eTeam) &&
+                (pAdj->getOwner() == ePlayer || !pAdj->isOwned()) &&
                 (pAdj->isCity() || pAdj->isRoute())) {
                 adjCityOrRoute = true;
                 break;

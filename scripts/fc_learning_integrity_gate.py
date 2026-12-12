@@ -2117,6 +2117,67 @@ def check_highbatch_control() -> Dict[str, Any]:
     return {"ok": not reasons, "reasons": reasons, "metrics": {"games": len(jobs)}}
 
 
+def check_credit_boundaries() -> Dict[str, Any]:
+    """Check option timing, validation isolation and gradients on small real learner inputs."""
+    import torch
+    from civ_ai.civ5.models.recurrent_plan import compute_smdp_plan_advantages as plan
+
+    reasons = []
+    for interval in (5, 200):
+        _, ret, _ = plan([0., 1.], [0., 0.], [152, 257], [0, 1],
+                         commit_interval=interval, lam_opt=1., gamma=DEFAULT_GAMMA_TURN)
+        if not math.isclose(ret[0], DEFAULT_GAMMA_TURN ** 105, abs_tol=1e-6):
+            reasons.append(f"PLAN gap discount at interval {interval}")
+    masks = []
+    for q in (.8, .1):
+        _, _, mask = plan([0.] * 4, [0.] * 4, [1, 2, 1, 2], [0, 1, 0, 1], [10, 10, 20, 20],
+                          plan_probs=np.array([[.9, .1], [.6, .4], [.8, .2], [q, 1 - q]]))
+        masks.append(mask[:2])
+    if not np.array_equal(*masks):
+        reasons.append("held-out PLAN changes training revisions")
+
+    cmd = online_rl.build_gpu_learner_command(init_cvfc="a", anchor_cvfc="b", rl_batch="c",
+                                               out_cvfc="d", metrics_json="e", vf_coef=0., crn_grpo_weight=1.)
+    if float(cmd[cmd.index("--plan-pg-coef") + 1]) != 0.:
+        reasons.append("critic-free default enables critic PLAN loss")
+
+    bank = [dict(load_save=f"save{i}", bank_seed=3000000+i, horizon_turns=30) for i in range(8)]
+    jobs = worker.build_jobs_from_mix_spec({}, total_games=64, group_k=2, seed_start=1700000,
+                                           scenario_entries=bank, scenario_share=1.)
+    columns = {key: np.array([j.get(key, j["seed"]) for j in jobs]) for key in ("source_seed", "seed")}
+    groups = bnw_rl.validation_openings(columns, len(jobs))
+    if not np.array_equal(groups, [3000000 + int(j["load_save"][4:]) for j in jobs]):
+        reasons.append("scenario validation uses synthetic seeds")
+
+    ep = torch.arange(4).repeat_interleave(8)
+    zero = torch.zeros_like(ep, dtype=torch.float32)
+    for complete in (True, False):
+        done = torch.arange(len(ep)) % 8 == 7
+        if not complete:
+            done[-1] = False
+        adv, _ = bnw_rl.compute_normalized_advantages(
+            zero, ep.float() / 4, zero, zero, ep, done_t=done,
+            cf_score_t=-ep.float() / 4, crn_grpo_weight=1.)
+        if not bool(adv[0] > adv[-1] if complete else adv[0] < adv[-1]):
+            reasons.append(f"CRN opening return mismatch complete={complete}")
+
+    for win in (False, True):
+        rewards = worker.compute_causal_deity_v4_turn_rewards(
+            [190, 200, 210, 300], 0., cap_loss_turn=200, space_tech_turns={"rocketry_turn": 210},
+            official_win=win, reward_v6_event=True)
+        if abs(rewards[210]) > 1e-7:
+            reasons.append("post-loss tech milestone uses future outcome")
+
+    x = torch.full((4,), -1., requires_grad=True)
+    ratios = bnw_rl.compute_clipped_is_ratio(x, x.detach() - torch.tensor([9., 10., 11., 90.]), rho_bar=1.2)
+    loss = bnw_rl.compute_ppo_pg_row(ratios["ratio"], ratios["clipped_ratio"], ratios["vtrace_rho"],
+                                     -torch.ones_like(x), clip_eps=.16, rho_bar=1.2)
+    loss.sum().backward()
+    if not torch.allclose(x.grad, torch.full_like(x, 1.2)):
+        reasons.append("bounded corrective gradient lost")
+    return {"ok": not reasons, "reasons": reasons, "metrics": {"ppo_grad": x.grad.tolist()}}
+
+
 def run_gate(
     *,
     engine_profile: str = "v26_space_conv_r6",
@@ -2126,6 +2187,7 @@ def run_gate(
     """Execute all Learning Integrity & Mutation Gate checks and return structured report."""
     t0 = time.monotonic()
     checks: Dict[str, Dict[str, Any]] = {
+        "credit_boundaries": check_credit_boundaries(),
         "online_partitions": check_online_partitions(),
         "highbatch_control": check_highbatch_control(),
         "sparse_reward_events": check_sparse_reward_events(),

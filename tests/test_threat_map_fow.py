@@ -268,3 +268,47 @@ int main() {
     subprocess.run(["c++", "-std=c++11", "-x", "c++", "-", "-o", exe],
                    input=source, text=True, check=True)
     assert subprocess.check_output([exe], text=True).split() == list("000100")
+
+
+@pytest.mark.parametrize("policy", ["policy"] + [
+    f"path2_staged/wave13-path2-arch-v{version}" for version in (13, 14, 15)
+])
+def test_road_connection_requires_visible_neighbor(tmp_path, policy):
+    """Exercise the production score through the worker candidate threshold."""
+    header = (CPP / policy / "CivFullControlUnits.h").read_text()
+    start = header.index("bool adjCityOrRoute")
+    end = header.index(";", header.index("return adjCityOrRoute", start))
+    source = r"""
+#include <algorithm>
+#include <cstdio>
+using DirectionTypes = int;
+int reads;
+struct CvPlot {
+    bool visible, city, road;
+    int owner;
+    bool isVisible(int team) const { return team == 2 && visible; }
+    int getOwner() const { ++reads; return owner; }
+    bool isOwned() const { ++reads; return owner >= 0; }
+    bool isCity() const { ++reads; return city; }
+    bool isRoute() const { ++reads; return road; }
+};
+float score(CvPlot tile) {
+    const int px=0, py=0, eTeam=2, ePlayer=1, NUM_DIRECTION_TYPES=6, bestConnPop=4;
+    auto plotDirection = [&](int, int, int d) { return d==5 ? &tile : nullptr; };
+""" + header[start:end+1] + r"""
+}
+int main() {
+    for (bool visible : {false, true}) {
+        for (int i=0; i<4; ++i) {
+            reads=0;
+            float s=score({visible, i==2, i==1 || i==3, i==3 ? 0 : -1});
+            printf("%.1f %d %d\n", s, s>0.5f, reads>0);
+        }
+    }
+}
+"""
+    exe = tmp_path / "road"
+    subprocess.run(["c++", "-std=c++11", "-x", "c++", "-", "-o", exe],
+                   input=source, text=True, check=True)
+    rows = subprocess.check_output([exe], text=True).splitlines()
+    assert rows == ["-1.2 0 0"] * 4 + ["-1.2 0 1", "5.6 1 1", "5.6 1 1", "-1.2 0 1"]

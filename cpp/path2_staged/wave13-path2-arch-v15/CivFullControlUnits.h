@@ -1630,7 +1630,8 @@ inline float ScoreWorkerBuild(CvPlayer& kPlayer,
         bool adjCityOrRoute = false;
         for (int d = 0; d < static_cast<int>(NUM_DIRECTION_TYPES); ++d) {
             const CvPlot* pAdj = plotDirection(px, py, static_cast<DirectionTypes>(d));
-            if (pAdj != NULL && (pAdj->getOwner() == ePlayer || !pAdj->isOwned()) &&
+            if (pAdj != NULL && pAdj->isVisible(eTeam) &&
+                (pAdj->getOwner() == ePlayer || !pAdj->isOwned()) &&
                 (pAdj->isCity() || pAdj->isRoute())) {
                 adjCityOrRoute = true;
                 break;
@@ -3645,6 +3646,14 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
 
     const int numBuilds = GC.getNumBuildInfos();
 
+    // Local to this seat's worker pass. Reserve only successful orders from
+    // other land workers. Replanning a second step replaces our first target.
+    const char* assignment = std::getenv("CIV5_FC_PATH2_WORKERS");
+    const bool coordinate = assignment && std::strcmp(assignment, "1") == 0 &&
+        static_cast<int>(ePlayer) == 0 && CivFC::path2::GetMacroMode() == 3 &&
+        !CivFC::path2::IsShadowLabelMode();
+    struct Assignment { int unit, x, y; };
+    std::vector<Assignment> assigned;
     for (size_t wIdx = 0; wIdx < workerIds.size(); ++wIdx) {
         const int uid = workerIds[wIdx];
         static const int MAX_WORKER_STEPS = 2;
@@ -4083,6 +4092,19 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
             }
 
             DecisionContext ctx = UnitsDetail::MakeContext(kPlayer, SUB_SETTLER_WORKER, uid, empireFeat);
+            const bool allocate = coordinate && !bSeaWorker && !isArchaeologist;
+            if (allocate && !assigned.empty() && cands.size() <= 64) {
+                for (size_t j = 0; j < cands.size(); ++j) {
+                    const Candidate& job = cands[j];
+                    if (job.id != WRK_MOVE_WORK) continue;
+                    bool taken = false;
+                    for (const Assignment& prev : assigned) {
+                        if (prev.unit != uid && prev.x == job.x && prev.y == job.y)
+                            taken = true;
+                    }
+                    (taken ? ctx.occupied_jobs : ctx.available_jobs) |= uint64_t(1) << j;
+                }
+            }
             const int chosenIdx = brain.SelectCandidate(ctx, cands);
             const int safeIdx = (chosenIdx >= 0 && chosenIdx < static_cast<int>(cands.size())) ? chosenIdx : 0;
             const Candidate& chosen = cands[static_cast<size_t>(safeIdx)];
@@ -4107,6 +4129,10 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                     if (!(pCapPlotForSS != NULL && pUnit->plot() == pCapPlotForSS)) {
                         pUnit->finishMoves();
                     }
+                }
+                if (allocate && ok && (chosen.id == WRK_MOVE_WORK || chosen.id == WRK_START_BUILD)) {
+                    if (!assigned.empty() && assigned.back().unit == uid) assigned.pop_back();
+                    assigned.push_back(Assignment{uid, chosen.x, chosen.y});
                 }
                 static const bool traceJobs = std::getenv("CIV5_FC_TEST_TRACE_SCORES") != NULL;
                 if (traceJobs && !bSeaWorker && !isArchaeologist &&

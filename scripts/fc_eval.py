@@ -2944,6 +2944,7 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "CIV5_FC_PATH2_SPACE",
             "CIV5_FC_PATH2_MACRO",
             "CIV5_FC_PATH2_CAPITAL",
+            "CIV5_FC_PATH2_WORKERS",
             "CIV5_FC_PATH2_TACTICS",
             "CIV5_FC_PATH2_DIPLO",
             "CIV5_FC_PATH2_GENOME",

@@ -488,6 +488,14 @@ def compute_normalized_advantages(
             # mixed-turn remaining returns ret_f[m_g] across turns t=0..360!).
             r_g = ret_f[m_g]
             cf_g = cf_f[m_g] if cf_f is not None else None
+            # A cutoff score omits future value. Use opening returns for the
+            # whole CRN group if any replica requires truncation bootstrap, so
+            # completed and incomplete replicas are compared on the same scale.
+            if cf_g is not None and done_b is not None:
+                terminals = torch.zeros(n_eps_g, device=raw_f.device, dtype=torch.long)
+                terminals.scatter_add_(0, ep_inv, done_b[m_g].long())
+                if bool((terminals == 0).any()):
+                    cf_g = None
             t_g = turn_l[m_g] if turn_l is not None else None
             ep_outcomes = torch.empty((n_eps_g,), device=raw_f.device, dtype=raw_f.dtype)
             for k_ep in range(n_eps_g):
@@ -521,6 +529,12 @@ def compute_normalized_advantages(
         "crn_grpo_fallback_diff_frac": round(float(fallback_diff_samples) / float(max(1, n)), 5),
     }
     return adv, stats
+
+
+def validation_openings(data: Mapping[str, np.ndarray], n: int) -> np.ndarray:
+    """Legacy full-game batches use their rollout seeds."""
+    key = "source_seed" if "source_seed" in data else "seed"
+    return data[key].astype(np.int64, copy=False) if key in data else np.arange(n, dtype=np.int64)
 
 
 def build_stratified_seed_val_split(
@@ -5138,6 +5152,8 @@ def _join_rl_shards(shards: List[Dict[str, np.ndarray]]) -> Dict[str, np.ndarray
     """Join aligned columns without duplicating an already merged actor batch."""
     arrays: Dict[str, List[np.ndarray]] = {}
     for shard in shards:
+        if "source_seed" not in shard and "seed" in shard:
+            arrays.setdefault("source_seed", []).append(shard["seed"])
         for key, value in shard.items():
             arrays.setdefault(key, []).append(value)
     rows = sum(map(len, arrays["sub_id"]))
@@ -5414,7 +5430,7 @@ def cmd_train(args: argparse.Namespace) -> int:
         "stratified": False,
     }
     if 0.0 < val_frac < 0.5:
-        seeds_np = data["seed"].astype(np.int64, copy=False) if "seed" in data else np.arange(N, dtype=np.int64)
+        seeds_np = validation_openings(data, N)
         tr_np, va_np, val_split_info = build_stratified_seed_val_split(
             seeds_np,
             val_frac=val_frac,

@@ -747,7 +747,13 @@ def compute_clipped_is_ratio(
     if rho_bar is not None and float(rho_bar) <= 0.0:
         raise ValueError(f"rho_bar must be > 0, got {rho_bar}")
 
-    log_ratio = (cur_logp.float() - old_logp.detach().float()).clamp(-float(log_ratio_clamp), float(log_ratio_clamp))
+    raw = cur_logp.float() - old_logp.detach().float()
+    log_ratio = raw.clamp(-float(log_ratio_clamp), float(log_ratio_clamp))
+    if rho_bar is not None:
+        # Keep the forward guard against overflow. The detached V-trace
+        # multiplier bounds the score gradient even above the upper guard.
+        finite = torch.where(torch.isfinite(raw), raw, torch.zeros_like(raw))
+        log_ratio = log_ratio.detach() + (finite - finite.detach())
     ratio = log_ratio.exp()
     if rho_bar is not None:
         vtrace_rho = ratio.clamp(max=float(rho_bar))

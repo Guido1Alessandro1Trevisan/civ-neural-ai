@@ -857,3 +857,19 @@ def test_bug44_cispo_and_awr_pg_row_behavior_temperature_invariance_and_ppo_step
     (-(is_c["vtrace_clipped_ratio"].detach() * adv.detach() * lp_bug)).sum().backward()
     assert float(lg_bug.grad.abs().max().item()) > 0.03
 
+
+
+def test_sparse_plan_elapsed_trace_and_truncation_oracle():
+    from civ_ai.civ5.models.recurrent_plan import compute_smdp_plan_advantages
+
+    # T2 and T4 form the first option, T12 ends a truncated second option.
+    # V(T12) bootstraps the first. Its last decision value bootstraps the second.
+    g, lam = .9, .8
+    a, r, m = compute_smdp_plan_advantages(
+        [1., 2., 3., 0.], [.1, .2, .3, .4], [2, 4, 12, 12], [False]*4,
+        commit_interval=10, gamma=g, lam_opt=lam)
+    a2 = 3 + g * .4 - .3
+    a1 = 1 + g**2 * 2 + g**10 * .3 - .1 + (g * lam)**10 * a2
+    np.testing.assert_array_equal(m, [True, False, True, False])
+    np.testing.assert_allclose(a, [a1, 0, a2, 0], atol=1e-6)
+    np.testing.assert_allclose(r, [a1 + .1, 0, a2 + .3, 0], atol=1e-6)

@@ -255,3 +255,28 @@ def test_capital_intervention_requires_visible_site_and_observed_food():
     assert "audit.RecordProbeForcedAction" in block
     assert "brain.SelectCandidate(ctx, cands)" in block
     assert not any(x in block for x in ("GET_PLAYER(", "cands.clear", "cands.erase", "getResourceType("))
+
+
+def test_greedy_worker_coordination_keeps_nonconflicting_actions(tmp_path):
+    import subprocess
+    import fc_eval_fleet
+    assert "CIV5_FC_PATH2_WORKERS" in fc_eval_fleet.FORWARDED_ENGINE_ENV_KEYS
+    path = Path(__file__).resolve().parents[1] / "cpp/path2_staged/wave13-path2-arch-v15"
+    code = (path / "CivFullControlCore.h").read_text()
+    helper = code[code.index("inline int ResolveWorkerConflict"):code.index("struct DecisionContext {")]
+    source = "#include <cstdint>\n#include <cassert>\n" + helper + """
+    int main() {
+        float scores[64] = {9, 4, 7, 8};
+        scores[63] = 10;
+        const uint64_t last = uint64_t(1) << 63;
+        assert(ResolveWorkerConflict(0, scores, 4, 1, 6) == 2);
+        assert(ResolveWorkerConflict(3, scores, 4, 1, 6) == 3);
+        assert(ResolveWorkerConflict(0, scores, 4, 1, 0) == 0);
+        assert(ResolveWorkerConflict(63, scores, 64, last, 6) == 2);
+        assert(ResolveWorkerConflict(0, scores, 64, 1, last | 6) == 63);
+    }
+    """
+    exe = tmp_path / "jobs"
+    subprocess.run(["c++", "-x", "c++", "-std=c++11", "-o", exe, "-"], input=source,
+                   text=True, check=True)
+    subprocess.run([exe], check=True)

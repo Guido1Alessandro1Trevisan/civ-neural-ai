@@ -794,7 +794,7 @@ def compute_smdp_plan_advantages(
     Groups per-decision records into chronologically sorted `(episode_id, turn)` buckets
     (matching `compute_decision_level_turn_gae`), detects `[PLAN]` revision boundaries:
       - Primary (when valid `plan_probs [N, P]` is provided and non-start unchanged turn
-        fraction >= `persist_unchanged_min_frac` (0.25)):
+        fraction within the episode >= `persist_unchanged_min_frac` (0.25)):
             `is_rev[b] = ep_start[b] | (max_c |plan_probs[b, c] - plan_probs[b-1, c]| > 1e-4)`
       - Fallback (legacy `.npz` without `plan_probs` or continuous EMA mode):
             `is_rev[b] = ep_start[b] | (turn[b] - last_rev_turn >= commit_interval)`
@@ -802,9 +802,9 @@ def compute_smdp_plan_advantages(
             using `world_feat_emp[:, 15]` (`EF_AT_WAR_COUNT`) and `world_feat_emp[:, 2]`
             (`EF_CITIES_LOG`).
 
-    For each option `m` spanning buckets `[b_m, b_{m+1})` of length `K = b_{m+1} - b_m`
-    (or `[b_m, ep_end)` if last option in an episode):
-      - `G_opt = sum_{u=0}^{K-1} gamma^u * r_{b_m + u} + nonterm * gamma^K * V(s_{b_{m+1}})`
+    For each option, K is elapsed game turns to the next revision, or through
+    the final observed turn inclusive. Missing turns have zero observed reward.
+      - `G_opt = sum_b gamma^(turn[b]-turn[start]) * r_b + gamma^K * V(next)`
       - `A_opt = (G_opt - V(s_{b_m})) + nonterm * (gamma * lam_opt)^K * A_opt_{m+1}`
       - `opt_ret = A_opt + V(s_{b_m})` (identically equals `G_opt` when `lam_opt == 0.0`)
 
@@ -968,31 +968,23 @@ def compute_smdp_plan_advantages(
         ep_start[1:] = (b_ep[1:] != b_ep[:-1]) | b_done[:-1]
 
     # Detect [PLAN] revision boundaries: primary bit-exact plan_probs vs fallback turn/FoW
-    use_primary = False
-    plan_diff = np.zeros((n_buckets,), dtype=np.float64)
-    if b_plan is not None and n_buckets > 1:
-        row_valid = np.all(np.isfinite(b_plan), axis=-1) & (np.abs(np.sum(b_plan, axis=-1) - 1.0) < 0.1)
-        non_start_mask = ~ep_start
-        n_non_start = int(np.count_nonzero(non_start_mask))
-        if n_non_start > 0 and float(np.mean(row_valid)) > 0.9:
-            plan_diff[1:] = np.max(np.abs(b_plan[1:] - b_plan[:-1]), axis=-1)
-            unchanged_non_start = non_start_mask & (plan_diff <= tol_f)
-            unchanged_frac = float(np.count_nonzero(unchanged_non_start)) / float(n_non_start)
-            if unchanged_frac >= float(persist_unchanged_min_frac):
-                use_primary = True
-
-    is_rev = np.zeros((n_buckets,), dtype=np.bool_)
-    if use_primary:
-        is_rev = ep_start | (plan_diff > tol_f)
-    else:
+    # A held-out episode must never switch the revision rule for training.
+    ep_starts_idx = np.flatnonzero(ep_start)
+    is_rev = ep_start.copy()
+    if b_plan is not None:
+        row_valid = np.all(np.isfinite(b_plan), axis=-1) & (np.abs(b_plan.sum(axis=-1) - 1.0) < 0.1)
+    for lo, hi in zip(ep_starts_idx, [*ep_starts_idx[1:], n_buckets]):
+        if hi - lo <= 1:
+            continue
+        if b_plan is not None and row_valid[lo:hi].mean() > 0.9:
+            diff = np.max(np.abs(np.diff(b_plan[lo:hi], axis=0)), axis=-1)
+            if (diff <= tol_f).mean() >= persist_unchanged_min_frac:
+                is_rev[lo + 1:hi] = diff > tol_f
+                continue
         has_war_col = b_wf is not None and (0 <= int(at_war_feat_idx) < b_wf.shape[1])
         has_cities_col = b_wf is not None and (0 <= int(cities_feat_idx) < b_wf.shape[1])
-        last_rev_turn = int(b_turn[0])
-        for b in range(n_buckets):
-            if ep_start[b]:
-                is_rev[b] = True
-                last_rev_turn = int(b_turn[b])
-                continue
+        last_rev_turn = int(b_turn[lo])
+        for b in range(lo + 1, hi):
             interval_due = (int(b_turn[b]) - last_rev_turn) >= interval_i
             war_chg = (
                 bool(abs(float(b_wf[b, at_war_feat_idx]) - float(b_wf[b - 1, at_war_feat_idx])) > tol_f)
@@ -1013,7 +1005,6 @@ def compute_smdp_plan_advantages(
     opt_ret = np.zeros((n,), dtype=np.float64)
     rev_mask = np.zeros((n,), dtype=np.bool_)
 
-    ep_starts_idx = np.flatnonzero(ep_start)
     n_eps = int(ep_starts_idx.size)
     gamma_lam = gamma_f * lam_f
 
@@ -1029,16 +1020,14 @@ def compute_smdp_plan_advantages(
         for m in range(m_cnt - 1, -1, -1):
             b_m = rev_buckets[m]
             b_next = rev_buckets[m + 1] if (m + 1 < m_cnt) else ep_hi
-            k_len = b_next - b_m
-            nonterm = 1.0 if (m + 1 < m_cnt) else 0.0
-
-            # G_opt = sum_{u=0}^{K-1} gamma^u * r_{b_m + u} + nonterm * gamma^K * V(s_{b_{m+1}})
-            g_sum = 0.0
-            disc = 1.0
-            for u in range(k_len):
-                g_sum += disc * float(b_rew[b_m + u])
-                disc *= gamma_f
-            if nonterm > 0.0:
+            has_next = b_next < ep_hi
+            start_turn = int(b_turn[b_m])
+            end_turn = int(b_turn[b_next]) if has_next else int(b_turn[ep_hi - 1]) + 1
+            k_len = end_turn - start_turn
+            disc = gamma_f ** k_len
+            g_sum = sum(gamma_f ** (int(b_turn[b]) - start_turn) * float(b_rew[b])
+                        for b in range(b_m, b_next))
+            if has_next:
                 g_opt = g_sum + disc * float(b_val[b_next])
                 a_opt = (g_opt - float(b_val[b_m])) + (gamma_lam ** k_len) * next_a_opt
             elif bool(bootstrap_truncated) and not ep_terminated:

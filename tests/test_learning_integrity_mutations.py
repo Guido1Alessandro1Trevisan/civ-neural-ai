@@ -2122,3 +2122,56 @@ def test_highbatch_gate_rejects_batch_duplication(monkeypatch):
     monkeypatch.setattr(trainer, "_join_rl_shards",
                         lambda shards: {k: np.concatenate([v]) for k, v in shards[0].items()})
     assert not gate.check_highbatch_control()["ok"]
+
+
+@pytest.mark.parametrize("mutation,expected", [
+    ("gap", "PLAN gap"), ("mask", "held-out PLAN"), ("plan", "critic-free"),
+    ("scenario", "scenario validation"), ("cutoff", "CRN opening"),
+    ("reward", "tech milestone"), ("clamp", "corrective gradient"),
+])
+def test_credit_boundary_mutations(monkeypatch, mutation, expected):
+    from civ_ai.civ5.models import recurrent_plan
+    if mutation in ("gap", "mask"):
+        original = recurrent_plan.compute_smdp_plan_advantages
+
+        def broken_plan(rewards, values, turns, *args, **kwargs):
+            if mutation == "gap":
+                turns = list(range(len(turns)))
+            a, r, m = original(rewards, values, turns, *args, **kwargs)
+            if mutation == "mask" and "plan_probs" in kwargs:
+                m[1] = kwargs["plan_probs"][-1, 0] == .8
+            return a, r, m
+
+        monkeypatch.setattr(recurrent_plan, "compute_smdp_plan_advantages", broken_plan)
+    elif mutation == "plan":
+        original = online_rl.build_gpu_learner_command
+        monkeypatch.setattr(online_rl, "build_gpu_learner_command",
+                            lambda **kw: original(**kw, plan_pg_coef=.06))
+    elif mutation == "scenario":
+        monkeypatch.setattr(gate.bnw_rl, "validation_openings", lambda data, n: data["seed"])
+    elif mutation == "cutoff":
+        original = gate.bnw_rl.compute_normalized_advantages
+
+        def cutoff(*args, **kw):
+            kw.pop("done_t")
+            return original(*args, **kw)
+
+        monkeypatch.setattr(gate.bnw_rl, "compute_normalized_advantages", cutoff)
+    elif mutation == "reward":
+        original = worker.compute_r6_space_tech_turn_deltas
+
+        def future_win(source, **kw):
+            if kw["official_win"]:
+                kw["cap_loss_turn"] = None
+            return original(source, **kw)
+
+        monkeypatch.setattr(worker, "compute_r6_space_tech_turn_deltas", future_win)
+    else:
+        original = gate.bnw_rl.compute_clipped_is_ratio
+
+        def clamped(x, old, **kw):
+            return original(old + (x - old).clamp(-10, 10), old, **kw)
+
+        monkeypatch.setattr(gate.bnw_rl, "compute_clipped_is_ratio", clamped)
+    result = gate.check_credit_boundaries()
+    assert not result["ok"] and any(expected in reason for reason in result["reasons"])

@@ -1746,6 +1746,19 @@ inline Candidate MakeCandidate(int id,
     return c;
 }
 
+// Greedy Path 2 inference only. Keep the neural scores and the entire menu
+// intact so the callback records the executed order at its actual model log-p.
+inline int ResolveWorkerConflict(int choice, const float* scores, int count,
+                                 uint64_t occupied, uint64_t alternatives) {
+    if (!(occupied & (uint64_t(1) << choice))) return choice;
+    int best = -1;
+    for (int i = 0; i < count; ++i) {
+        if ((alternatives & (uint64_t(1) << i)) && (best < 0 || scores[i] > scores[best]))
+            best = i;
+    }
+    return best >= 0 ? best : choice;
+}
+
 struct DecisionContext {
     int         turn;
     int         seat;
@@ -1760,6 +1773,9 @@ struct DecisionContext {
     int         actor_x;
     int         actor_y;
     float       actor_feat[12];
+
+    uint64_t occupied_jobs = 0;
+    uint64_t available_jobs = 0;
 
     DecisionContext()
         : turn(0),
@@ -2535,6 +2551,15 @@ public:
                     bestIdx = i;
                 }
             }
+        }
+
+        if (usedNeural && effTemp == 0.0f && !hasOrigIdx && ctx.occupied_jobs) {
+            const int before = bestIdx;
+            bestIdx = ResolveWorkerConflict(before, scores, n, ctx.occupied_jobs, ctx.available_jobs);
+            if (before != bestIdx && std::getenv("CIV5_FC_TEST_TRACE_SCORES"))
+                std::fprintf(stderr, "[fc_assignment] %d %d %d %d %d %d\n",
+                             ctx.turn, ctx.actor_id, pScoreCands[before].x, pScoreCands[before].y,
+                             pScoreCands[bestIdx].x, pScoreCands[bestIdx].y);
         }
 
         if (tiltedCount > 0 && IsOverrideTraceEnabled()) {

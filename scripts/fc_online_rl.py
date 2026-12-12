@@ -5083,7 +5083,7 @@ def build_gpu_learner_command(
     kl_max: float = 2.0,
     minibatch_size: int = 1024,
     mode: str = "curriculum_ladder",
-    plan_pg_coef: float = 0.06,
+    plan_pg_coef: Optional[float] = None,
     plan_aux_coef: float = 0.08,
     cap_risk_aux_coef: float = DEFAULT_CAP_RISK_AUX_COEF,
     threat_kl_peace_mult: float = 1.0,
@@ -5103,6 +5103,10 @@ def build_gpu_learner_command(
     script_path: Optional[str] = None,
 ) -> List[str]:
     """Build moving-anchor or dual-anchor online RL update command."""
+    # SMDP advantages consume critic estimates even when value loss is off.
+    # Keep explicit PLAN ablations possible, but do not add one by default.
+    if plan_pg_coef is None:
+        plan_pg_coef = 0.0 if vf_coef == 0.0 and crn_grpo_weight == 1.0 else 0.06
     eff_bptt_len = int(bptt_len)
     eff_bptt_burn_in = int(bptt_burn_in)
     if eff_bptt_len < 1:
