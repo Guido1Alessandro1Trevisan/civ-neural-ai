@@ -35,6 +35,7 @@ except ImportError:
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fc_lab_coord import read_jsonl, write_text_atomic
+from fc_eval import audit_leak_count, invalid_eval_row
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SEALED_SEED_MIN, SEALED_SEED_MAX = 900001, 900036
@@ -170,13 +171,16 @@ def audit_sealed_seeds_and_eval(
         if runs.is_dir() else []
     )
     cp_leak_rows, sha_mismatches = 0, []
+    invalid_rows = 0
     for ef in eval_files:
         arm_shas: Dict[str, set[str]] = {}
         for lineno, r in enumerate(read_jsonl(ef), start=1):
             seed = r.get("seed")
             if isinstance(seed, int) and SEALED_SEED_MIN <= seed <= SEALED_SEED_MAX and not bool(r.get("sealed_confirmed")):
                 sealed_hits.append({"source": f"{ef.name}:{lineno}", "seed": seed})
-            if int(r.get("cp_leak", 0) or 0) > 0:
+            if invalid_eval_row(r):
+                invalid_rows += 1
+            if audit_leak_count(r) > 0:
                 cp_leak_rows += 1
             sha = str(r.get("engine_hash") or r.get("engine_sha256") or "").strip()
             arm = str(r.get("arm", "challenger") or "challenger").strip()
@@ -187,6 +191,12 @@ def audit_sealed_seeds_and_eval(
         if "challenger" in arm_shas and "champion" in arm_shas and arm_shas["challenger"] != arm_shas["champion"]:
             sha_mismatches.append({"file": str(ef), "challenger_shas": sorted(arm_shas["challenger"]), "champion_shas": sorted(arm_shas["champion"])})
 
+    if invalid_rows:
+        findings.append(_finding(
+            "INVALID_EVAL_AUDIT", "P0", "INTEGRITY",
+            f"{invalid_rows} attempted game(s) failed or lack a valid ownership audit",
+            hard_violation=True, evidence={"invalid_rows": invalid_rows},
+        ))
     if sealed_hits:
         findings.append(_finding("SEALED_SEEDS_CONTAMINATED", "P0", "INTEGRITY", f"Unauthorized touch of sealed Deity seeds 900001..900036: {sealed_hits[:3]}", hard_violation=True, evidence={"hits": sealed_hits[:10]}))
     if sha_mismatches:
@@ -194,7 +204,7 @@ def audit_sealed_seeds_and_eval(
     if not eval_files:
         findings.append(_finding("NO_EVAL_FILES_DISCOVERED", "WARN", "INTEGRITY", "No eval_games.jsonl files discovered; sealed-seed and engine-parity eval checks were unchecked.", hard_violation=False))
     sealed_status: Any = False if sealed_hits else ("unchecked" if not eval_files else True)
-    return findings, {"sealed_seeds_untouched": sealed_status, "eval_files_checked": len(eval_files), "sealed_hits": sealed_hits, "eval_cp_leak_rows": cp_leak_rows, "engine_sha_mismatches": sha_mismatches}
+    return findings, {"sealed_seeds_untouched": sealed_status, "eval_files_checked": len(eval_files), "sealed_hits": sealed_hits, "eval_cp_leak_rows": cp_leak_rows, "invalid_eval_rows": invalid_rows, "engine_sha_mismatches": sha_mismatches}
 
 
 # --- 3. Training/Batch Invariants + 4 Architectural Ceiling Detectors ---

@@ -1852,8 +1852,9 @@ def test_p0_3_global_seed_start_preserves_exact_map_rotation_across_1_3_9_shards
     assert "--global-seed-start 940001" in seen_cmds[0]
 
 
+@pytest.mark.parametrize("crash", [False, True])
 def test_p0_3_named_vms_capped_to_max_useful_ssh_mux_and_eval_receipt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, crash: bool
 ) -> None:
     """Named `--vms` caps to `max_useful` shards, enables SSH ControlMaster + 6 stop workers, and writes `eval_receipt.json`."""
     assert fleet.GCLOUD_STOP_MAX_WORKERS == 6
@@ -1893,6 +1894,8 @@ def test_p0_3_named_vms_capped_to_max_useful_ssh_mux_and_eval_receipt(
                 map_name=fc_eval.assign_map_for_seed(s, maps, 940001),
                 official_win=True,
             )
+            if crash and s == 940002:
+                r.update(rc=132, summary_valid=False, missing_audit=True, cp_leak=-1, official_win=False)
             r["engine_hash"] = "deadbeef1234"
             rows.append(r)
         p = out_dir / f"shard_{shard_idx}_games.jsonl"
@@ -1919,14 +1922,15 @@ def test_p0_3_named_vms_capped_to_max_useful_ssh_mux_and_eval_receipt(
             "--out-dir", str(out_dir),
         ]
     )
-    assert rc == 0
+    assert rc == (2 if crash else 0)
     assert len(booted) == 9
     assert len(stopped) == 9
 
     receipt_p = out_dir / "eval_receipt.json"
     assert receipt_p.is_file()
     receipt = json.loads(receipt_p.read_text(encoding="utf-8"))
-    assert receipt["ok"] is True
+    assert receipt["ok"] is (not crash)
+    assert receipt["failed_games"] == int(crash)
     assert receipt["checkpoint_sha256"] == expected_ckpt_sha
     assert receipt["engine_sha256"] == "deadbeef1234"
     assert receipt["total_games"] == 9

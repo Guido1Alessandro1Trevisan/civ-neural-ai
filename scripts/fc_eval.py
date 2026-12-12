@@ -2047,7 +2047,7 @@ def summarize_active_signal_and_slices(rows: Sequence[Mapping[str, Any]]) -> Dic
             "t200_survivors": t200_surv,
             "non_time_per_t200_survivor": round(nt_w / float(t200_surv), 4) if t200_surv > 0 else None,
             "mean_bankrupt_turns": round(statistics.mean(float(r.get("bankrupt_turns", 0) or 0) for r in group), 2),
-            "total_cp_leak": sum(max(0, int(r.get("cp_leak", 0) or 0)) for r in group),
+            "total_cp_leak": sum(max(0, audit_leak_count(r)) for r in group),
         }
 
     pk_rows = [r for r in valid if str(r.get("difficulty", "")).strip().lower() in ("prince", "king")]
@@ -2056,6 +2056,24 @@ def summarize_active_signal_and_slices(rows: Sequence[Mapping[str, Any]]) -> Dic
         "king_pangaea": _compute_king_pangaea_slice(valid),
         "all_diffs": _agg(valid),
     }
+
+
+def audit_leak_count(row: Mapping[str, Any]) -> int:
+    """A missing or unreadable audit counter is unknown, never zero."""
+    value = row.get("cp_leak")
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return -1
+    if isinstance(value, float) and not value.is_integer():
+        return -1
+    try:
+        return int(value)
+    except ValueError:
+        return -1
+
+
+def invalid_eval_row(row: Mapping[str, Any]) -> bool:
+    return (row.get("rc", 0) != 0 or row.get("summary_valid") is False
+            or bool(row.get("missing_audit")) or audit_leak_count(row) < 0)
 
 
 def evaluate_promotion_gate(
@@ -2077,7 +2095,7 @@ def evaluate_promotion_gate(
     """Evaluate the hardened Council-approved automatic `PROMOTE` / `NO-PROMOTE` gate.
 
     Rules:
-      1. `cp_leak == 0` mandatory across ALL valid challenger games (fail on any leak or missing audit).
+      1. `cp_leak == 0` mandatory across ALL attempted games in both arms (fail on any leak or missing audit).
       2. Predetermined minimum paired sample size (`n_pairs >= min_paired_games`, default 18) AND
          paired `gate_metric` (`non_time_win` by default) improvement `delta > 0` AND
          paired 95% CI lower bound (`stats_ci.paired_delta_bootstrap_ci`) `ci_lo > 0` AND
@@ -2094,24 +2112,27 @@ def evaluate_promotion_gate(
     reasons: List[str] = []
     checks: Dict[str, Any] = {}
 
-    # Guard 1: Strict zero CP leak
-    cp_leaks = [int(r.get("cp_leak", -1)) for r in c_valid]
-    missing_audit = sum(1 for x in cp_leaks if x < 0)
-    total_cp_leak = sum(max(0, x) for x in cp_leaks)
-    cp_leak_pass = (len(c_valid) > 0) and (total_cp_leak == 0) and (missing_audit == 0)
+    # Audit before filtering for comparable outcomes. A crash can omit the audit.
+    attempts = [*challenger_rows, *(champion_rows or [])]
+    missing_audit = sum(1 for r in attempts if r.get("missing_audit") or audit_leak_count(r) < 0)
+    total_cp_leak = sum(max(0, audit_leak_count(r)) for r in attempts)
+    invalid_games = sum(map(invalid_eval_row, attempts))
+    cp_leak_pass = bool(c_valid) and total_cp_leak == 0 and invalid_games == 0
+    checks["invalid_games"] = invalid_games
     checks["cp_leak_zero"] = cp_leak_pass
     checks["total_cp_leak"] = total_cp_leak
     checks["missing_audit_games"] = missing_audit
     if not cp_leak_pass:
-        reasons.append(f"CP_LEAK_FAIL(total_cp_leak={total_cp_leak}, missing_audit={missing_audit})")
+        reasons.append(f"CP_LEAK_FAIL(total_cp_leak={total_cp_leak}, missing_audit={missing_audit}, invalid_games={invalid_games})")
 
     # Guard 5 (orthogonal milestone & certification): Sealed Deity 7-tier classification
     deity_rows = [r for r in c_valid if str(r.get("difficulty", "")).lower() == "deity"]
     deity_n = len(deity_rows)
     deity_wins = sum(1 for r in deity_rows if bool(r.get("official_win", False)))
     deity_nt_wins = sum(1 for r in deity_rows if bool(r.get("non_time_win", False)))
-    deity_leaks = sum(max(0, int(r.get("cp_leak", 0))) for r in deity_rows)
-    deity_missing = sum(1 for r in deity_rows if int(r.get("cp_leak", -1)) < 0)
+    deity_attempts = [r for r in challenger_rows if str(r.get("difficulty", "")).lower() == "deity"]
+    deity_leaks = sum(max(0, audit_leak_count(r)) for r in deity_attempts)
+    deity_missing = sum(map(invalid_eval_row, deity_attempts))
     deity_seeds = [int(r["seed"]) for r in deity_rows if r.get("seed") is not None]
     sealed_seeds_exact = (
         len(deity_seeds) == len(SEALED_DEITY_SEEDS)
@@ -3119,8 +3140,8 @@ def summarize_arm_rows(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str,
             "ss_parts_picked_total": sum(ss_pick_vals) if ss_pick_vals else None,
             "ss_parts_added_mean": ss_parts_added_mean,
             "ss_launched_count": ss_launched_cnt,
-            "total_cp_leak": sum(max(0, int(r.get("cp_leak", 0))) for r in group),
-            "missing_audit_games": sum(1 for r in group if int(r.get("cp_leak", -1)) < 0),
+            "total_cp_leak": sum(max(0, audit_leak_count(r)) for r in group),
+            "missing_audit_games": sum(1 for r in group if invalid_eval_row(r)),
             "stats_ci_suite": {
                 "vts": suite_stats["vts"]["formatted"],
                 "score": suite_stats["score"]["formatted"],

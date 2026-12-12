@@ -1179,6 +1179,8 @@ public:
                       "  \"seat\": %d,\n"
                       "  \"final_turn\": %d,\n"
                       "  \"neural_ownership_pct\": %.6f,\n"
+                      "  \"queue_completion_tracking\": false,\n"
+                      "  \"queue_interruption_tracking\": false,\n"
                       "  \"totals\": {\n"
                       "    \"decisions_offered\": %llu,\n"
                       "    \"orders_neural\": %llu,\n"

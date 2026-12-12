@@ -3170,7 +3170,7 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                                           reqVerb, chosen.id, false,
                                           "EmergencyInterruptFilter", "non_mil_def_space_discarded", deltaBuf);
                     }
-                    entered = true; // Keep existing build cleanly without stacking the queue.
+                    entered = false; // No order was executed. Do not credit a discarded request.
                 }
                 }
             } else if (bV26ReevalInterrupt) {
@@ -3189,7 +3189,7 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                 pCity->pushOrder(eOrder, chosen.id, -1, false, false, false, false);
                 entered = (pCity->getOrderQueueLength() > 0);
             }
-            if (entered) {
+            if (entered && !choseCurrent && !sameProcess) {
                 audit.RecordQueueEntered(ePlayer, SUB_CITY_PRODUCTION);
                 if (chosen.sub_id == ORDER_TRAIN && chosen.id >= 0 && GC.getUnitInfo(static_cast<UnitTypes>(chosen.id)) && GC.getUnitInfo(static_cast<UnitTypes>(chosen.id))->IsFound()) {
                     audit.RecordSettlerQueued(ePlayer);
@@ -3199,7 +3199,7 @@ inline void RunCityProduction(CvPlayer& kPlayer,
         }
 
         // Refresh local empire counts if we just queued a settler/worker/trade/combat unit.
-        if (entered && !(bV26ReevalInterrupt && choseCurrent) && eOrder == ORDER_TRAIN) {
+        if (entered && !choseCurrent && eOrder == ORDER_TRAIN) {
             const CvUnitEntry* pkU = GC.getUnitInfo(static_cast<UnitTypes>(chosen.id));
             if (pkU != NULL) {
                 if (pkU->IsFound()) ++summary.num_settlers;
@@ -4190,9 +4190,9 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
         }
     }
 
-    // 3D-2: Vanilla BNW legal tile buys (minimum Quick plot cost >= 50g; HOLD_TILE_BUY is candidate 0).
+    // 3D-2: Vanilla BNW legal tile buys (defer affordability to CanBuyPlot and GetBuyPlotCost; HOLD_TILE_BUY is candidate 0).
     const int goldNow = (kPlayer.GetTreasury() != NULL) ? kPlayer.GetTreasury()->GetGold() : 0;
-    if (goldNow >= 50) {
+    if (goldNow > 0) {
         std::vector<Candidate> cands;
         cands.reserve(32);
 
@@ -5268,7 +5268,10 @@ inline void RunVictoryAndMisc(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                 int iLoop = 0;
                 for (CvCity* pCity = kOther.firstCity(&iLoop); pCity != NULL; pCity = kOther.nextCity(&iLoop)) {
                     if (pCity->plot() == NULL || !pCity->plot()->isRevealed(eTeam)) continue;
-                    const float popNorm = empire_detail::Log1pNorm(static_cast<float>(pCity->getPopulation()), 3.5f);
+                    // Keep revealed destinations legal. Population is live only in sight.
+                    const float popNorm = pCity->plot()->isVisible(eTeam)
+                        ? empire_detail::Log1pNorm(static_cast<float>(pCity->getPopulation()), 3.5f)
+                        : 0.0f;
                     const bool isCap = pCity->isCapital();
 
                     if (pEsp->CanMoveSpyTo(pCity, spyIdx, false)) {

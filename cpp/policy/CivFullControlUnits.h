@@ -3934,10 +3934,9 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                 const ReligionTypes eUnitRel = (pUnit->GetReligionData() != NULL)
                     ? pUnit->GetReligionData()->GetReligion() : NO_RELIGION;
                 bool usefulSpread = true;
-                if (pTargetCity != NULL && eUnitRel != NO_RELIGION &&
+                if (pTargetCity != NULL && pTargetCity->getOwner() == ePlayer && eUnitRel != NO_RELIGION &&
                     pTargetCity->GetCityReligions() != NULL &&
-                    pTargetCity->GetCityReligions()->GetReligiousMajority() == eUnitRel &&
-                    pTargetCity->getOwner() == ePlayer) {
+                    pTargetCity->GetCityReligions()->GetReligiousMajority() == eUnitRel) {
                     usefulSpread = false;
                 }
                 if (usefulSpread) {
@@ -4229,7 +4228,9 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                              pCity != NULL;
                              pCity = kOther.nextCity(&ocIter)) {
                             if (!UnitsDetail::IsPlotRevealed(pCity->plot(), eTeam)) continue;
-                            if (eMyRel != NO_RELIGION && pCity->GetCityReligions() != NULL &&
+                            // Unknown majority must not affect a revealed destination.
+                            if (UnitsDetail::IsPlotVisible(pCity->plot(), eTeam) &&
+                                eMyRel != NO_RELIGION && pCity->GetCityReligions() != NULL &&
                                 pCity->GetCityReligions()->GetReligiousMajority() == eMyRel) {
                                 continue;
                             }

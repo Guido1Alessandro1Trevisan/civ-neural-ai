@@ -113,3 +113,43 @@ def test_preregistered_single_endpoint_ledger_eligibility_and_dead_end_memory(tm
         hypotheses_path=hyp,
     )
     assert rec["override_reason"].startswith("New MoE")
+
+
+@pytest.mark.parametrize("failed, missing, leaks", [
+    ({"seed": 979196, "rc": 132, "cp_leak": -1, "missing_audit": True}, 1, 0),
+    ({"rc": 0, "cp_leak": 0, "missing_audit": True}, 1, 0),
+    ({"rc": 1, "cp_leak": 2}, 0, 2),
+    ({"rc": 0, "summary_valid": False, "cp_leak": 0}, 0, 0),
+    ({"rc": 0}, 1, 0),
+    ({"cp_leak": -0.5}, 1, 0),
+    ({"cp_leak": False}, 1, 0),
+    ({"cp_leak": "unknown"}, 1, 0),
+])
+def test_attempted_games_cannot_disappear_from_audit(failed, missing, leaks):
+    clean = {"seed": 979195, "rc": 0, "cp_leak": 0, "difficulty": "king"}
+    assert evaluate_promotion_gate([clean])["checks"]["cp_leak_zero"]
+    for challenger, champion in [([clean, failed], None), ([clean], [failed])]:
+        gate = evaluate_promotion_gate(challenger, champion)
+        assert gate["verdict"] == "NO-PROMOTE"
+        assert gate["checks"]["cp_leak_zero"] is False
+        assert gate["checks"]["missing_audit_games"] == missing
+        assert gate["checks"]["total_cp_leak"] == leaks
+
+
+def test_missing_audit_prevents_milestone_even_with_zero_counter():
+    rows = [dict(difficulty="deity", seed=800000+i, official_win=True, cp_leak=0)
+            for i in range(36)]
+    rows[-1]["missing_audit"] = True
+    assert evaluate_promotion_gate(rows)["deity_milestone"] == "NONE"
+
+def test_referee_rejects_crash_without_counting_it_as_observed_leak(tmp_path):
+    import json
+    from fc_referee_audit import audit_sealed_seeds_and_eval
+
+    path = tmp_path / "eval_games.jsonl"
+    rows = [dict(rc=0, cp_leak=0), dict(rc=132, cp_leak=-1, missing_audit=True)]
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    issues, info = audit_sealed_seeds_and_eval(tmp_path, eval_jsonl_path=path)
+    assert info["eval_cp_leak_rows"] == 0
+    assert info["invalid_eval_rows"] == 1
+    assert any(x["code"] == "INVALID_EVAL_AUDIT" and x["hard_violation"] for x in issues)

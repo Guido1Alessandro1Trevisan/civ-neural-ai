@@ -2457,18 +2457,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         flush=True,
                     )
                     return 3
-                if args.strict_zero_leak and not payload["promotion_gate"]["checks"].get("cp_leak_zero", False):
-                    return 2
+                audit_passed = payload["promotion_gate"]["checks"].get("cp_leak_zero", False)
                 merged_rows = _load_jsonl_files([out_dir / "eval_games.jsonl"]) if (out_dir / "eval_games.jsonl").is_file() else []
                 total_games = int(payload.get("total_games", len(merged_rows)) or 0)
-                total_cp_leak = sum(max(0, int(r.get("cp_leak", 0) or 0)) for r in merged_rows)
-                failed_games = sum(
-                    1
-                    for r in merged_rows
-                    if int(r.get("rc", 0) or 0) != 0
-                    or r.get("summary_valid") is False
-                    or int(r.get("cp_leak", 0) or 0) < 0
-                )
+                total_cp_leak = sum(max(0, fc_eval.audit_leak_count(r)) for r in merged_rows)
+                failed_games = sum(map(fc_eval.invalid_eval_row, merged_rows))
                 map_counts = dict(
                     sorted(
                         collections.Counter(
@@ -2491,7 +2484,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     engine_sha256 = fc_eval.sha256_file(Path(args.binary))
                 receipt = {
                     "ok": bool(
-                        total_games > 0
+                        total_games == len(merged_rows) > 0
+                        and audit_passed
                         and failed_games == 0
                         and total_cp_leak == 0
                         and (not engine_env or bool(payload.get("engine_env_verified", False)))
@@ -2506,6 +2500,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     "cp_leak": total_cp_leak,
                 }
                 fc_lab_coord.write_json_atomic(out_dir / "eval_receipt.json", receipt)
+                if args.strict_zero_leak and not receipt["ok"]:
+                    return 2
                 run_succeeded = True
                 return 0
         finally:
