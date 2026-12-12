@@ -94,3 +94,22 @@ def test_summarize_antithetic_pair_filters_bad_and_pairs_exact():
     assert st["cp_leaks"] == 0
     assert st["plus_wins"] == 1 and st["minus_wins"] == 0 and st["win_discordant"] == 1
     assert st["delta_fitness_mean"] > 8.0
+
+
+def test_pair_seed_stride_gives_disjoint_openings_and_rejects_overlap():
+    import argparse
+
+    import pytest
+
+    shared = argparse.Namespace(seed_start=1300001, seeds_per_pair=48, pair_seed_stride=0)
+    assert [es.pair_seed_start(shared, k) for k in range(3)] == [1300001] * 3
+
+    disjoint = argparse.Namespace(seed_start=1300001, seeds_per_pair=48, pair_seed_stride=48)
+    starts = [es.pair_seed_start(disjoint, k) for k in range(44)]
+    blocks = [set(range(s, s + 48)) for s in starts]
+    assert len(set().union(*blocks)) == 44 * 48
+    assert max(max(b) for b in blocks) == 1300001 + 44 * 48 - 1
+
+    overlap = argparse.Namespace(seed_start=1300001, seeds_per_pair=48, pair_seed_stride=47)
+    with pytest.raises(ValueError):
+        es.pair_seed_start(overlap, 1)

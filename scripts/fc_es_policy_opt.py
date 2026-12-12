@@ -284,6 +284,20 @@ def summarize_antithetic_pair(rows: Sequence[Mapping[str, Any]]) -> Dict[str, An
     }
 
 
+def pair_seed_start(args: argparse.Namespace, pair_idx: int) -> int:
+    """First opening seed for one antithetic pair.
+
+    With `--pair-seed-stride 0` (default) every pair replays the same openings.
+    A positive stride gives each pair its own disjoint block of openings, so the
+    population mean covers `n_pairs * seeds_per_pair` openings while plus/minus
+    stay matched within the pair.
+    """
+    stride = int(getattr(args, "pair_seed_stride", 0) or 0)
+    if stride and stride < int(args.seeds_per_pair):
+        raise ValueError("--pair-seed-stride must be 0 or >= --seeds-per-pair (disjoint openings)")
+    return int(args.seed_start) + int(pair_idx) * stride
+
+
 def _run_pair_on_vm(
     vm: Dict[str, Any],
     *,
@@ -326,8 +340,8 @@ def _run_pair_on_vm(
         f"--tag {args.tag}_p{pair_idx:02d}",
         "--difficulties king",
         f"--maps {args.maps}",
-        f"--seed-start {args.seed_start}",
-        f"--global-seed-start {args.seed_start}",
+        f"--seed-start {pair_seed_start(args, pair_idx)}",
+        f"--global-seed-start {pair_seed_start(args, pair_idx)}",
         f"--n-seeds {args.seeds_per_pair}",
         f"--turns {args.turns}",
         "--temp 0.0",
@@ -526,6 +540,7 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
         "step_scale": float(args.step_scale),
         "seed_start": int(args.seed_start),
         "seeds_per_pair": int(args.seeds_per_pair),
+        "pair_seed_stride": int(getattr(args, "pair_seed_stride", 0) or 0),
         "n_pairs_requested": n_pairs,
         "n_pairs_valid": len(valid_seeds),
         "total_cp_leaks": total_cp_leaks,
@@ -554,6 +569,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--seed-start", type=int, default=1100001)
     ap.add_argument("--seeds-per-pair", type=int, default=18)
     ap.add_argument("--n-pairs", type=int, default=20)
+    ap.add_argument("--pair-seed-stride", type=int, default=0,
+                    help="0 = all pairs share openings; >= seeds-per-pair = disjoint openings per pair")
     ap.add_argument("--sigma", type=float, default=0.35)
     ap.add_argument("--step-scale", type=float, default=0.22)
     ap.add_argument("--noise-seed-base", type=int, default=50001)
