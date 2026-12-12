@@ -109,3 +109,9 @@ Measured across `960001..960072` (72 fresh King seeds) and paired diagnostics (`
 
 - **Require a matched intervention before attributing delegated behavior to a loss term.** The preceding claim about unit margin was too strong. On 985 the hybrid gained four wins over M3, within ±5 pp, and both used v11 inputs later quarantined. There was no same-panel hybrid without the margin. Confidence in the causal explanation is low until that control exists.
 - **Test early ranking on matched openings.** An end-of-game score recovers survival nearly perfectly because it includes survival. In the 984→985 pilot a T50 forecast chose the eventual winner on 40/76 split pairs, T100 on 50/75 conditional on both alive. Count missing pairs, test on fresh openings, then require independently confirmed alternatives from the same decision. An oracle that reads both futures is restricted to offline analysis.
+
+### 2026-12-12 · Information and credit in repeated openings
+
+- A mutation on never-explored terrain leaves a blind spot. Also change ownership, yield and city presence on a remembered tile while preserving the seat's memory. Include a visible positive control. Inspect the materialized headers, including inherited ones.
+- Count distinct openings and temperatures alongside episodes. On v12 two AWR batches shared 16 episode IDs. Retries of one collection share openings too. Compare a critic on disjoint seeds and report the number of mixed groups behind a ranking score. Negative explained variance on shaped returns alone cannot establish that every policy gradient is noise.
+- A full-game win after switching policies is evidence about a continuation. Identifying a particular action requires a verified change in the executed command, matched continuations and independent confirmation. Failed replication retires a label. A single mixed result does not justify online search or scale.
