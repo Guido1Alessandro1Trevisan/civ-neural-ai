@@ -4060,3 +4060,34 @@ def test_host_tensor_and_plan_regime_zero_full_world_cast():
     assert np.allclose(q_spy, q_ref, atol=1e-6)
     q_emp = trainer.resolve_plan_regime_targets_from_batch({"world_feat_emp": wf_np[:, 0, :]})
     assert np.allclose(q_emp, q_ref, atol=1e-6)
+
+
+def test_gpu_learner_fail_closed_when_cuda_unavailable(monkeypatch, tmp_path):
+    """Regression test for Bug #158: GPU learner must fail closed when CUDA is unavailable."""
+    import subprocess
+    import types
+    import fc_online_rl
+    import fc_real_bnw_rl as trainer
+
+    # 1) build_learner_env enforces CIV5_REQUIRE_CUDA=1
+    env = fc_online_rl.build_learner_env(lineage_id="test_cuda", iteration=1)
+    assert env.get("CIV5_REQUIRE_CUDA") == "1"
+
+    # 2) _resolve_gpu_python_once raises RuntimeError instead of silently falling back to "python3"
+    cfg = fc_online_rl.OnlineRLConfig(lineage_id="test_cuda", work_dir=tmp_path, dry_run=True)
+    lineage = fc_online_rl.OnlineRLLineage(cfg)
+    lineage.transfer_cmd_fn = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr="no nvidia")
+    with pytest.raises(RuntimeError, match="refusing silent CPU fallback"):
+        lineage._resolve_gpu_python_once("10.0.0.99", "civ5-rl-learner", force_probe=True)
+
+    # 3) _resolve_gpu_python_once succeeds when CUDA python is found
+    lineage.transfer_cmd_fn = lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, stdout="/usr/bin/python3\n", stderr="")
+    assert lineage._resolve_gpu_python_once("10.0.0.99", "civ5-rl-learner", force_probe=True) == "/usr/bin/python3"
+
+    # 4) cmd_train fails closed when CIV5_REQUIRE_CUDA=1 and torch.cuda.is_available() is False
+    monkeypatch.setenv("CIV5_REQUIRE_CUDA", "1")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    fake_args = types.SimpleNamespace(seed=0, require_cuda=False)
+    with pytest.raises(RuntimeError, match="CUDA required"):
+        trainer.cmd_train(fake_args)
+

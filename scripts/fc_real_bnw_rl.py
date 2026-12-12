@@ -5213,6 +5213,15 @@ def cmd_train(args: argparse.Namespace) -> int:
     from fc_space_imitation_train import SpaceDemoTensorBank
 
     torch.manual_seed(args.seed)
+    require_cuda = bool(getattr(args, "require_cuda", False)) or str(
+        os.environ.get("CIV5_REQUIRE_CUDA", "")
+    ).strip().lower() in {"1", "true", "yes"}
+    if require_cuda and not torch.cuda.is_available():
+        raise RuntimeError(
+            "[bnw-rl-train] CUDA required (--require-cuda / CIV5_REQUIRE_CUDA=1) but "
+            "torch.cuda.is_available() is False; refusing silent CPU fallback "
+            "(check nvidia-smi / NVIDIA kernel module)"
+        )
     dev = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
     use_bf16 = dev.type == "cuda"
 
@@ -7480,6 +7489,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t.add_argument("--plan-pg-coef", type=float, default=0.0, help="Weight for direct turn-level [PLAN] policy-gradient loss via recurrent_plan.compute_plan_pg_loss (0.0 disables)")
     t.add_argument("--plan-pg-ent-coef", type=float, default=0.01, help="Entropy bonus coefficient inside compute_plan_pg_loss when --plan-pg-coef > 0")
     t.add_argument("--plan-pg-smdp", action="store_true", help="Use SMDP option-level [PLAN] returns & revision-boundary masking via compute_smdp_plan_advantages")
+    t.add_argument("--require-cuda", action="store_true", help="Fail closed if torch.cuda.is_available() is False (also honored via CIV5_REQUIRE_CUDA=1)")
     t.add_argument("--plan-commit-interval", type=int, default=10, help="Fallback [PLAN] commit interval (turns) for SMDP boundary detection when plan_probs is absent or EMA mode")
     t.add_argument("--plan-smdp-lambda", type=float, default=0.0, help="SMDP option-level GAE lambda_opt (default 0.0 = exact 1-option SMDP TD return)")
     t.add_argument("--cf-rank-coef", type=float, default=0.0, help="Counterfactual ranking distillation weight lambda_1 (0.0 disables)")

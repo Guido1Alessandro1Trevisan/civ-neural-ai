@@ -5442,6 +5442,7 @@ def build_learner_env(
         "CIV5_ONLINE_LINEAGE_ID": str(lineage_id),
         "CIV5_ONLINE_ITERATION": str(int(iteration)),
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+        "CIV5_REQUIRE_CUDA": "1",
     }
 
 
@@ -6697,14 +6698,18 @@ class OnlineRLLineage:
         with self._stage_lock:
             self._staged_gpu_banks[cache_key] = rr
 
-    def _resolve_gpu_python_once(self, gpu_ip: str, gpu_name: str) -> str:
-        """Locate the CUDA-capable `python3` executable on the GPU VM once per session."""
+    def _resolve_gpu_python_once(self, gpu_ip: str, gpu_name: str, *, force_probe: bool = False) -> str:
+        """Locate the CUDA-capable `python3` executable on the GPU VM once per session.
+
+        Fails closed (raises RuntimeError) if no CUDA-capable Python is available on the
+        GPU VM, preventing silent CPU fallback and host-RAM OOM (Bug #158).
+        """
         with self._stage_lock:
             cached = self._gpu_python_exe.get(gpu_ip)
             if cached:
                 return cached
         py_bin = "python3"
-        if self.transfer_cmd_fn is subprocess.run:
+        if self.transfer_cmd_fn is subprocess.run or force_probe:
             probe_cmd = (
                 'for p in /opt/conda/bin/python3 /usr/bin/python3 "$(command -v python3 2>/dev/null)"; do '
                 'if [ -n "$p" ] && [ -x "$p" ] && "$p" -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; then '
@@ -6717,9 +6722,15 @@ class OnlineRLLineage:
                 timeout=SSH_TIMEOUT_SEC,
             )
             cand = (r.stdout or "").strip().splitlines()[0].strip() if (r.returncode == 0 and (r.stdout or "").strip()) else ""
-            if cand:
-                py_bin = cand
-                print(f"[fc_online_rl] Resolved CUDA python on {gpu_name}: {py_bin}", flush=True)
+            if not cand:
+                err_tail = (r.stderr or "").strip()[-300:]
+                raise RuntimeError(
+                    f"[fc_online_rl] No CUDA-capable Python found on GPU learner {gpu_name} ({gpu_ip}) "
+                    f"(rc={r.returncode}, stderr={err_tail!r}); refusing silent CPU fallback "
+                    "(check nvidia-smi / NVIDIA kernel module for running kernel)"
+                )
+            py_bin = cand
+            print(f"[fc_online_rl] Resolved CUDA python on {gpu_name}: {py_bin}", flush=True)
         with self._stage_lock:
             self._gpu_python_exe[gpu_ip] = py_bin
         return py_bin
