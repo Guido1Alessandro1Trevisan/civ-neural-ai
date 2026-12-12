@@ -392,21 +392,39 @@ def summarize_progress_self_awareness(registry_db: Path) -> Dict[str, Any]:
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(
-                "SELECT tag, win_rate_pct, cap_lost_frac, combat_kd, verdict FROM experiments "
+                "SELECT tag, win_rate_pct, cap_lost_frac, combat_kd, verdict, config_json FROM experiments "
                 "WHERE win_rate_pct IS NOT NULL ORDER BY id DESC LIMIT 20"
             ).fetchall()
             consec_np = 0
-            best_wr: Optional[float] = None
+            best_wr_all: Optional[float] = None
+            best_wr_powered: Optional[float] = None
+            best_wr_powered_n: Optional[int] = None
             for r in rows:
                 wr = float(r["win_rate_pct"])
-                if best_wr is None or wr > best_wr:
-                    best_wr = wr
+                if best_wr_all is None or wr > best_wr_all:
+                    best_wr_all = wr
+                n_games: Optional[int] = None
+                try:
+                    cfg_obj = json.loads(str(r["config_json"] or "{}"))
+                    if isinstance(cfg_obj, dict) and cfg_obj.get("total_games") is not None:
+                        n_games = int(cfg_obj["total_games"])
+                except (ValueError, TypeError):
+                    n_games = None
+                if n_games is not None and n_games >= 100:
+                    if best_wr_powered is None or wr > best_wr_powered:
+                        best_wr_powered = wr
+                        best_wr_powered_n = n_games
                 if str(r["verdict"] or "").upper() != "PROMOTE":
                     consec_np += 1
                 else:
                     break
             out["consecutive_no_promote"] = consec_np
-            out["best_recent_wr_pct"] = round(best_wr, 2) if best_wr is not None else None
+            chosen_best = best_wr_powered if best_wr_powered is not None else best_wr_all
+            out["best_recent_wr_pct"] = round(chosen_best, 2) if chosen_best is not None else None
+            if best_wr_powered_n is not None:
+                out["best_recent_wr_n_games"] = best_wr_powered_n
+            if best_wr_all is not None and best_wr_powered is not None and best_wr_all > best_wr_powered:
+                out["best_screen_wr_pct"] = round(best_wr_all, 2)
             out["recent_evals_checked"] = len(rows)
             if consec_np >= 3 or out["cohort_stagnation_detected"]:
                 out["stagnation_alarm"] = True

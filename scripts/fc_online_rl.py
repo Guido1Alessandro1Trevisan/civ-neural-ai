@@ -5071,6 +5071,8 @@ def build_gpu_learner_command(
     gae_lambda: float = 0.99,
     lr: float = 1.2e-5,
     ent_coef: Optional[float] = None,
+    vf_coef: Optional[float] = None,
+    crn_grpo_weight: Optional[float] = None,
     epochs: int = 3,
     loss: str = "ppo",
     vtrace_rho_bar: float = 1.2,
@@ -5177,6 +5179,8 @@ def build_gpu_learner_command(
         f"{float(lr):.6g}",
         "--ent-coef",
         f"{eff_ent_coef:.6g}",
+        *(["--vf-coef", f"{float(vf_coef):.6g}"] if vf_coef is not None else []),
+        *(["--crn-grpo-weight", f"{float(crn_grpo_weight):.6g}"] if crn_grpo_weight is not None else []),
         "--v-win-min",
         f"{float(v_win_min):.6g}",
         "--v-win-max",
@@ -5671,6 +5675,8 @@ class OnlineRLConfig:
     loss: str = "ppo"
     lr: float = 1.2e-5
     ent_coef: Optional[float] = None
+    vf_coef: Optional[float] = None
+    crn_grpo_weight: Optional[float] = None
     epochs: int = 3
     max_sub_kl_stop: float = 0.10
     curriculum_stage: str = "prince_king"
@@ -9235,6 +9241,8 @@ class OnlineRLLineage:
                 gae_lambda=config.gae_lambda,
                 lr=config.lr,
                 ent_coef=config.ent_coef,
+                vf_coef=config.vf_coef,
+                crn_grpo_weight=config.crn_grpo_weight,
                 epochs=config.epochs,
                 loss=config.loss,
                 max_sub_kl_stop=config.max_sub_kl_stop,
@@ -10521,6 +10529,8 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--loss", choices=("ppo", "cispo", "awr"), default="ppo", help="Policy loss for real_bnw_rl trainer (default ppo)")
     parser.add_argument("--lr", type=float, default=1.2e-5, help="Learner LR for online RL update (default 1.2e-5)")
     parser.add_argument("--ent-coef", type=float, default=None, help="Override PPO entropy bonus coef (default mode-based 0.005/0.008)")
+    parser.add_argument("--vf-coef", type=float, default=None, help="Override value-head loss weight (e.g. 0.0 for critic-free CRN-GRPO)")
+    parser.add_argument("--crn-grpo-weight", type=float, default=None, help="Override same-seed CRN-GRPO blend weight in [0,1] (default 0.25; 1.0 = pure critic-free CRN-GRPO)")
     parser.add_argument("--epochs", type=int, default=3, help="Epochs per online RL update (default 3)")
     parser.add_argument("--max-sub-kl-stop", type=float, default=0.10, help="Per-subsystem KL early-stop/rollback ceiling inside trainer (default 0.10)")
     parser.add_argument(
@@ -10737,6 +10747,8 @@ def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
         loss=str(getattr(args, "loss", "ppo") or "ppo"),
         lr=float(getattr(args, "lr", 1.2e-5)),
         ent_coef=(float(args.ent_coef) if getattr(args, "ent_coef", None) is not None else None),
+        vf_coef=(float(args.vf_coef) if getattr(args, "vf_coef", None) is not None else None),
+        crn_grpo_weight=(float(args.crn_grpo_weight) if getattr(args, "crn_grpo_weight", None) is not None else None),
         epochs=int(getattr(args, "epochs", 3)),
         max_sub_kl_stop=float(getattr(args, "max_sub_kl_stop", 0.10)),
         curriculum_stage=str(getattr(args, "curriculum_stage", "prince_king") or "prince_king"),

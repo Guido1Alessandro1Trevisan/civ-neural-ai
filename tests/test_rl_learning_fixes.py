@@ -3938,3 +3938,56 @@ def test_r6_accrued_debt_monotone_across_survival_gates():
                 rows, total, seat_rows=rows, cap_loss_turn=c, reward_v6_event=True)
             scores.append(sum(.9985 ** t * r for t, r in rewards.items()))
         assert min(np.diff(scores)) >= -1e-9
+
+
+def test_critic_free_crn_grpo_weight_and_vf_coef_wiring(tmp_path: Path) -> None:
+    """Verify crn_grpo_weight=1.0 produces 100% critic-free exact same-seed group advantages and CLI forwards --vf-coef / --crn-grpo-weight."""
+    # 4 episodes on the same (diff=1, seed=42): 1 winner (ret=3.0) and 3 losers (ret=0.0),
+    # with deliberately adversarial raw_adv (critic noise opposite to real outcome!)
+    n_ep = 4
+    turns_per_ep = 3
+    n = n_ep * turns_per_ep
+    train_idx = torch.arange(n, dtype=torch.long)
+    raw_adv = torch.tensor(
+        [-9.0, -9.0, -9.0, +5.0, +5.0, +5.0, +2.0, +2.0, +2.0, +2.0, +2.0, +2.0],
+        dtype=torch.float32,
+    )
+    ret = torch.tensor(
+        [3.0, 2.9, 2.8, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        dtype=torch.float32,
+    )
+    diff_id = torch.ones(n, dtype=torch.long)
+    seed_t = torch.full((n,), 42, dtype=torch.long)
+    ep_id = torch.tensor([1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4], dtype=torch.long)
+    turn_t = torch.tensor([0, 1, 2] * n_ep, dtype=torch.long)
+
+    adv_cf, stats_cf = bnw_rl.normalize_training_advantages(
+        train_idx, raw_adv, ret, diff_id, seed_t, ep_id,
+        crn_grpo=True, crn_grpo_weight=1.0, min_group_episodes=4, min_group_decisions=4,
+        turn_t=turn_t,
+    )
+    assert stats_cf["crn_grpo_multi_ep_groups"] == 1
+    assert stats_cf["crn_grpo_multi_ep_frac"] == pytest.approx(1.0)
+    # Critic noise (-9.0 on winner) MUST be 100% ignored when crn_grpo_weight=1.0!
+    assert (adv_cf[:3] > 1.0).all()
+    assert (adv_cf[3:] < 0.0).all()
+    assert torch.allclose(adv_cf[:3], adv_cf[0].expand(3))
+
+    # CLI & OnlineRLConfig pass-through for --crn-grpo-weight and --vf-coef
+    ap = online_rl.build_arg_parser()
+    args = ap.parse_args(["plan", "--lineage-id", "grpo_cf", "--loss", "cispo", "--crn-grpo-weight", "1.0", "--vf-coef", "0.0"])
+    cfg = online_rl._config_from_args(args)
+    assert cfg.crn_grpo_weight == pytest.approx(1.0)
+    assert cfg.vf_coef == pytest.approx(0.0)
+    cmd = online_rl.build_gpu_learner_command(
+        init_cvfc=tmp_path / "in.cvfc",
+        anchor_cvfc=tmp_path / "anc.cvfc",
+        rl_batch=str(tmp_path / "b.npz"),
+        out_cvfc=tmp_path / "out.cvfc",
+        metrics_json=tmp_path / "m.json",
+        loss="cispo",
+        vf_coef=0.0,
+        crn_grpo_weight=1.0,
+    )
+    assert "--vf-coef" in cmd and cmd[cmd.index("--vf-coef") + 1] == "0"
+    assert "--crn-grpo-weight" in cmd and cmd[cmd.index("--crn-grpo-weight") + 1] == "1"

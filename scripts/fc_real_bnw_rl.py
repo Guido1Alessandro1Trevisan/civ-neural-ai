@@ -5738,6 +5738,7 @@ def cmd_train(args: argparse.Namespace) -> int:
         seed_t,
         ep_id_t,
         crn_grpo=bool(args.crn_grpo),
+        crn_grpo_weight=float(getattr(args, "crn_grpo_weight", DEFAULT_CRN_GRPO_WEIGHT)),
         done_t=done_adv_t,
         cf_score_t=adv_cf_t,
         turn_t=adv_turn_t,
@@ -7365,7 +7366,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t.add_argument("--space-bank", default="")
     t.add_argument("--space-coef", type=float, default=0.25)
     t.add_argument("--loss", choices=("ppo", "cispo", "awr"), default="ppo")
-    t.add_argument("--crn-grpo", action="store_true", help="Compute exact same-seed CRN GRPO group-relative advantages on complete groups (n_eps>=3, 0.25*group + 0.75*critic)")
+    t.add_argument("--crn-grpo", action="store_true", help="Compute exact same-seed CRN GRPO group-relative advantages on complete groups (n_eps>=4)")
+    t.add_argument("--crn-grpo-weight", type=float, default=DEFAULT_CRN_GRPO_WEIGHT, help="Blend weight w_grpo in [0,1] for exact same-seed CRN-GRPO vs per-difficulty critic GAE (default 0.25; 1.0 = pure critic-free CRN-GRPO)")
     t.add_argument("--awr-beta", type=float, default=1.0)
     t.add_argument("--space-turn-aug", action="store_true", help="Augment turn fraction on Space demo bank so ERA_FUTURE generalizes to Turn-0 T240..T325")
     t.add_argument("--epochs", type=int, default=4)

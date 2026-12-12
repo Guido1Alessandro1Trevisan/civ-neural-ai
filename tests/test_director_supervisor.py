@@ -277,6 +277,26 @@ def test_supervisor_runs_both_councils_and_injects_dossiers_into_director(tmp_pa
     )
     assert "PROGRESS SELF-AWARENESS ALARM" in p_alarm
 
+    # Regression (Council Seat 2 bug): 36-game screen WR must not overwrite >=100-game replicate WR
+    mem.record_experiment(
+        tag="v13_rep_819",
+        win_rate_pct=20.76,
+        verdict="NO-PROMOTE",
+        config={"total_games": 819},
+        db_path=cfg.registry_db,
+    )
+    mem.record_experiment(
+        tag="v13_screen_36",
+        win_rate_pct=33.33,
+        verdict="NO-PROMOTE",
+        config={"total_games": 36},
+        db_path=cfg.registry_db,
+    )
+    pa2 = sup.summarize_progress_self_awareness(cfg.registry_db)
+    assert pa2["best_recent_wr_pct"] == 20.76
+    assert pa2["best_recent_wr_n_games"] == 819
+    assert pa2["best_screen_wr_pct"] == 33.33
+
 
 def test_supervisor_runs_specialists_and_injects_digest_into_councils_and_director(tmp_path: Path) -> None:
     assert sup.DirectorConfig(repo_dir=tmp_path).enable_specialists is True
