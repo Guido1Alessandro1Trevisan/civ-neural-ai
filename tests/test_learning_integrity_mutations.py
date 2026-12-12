@@ -2175,3 +2175,75 @@ def test_credit_boundary_mutations(monkeypatch, mutation, expected):
         monkeypatch.setattr(gate.bnw_rl, "compute_clipped_is_ratio", clamped)
     result = gate.check_credit_boundaries()
     assert not result["ok"] and any(expected in reason for reason in result["reasons"])
+
+
+@pytest.mark.parametrize("arm", ["real", "perm"])
+@pytest.mark.parametrize("mutation", ["rollback", "identical", "empty", "missing_epoch", "stale", "bad_kl"])
+def test_highbatch_rejects_invalid_student(tmp_path, arm, mutation):
+    """A successful wrapper and small restored KL cannot make a rollback a treatment."""
+    import hashlib
+    from fc_highbatch_eval import validate_pair
+
+    base = tmp_path / "base.cvfc"
+    base.write_bytes(b"parent")
+    students = {}
+    for name in ("real", "perm"):
+        p = tmp_path / name / "student.cvfc"
+        students[name] = p
+        (p.parent / "iter_0001").mkdir(parents=True)
+        p.write_bytes(name.encode())
+        (p.parent / "train_metrics.json").write_text(json.dumps({
+            "ok": True, "student_sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+        }))
+        report = dict(optimizer_samples=1024, last_epoch={"epoch": 1},
+                      out_cvfc=p.name, val_max_sub_kl=0.00036)
+        (p.parent / "iter_0001/metrics.json").write_text(json.dumps(report))
+    validate_pair(base, **students)
+    student = students[arm]
+    if mutation == "rollback":
+        report["last_epoch"]["rolled_back_to_epoch"] = 0
+    elif mutation == "missing_epoch":
+        del report["last_epoch"]
+    elif mutation == "bad_kl":
+        report["val_max_sub_kl"] = float("nan")
+    else:
+        student.write_bytes({"identical": b"parent", "empty": b"", "stale": b"other"}[mutation])
+    (student.parent / "iter_0001/metrics.json").write_text(json.dumps(report))
+    with pytest.raises(RuntimeError, match={"identical": "identical", "empty": "empty"}.get(mutation)):
+        validate_pair(base, **students)
+
+
+def test_plan_fp16_solvency_boundaries():
+    import torch
+    import fc_real_bnw_rl as rl
+
+    gold, gpt = np.meshgrid(np.arange(53), np.arange(-8, 2))
+    expected = ((gold <= 1) & (gpt < 0)) | ((gold < 50) & (gpt <= -5))
+    wf = np.zeros((gold.size, 24), dtype=np.float16)
+    wf[:, 4] = np.log1p(gold.ravel().astype(np.float32)) / 8
+    wf[:, 5] = gpt.ravel().astype(np.float32) / 100
+    for targets in (rl.resolve_plan_regime_soft_targets(wf, label_smooth_eps=0),
+                    rl.build_space_plan_soft_targets_torch(torch.from_numpy(wf), label_smooth_eps=0).numpy()):
+        np.testing.assert_array_equal(targets[:, 4] > 0, expected.ravel())
+
+
+def test_cap_risk_sidecar_provenance(tmp_path):
+    import torch
+    import fc_real_bnw_rl as rl
+    from civ_ai.civ5.models.pure_civformer import PureCivFormer
+
+    model = PureCivFormer(world_layers=1, action_layers=1, n_plans=10)
+    path = tmp_path / "critic.pt"
+    rl.save_critic_sidecar(model, path)
+    assert not rl.load_critic_sidecar(model, path)["cap_risk_head_trained"]
+    rl.save_critic_sidecar(model, path, cap_risk_head_trained=True)
+    assert rl.load_critic_sidecar(model, path)["cap_risk_head_trained"]
+    raw = torch.load(path, weights_only=True)
+    del raw["cap_risk_head_trained"]
+    torch.save(raw, path)
+    info = rl.load_critic_sidecar(model, path)
+    assert info["cap_risk_head_loaded"] and not info["cap_risk_head_trained"]
+    raw["cap_risk_head_trained"] = True
+    del raw["training_heads_state_dict"]["cap_risk_20t_head.bias"]
+    torch.save(raw, path)
+    assert not rl.load_critic_sidecar(model, path)["cap_risk_head_trained"]

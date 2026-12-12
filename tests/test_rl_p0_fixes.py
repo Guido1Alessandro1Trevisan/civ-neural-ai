@@ -988,9 +988,9 @@ def test_torch_ppo_negative_advantage_nonzero_autograd_at_ratio_1_5() -> None:
     assert float(cur_lp.grad[1].item()) == pytest.approx(0.0, abs=1e-6)
 
 
-def test_v_win_max_3_3_forwarding_and_independent_mc_val_wiring(tmp_path: Path) -> None:
-    assert bnw_rl.DEFAULT_RL_V_WIN_MAX == pytest.approx(3.3)
-    assert online_rl.DEFAULT_RL_V_WIN_MAX == pytest.approx(3.3)
+def test_v_win_support_forwarding_and_independent_mc_val_wiring(tmp_path: Path) -> None:
+    assert bnw_rl.DEFAULT_RL_V_WIN_MAX == pytest.approx(3.8)
+    assert online_rl.DEFAULT_RL_V_WIN_MAX == pytest.approx(3.8)
 
     cmd_def = online_rl.build_gpu_learner_command(
         init_cvfc=tmp_path / "pi_0000.cvfc",
@@ -999,8 +999,8 @@ def test_v_win_max_3_3_forwarding_and_independent_mc_val_wiring(tmp_path: Path) 
         out_cvfc=tmp_path / "pi_0001.cvfc",
         metrics_json=tmp_path / "metrics.json",
     )
-    assert "--v-win-min" in cmd_def and float(cmd_def[cmd_def.index("--v-win-min") + 1]) == pytest.approx(-1.0)
-    assert "--v-win-max" in cmd_def and float(cmd_def[cmd_def.index("--v-win-max") + 1]) == pytest.approx(3.3)
+    assert "--v-win-min" in cmd_def and float(cmd_def[cmd_def.index("--v-win-min") + 1]) == pytest.approx(-1.5)
+    assert "--v-win-max" in cmd_def and float(cmd_def[cmd_def.index("--v-win-max") + 1]) == pytest.approx(3.8)
 
     cmd_custom = online_rl.build_gpu_learner_command(
         init_cvfc=tmp_path / "pi_0000.cvfc",
@@ -1008,10 +1008,10 @@ def test_v_win_max_3_3_forwarding_and_independent_mc_val_wiring(tmp_path: Path) 
         rl_batch="/tmp/batch.npz",
         out_cvfc=tmp_path / "pi_0001.cvfc",
         metrics_json=tmp_path / "metrics.json",
-        v_win_min=-1.5,
+        v_win_min=-1.2,
         v_win_max=3.5,
     )
-    assert float(cmd_custom[cmd_custom.index("--v-win-min") + 1]) == pytest.approx(-1.5)
+    assert float(cmd_custom[cmd_custom.index("--v-win-min") + 1]) == pytest.approx(-1.2)
     assert float(cmd_custom[cmd_custom.index("--v-win-max") + 1]) == pytest.approx(3.5)
 
     # Structural check: offline_val evaluates against independent realized MC `mc_returns_t` and `> 0.0` outcome

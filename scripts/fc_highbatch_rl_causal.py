@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import collections
 import concurrent.futures
+import hashlib
 import json
 import os
 import shlex
@@ -33,6 +34,7 @@ for p in (str(REPO_ROOT / "scripts"), str(REPO_ROOT / "src")):
 
 import fc_eval_fleet  # noqa: E402
 import fc_online_rl  # noqa: E402
+from fc_highbatch_eval import validate_student
 
 
 KING_MIX = {"difficulty_weights": {"king": 1.0}, "peaceful_anchor": {"share": 0.0},
@@ -241,6 +243,9 @@ def train_arm_on_gpu(
     )
     lineage = fc_online_rl.OnlineRLLineage(cfg)
     student_out = arm_dir / f"student_{arm}.cvfc"
+    receipt = arm_dir / "train_metrics.json"
+    if student_out.exists() or receipt.exists():
+        raise FileExistsError(f"Use a fresh arm directory: {arm_dir}")
     remote_dir = None
     try:
         lineage.fleet.acquire_and_start_gpu(fc_online_rl.parse_gpu_vm_spec(gpu_vm_name), note=f"hb-rl:{arm_prefix}_{arm}")
@@ -286,7 +291,16 @@ def train_arm_on_gpu(
         student, metrics = lineage._run_gpu_train_step_once(1, base_ckpt, base_ckpt, student_out, tel, cfg)
         if student != student_out or not student_out.is_file():
             raise RuntimeError("missing student output")
-        (arm_dir / "train_metrics.json").write_text(json.dumps({"ok": True, "loss": loss_name, "score_source": score_source, "metrics": vars(metrics)}, indent=2, default=str))
+        result = dict(ok=False, loss=loss_name, score_source=score_source, metrics=vars(metrics),
+                      base_sha256=hashlib.sha256(base_ckpt.read_bytes()).hexdigest())
+        try:
+            result["student_sha256"] = validate_student(base_ckpt, student_out, cfg.epochs)
+            result["ok"] = True
+        except Exception as exc:
+            result["error"] = str(exc)
+            raise
+        finally:
+            receipt.write_text(json.dumps(result, indent=2, default=str))
         print(f"[hb-rl:{arm_prefix}_{arm}] GPU train complete -> {student_out}", flush=True)
     finally:
         try:

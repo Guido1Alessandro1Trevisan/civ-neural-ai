@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -15,6 +16,35 @@ for p in (str(REPO_ROOT / "scripts"), str(REPO_ROOT / "src")):
         sys.path.insert(0, p)
 
 from fc_gpu_shard_merge import official_labels
+
+
+def validate_student(base: Path, student: Path, epochs: int | None = None) -> str:
+    """Require a completed, retained update before opening the holdout."""
+    report = json.loads((student.parent / "iter_0001" / "metrics.json").read_text())
+    last = report.get("last_epoch") or {}
+    if last.get("rolled_back_to_epoch") is not None or report.get("rolled_back_to_epoch") is not None:
+        raise RuntimeError(f"{student}: rolled back, causal comparison invalid")
+    if (not last.get("epoch") or (epochs is not None and last["epoch"] != epochs)
+            or not (report.get("optimizer_samples") or 0) > 0
+            or Path(report.get("out_cvfc") or "").name != student.name):
+        raise RuntimeError(f"{student}: missing or incomplete training evidence")
+    kl = report.get("val_max_sub_kl")
+    if kl is None or not 0 <= kl <= 0.15:
+        raise RuntimeError(f"{student}: invalid validation KL {kl}")
+    digest = hashlib.sha256(student.read_bytes()).hexdigest()
+    if not student.stat().st_size or digest == hashlib.sha256(base.read_bytes()).hexdigest():
+        raise RuntimeError(f"{student}: empty or identical to parent")
+    return digest
+
+
+def validate_pair(base: Path, real: Path, perm: Path) -> None:
+    parent_digest = hashlib.sha256(base.read_bytes()).hexdigest()
+    for student in (real, perm):
+        digest = validate_student(base, student)
+        receipt = json.loads((student.parent / "train_metrics.json").read_text())
+        if (receipt.get("ok") is not True or receipt.get("student_sha256", digest) != digest
+                or receipt.get("base_sha256", parent_digest) != parent_digest):
+            raise RuntimeError(f"{student}: invalid training receipt")
 
 
 def passes_causal_screen(raw, stratified, raw_lower, stratified_lower, real_flips) -> bool:
@@ -114,6 +144,9 @@ def main():
     args = ap.parse_args()
     torch.set_num_threads(min(4, torch.get_num_threads()))
     root = Path(args.out_dir)
+    real_ckpt = args.real_checkpoint or str(root / "gpu_real" / "student_real.cvfc")
+    perm_ckpt = args.perm_checkpoint or str(root / "gpu_perm" / "student_perm.cvfc")
+    validate_pair(Path(args.base_checkpoint), Path(real_ckpt), Path(perm_ckpt))
     split = json.loads((root / "split.json").read_text())
     holdout_shards = [Path(p) for p in split["holdout_shards"]]
 
@@ -122,8 +155,6 @@ def main():
         with np.load(sp, allow_pickle=False) as z:
             train_seeds.update(map(int, np.unique(z["seed"])))
     seen = set()
-    real_ckpt = args.real_checkpoint or str(root / "gpu_real" / "student_real.cvfc")
-    perm_ckpt = args.perm_checkpoint or str(root / "gpu_perm" / "student_perm.cvfc")
     nets = [
         load_cvfc_binary(args.base_checkpoint).eval(),
         load_cvfc_binary(real_ckpt).eval(),

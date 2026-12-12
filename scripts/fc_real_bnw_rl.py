@@ -1079,7 +1079,9 @@ def compute_behavior_log_probs(
     return lp_beh.gather(1, chosen_idx.unsqueeze(1)).squeeze(1)
 
 
-def save_critic_sidecar(model: Any, path: Union[str, Path]) -> Path:
+def save_critic_sidecar(
+    model: Any, path: Union[str, Path], *, cap_risk_head_trained: bool = False,
+) -> Path:
     """Atomically save `model.training_heads` state_dict + `V_win` range metadata to `<cvfc>.critic.pt`."""
     import torch
 
@@ -1088,6 +1090,7 @@ def save_critic_sidecar(model: Any, path: Union[str, Path]) -> Path:
     th = model.training_heads
     payload = {
         "format": "civ5_critic_sidecar_v1",
+        "cap_risk_head_trained": bool(cap_risk_head_trained),
         "training_heads_state_dict": {k: v.detach().cpu() for k, v in th.state_dict().items()},
         "v_win_min": float(getattr(th, "v_win_min", float(th.win_supports[0].item()))),
         "v_win_max": float(getattr(th, "v_win_max", float(th.win_supports[-1].item()))),
@@ -1199,6 +1202,8 @@ def load_critic_sidecar(
         "legacy_sidecar": bool(is_legacy_sidecar),
         "range_preserved": bool(range_preserved),
         "cap_risk_head_loaded": cap_risk_head_loaded,
+        # Legacy sidecars include random heads even when the auxiliary loss was off.
+        "cap_risk_head_trained": cap_risk_head_loaded and raw.get("cap_risk_head_trained") is True,
         "missing_keys": list(incompat.missing_keys),
         "unexpected_keys": list(incompat.unexpected_keys),
     }
@@ -3323,8 +3328,8 @@ def resolve_safe_p_threat(
 ) -> Any:
     """Compute leak-free, warmup-safe `p_threat` in `[0, 1]` for `dual_anchor` & `--threat-kl-peace-mult`.
 
-    - When `cap_risk_head_trained=True` (either loaded from a `.critic.pt` sidecar on Epoch 1
-      or trained with `--cap-risk-aux-coef > 0` after Epoch 1), uses `sigmoid(cap_risk_logit)`
+    - When `cap_risk_head_trained=True` (either certified by a `.critic.pt` sidecar on Epoch 1
+      or updated on valid labels in an accepted epoch), uses `sigmoid(cap_risk_logit)`
       blended 50/50 with valid ground-truth `cap_risk_20t_label`.
     - When `cap_risk_head_trained=False`, NEVER uses randomly initialized `sigmoid(0) ~ 0.50`
       logits; instead uses ground-truth `cap_risk_20t_label` (where valid) combined with
@@ -4267,7 +4272,7 @@ def resolve_plan_regime_soft_targets(
 
     Algebraically reconstructs `is_bankrupt` from `world_feat[:, 0, 4]` (`EF_GOLD_LOG`) and
     `world_feat[:, 0, 5]` (`EF_GPT_NORM`) (not stored as a separate `.npz` key):
-      `gold = expm1(max(0, wf0[:, 4]) * 8.0)`, `gpt = wf0[:, 5] * 100.0`,
+      Round the decoded integer treasury and net GPT before applying thresholds.
       `is_bankrupt = ((gold <= 1.0) & (gpt < 0.0)) | ((gpt <= -5.0) & (gold < 50.0))`.
 
     Group weights before per-row normalization + label smoothing (`eps=0.03`):
@@ -4299,8 +4304,9 @@ def resolve_plan_regime_soft_targets(
             raise ValueError(f"Expected 2D or 3D world_feat, got shape {wf.shape}")
 
     n = int(wf0.shape[0])
-    gold = np.expm1(np.maximum(wf0[:, _EMP_EF_GOLD_LOG], 0.0) * 8.0)
-    gpt = wf0[:, _EMP_EF_GPT_NORM] * 100.0
+    # Both engine fields are integers. FP16 storage moves 1, 50 and -5 across boundaries.
+    gold = np.rint(np.expm1(np.maximum(wf0[:, _EMP_EF_GOLD_LOG], 0.0) * 8.0))
+    gpt = np.rint(wf0[:, _EMP_EF_GPT_NORM] * 100.0)
     is_bankrupt = ((gold <= 1.0) & (gpt < 0.0)) | ((gpt <= -5.0) & (gold < 50.0))
 
     if cap_risk_label is not None and cap_risk_valid is not None:
@@ -4380,8 +4386,8 @@ def build_space_plan_soft_targets_torch(
     wf0_f = wf0.float()
     n = int(wf0_f.shape[0])
     dev = wf0_f.device
-    gold = torch.expm1(wf0_f[:, _EMP_EF_GOLD_LOG].clamp(min=0.0) * 8.0)
-    gpt = wf0_f[:, _EMP_EF_GPT_NORM] * 100.0
+    gold = torch.expm1(wf0_f[:, _EMP_EF_GOLD_LOG].clamp(min=0.0) * 8.0).round()
+    gpt = (wf0_f[:, _EMP_EF_GPT_NORM] * 100.0).round()
     is_bankrupt = ((gold <= 1.0) & (gpt < 0.0)) | ((gpt <= -5.0) & (gold < 50.0))
 
     solv = is_bankrupt | (wf0_f[:, _EMP_EF_SUPPLY_RATIO] > 0.95)
@@ -5959,7 +5965,7 @@ def cmd_train(args: argparse.Namespace) -> int:
     threat_kl_peace_mult = float(getattr(args, "threat_kl_peace_mult", 1.0))
     threat_kl_threat_mult = float(getattr(args, "threat_kl_threat_mult", 1.0))
     threat_kl_active = (threat_kl_peace_mult != 1.0) or (threat_kl_threat_mult != 1.0)
-    cap_risk_head_loaded = bool(critic_sidecar_info.get("cap_risk_head_loaded", False))
+    cap_risk_head_trained = bool(critic_sidecar_info.get("cap_risk_head_trained", False))
     dual_anchor_sub12_coef = (
         max(0.0, float(getattr(args, "dual_anchor_sub12_coef", DEFAULT_DUAL_ANCHOR_SUB12_COEF)))
         if is_dual_anchor
@@ -6484,7 +6490,7 @@ def cmd_train(args: argparse.Namespace) -> int:
                             cap_risk_logit=cr_out.get("cap_risk_20t_logit"),
                             cap_risk_label=(cap_risk_label_t[idx] if cap_risk_label_t is not None else None),
                             cap_risk_valid=(cap_risk_valid_t[idx] if cap_risk_valid_t is not None else None),
-                            cap_risk_head_trained=bool(cap_risk_head_loaded or (cap_risk_active and ep > 1)),
+                            cap_risk_head_trained=cap_risk_head_trained,
                         )
                     # Moving R-NaD symmetric KL magnet to pi_{k-1} (reverse KL clamps mass leaking onto p_ref~0 actions!)
                     if old_logits_ref is not None and cur_ema_kl_coef > 0.0:
@@ -6863,6 +6869,13 @@ def cmd_train(args: argparse.Namespace) -> int:
                 break
             best_safe_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
             best_safe_ep = ep
+            # A rejected epoch must never lend credibility to the restored head.
+            if cap_risk_active and ep_cap_probs and cap_m["n_valid"] > 0:
+                cap_risk_head_trained |= any(
+                    not torch.equal(t, pre_ep_state[k])
+                    for k, t in best_safe_state.items()
+                    if k.startswith("training_heads.cap_risk_20t_head.")
+                )
     finally:
         tb_writer.flush()
         tb_writer.close()
@@ -7101,7 +7114,8 @@ def cmd_train(args: argparse.Namespace) -> int:
                     if v_cf_mb > 0.0:
                         v_cf_sum += v_cf_mb
                         v_cf_active_mb += 1
-                if cap_risk_label_t is not None and cap_risk_valid_t is not None and "cap_risk_20t_logit" in cr_out:
+                if (cap_risk_head_trained and cap_risk_label_t is not None
+                        and cap_risk_valid_t is not None and "cap_risk_20t_logit" in cr_out):
                     v_cap_p.append(torch.sigmoid(cr_out["cap_risk_20t_logit"].float()).cpu().numpy())
                     v_cap_l.append(cap_risk_label_t[vidx].cpu().numpy())
                     v_cap_v.append(cap_risk_valid_t[vidx].cpu().numpy())
@@ -7296,7 +7310,7 @@ def cmd_train(args: argparse.Namespace) -> int:
     export_cvfc_binary(model, out_p)
     save_sidecar_arg = str(getattr(args, "save_critic_sidecar", "") or "").strip()
     out_critic_sidecar = Path(save_sidecar_arg) if save_sidecar_arg else critic_sidecar_path(out_p)
-    save_critic_sidecar(model, out_critic_sidecar)
+    save_critic_sidecar(model, out_critic_sidecar, cap_risk_head_trained=cap_risk_head_trained)
     raw_rho_bar_rep = getattr(args, "vtrace_rho_bar", None)
     if raw_rho_bar_rep is not None:
         eff_rho_bar_rep = float(raw_rho_bar_rep) if float(raw_rho_bar_rep) > 0.0 else None
@@ -7343,6 +7357,7 @@ def cmd_train(args: argparse.Namespace) -> int:
         "v_win_clamped_frac": round(float(v_win_clamped_frac), 6),
         "init_critic_sidecar": critic_sidecar_info.get("path"),
         "critic_sidecar_loaded": bool(critic_sidecar_info.get("loaded", False)),
+        "cap_risk_head_trained": cap_risk_head_trained,
         "out_critic_sidecar": str(out_critic_sidecar),
         "val_explained_variance": (offline_val["val_explained_variance"] if offline_val is not None else None),
         "val_v_loss": (offline_val["val_v_loss"] if offline_val is not None else None),
@@ -7510,8 +7525,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t.add_argument("--threat-kl-threat-mult", type=float, default=1.0, help="Threatened-state KL anchor multiplier using cap_risk_20t threat probability")
     t.add_argument("--sub12-kl-mult", type=float, default=1.0, help="Static reference-KL multiplier on SUB 12 (SUB_DIPLOMACY_PROACTIVE) decisions (e.g. 4.0 to keep val_policy_drift_by_subsystem[12] <= 0.02 even when --space-coef 0)")
     t.add_argument("--val-frac", type=float, default=0.0, help="Map-grouped held-out validation fraction (e.g. 0.10) for offline variant ranking")
-    t.add_argument("--v-win-min", type=float, default=DEFAULT_RL_V_WIN_MIN, help="Lower bound of V_win HL-Gauss critic supports (default -1.0; covers early deaths & Space wins)")
-    t.add_argument("--v-win-max", type=float, default=DEFAULT_RL_V_WIN_MAX, help="Upper bound of V_win HL-Gauss critic supports (default 3.3; 0%% clamping up to deity_v4_monotone theoretical max 3.25)")
+    t.add_argument("--v-win-min", type=float, default=DEFAULT_RL_V_WIN_MIN, help="Lower bound of V_win HL-Gauss critic supports (default %(default)s)")
+    t.add_argument("--v-win-max", type=float, default=DEFAULT_RL_V_WIN_MAX, help="Upper bound of V_win HL-Gauss critic supports (default %(default)s)")
     t.add_argument("--init-critic-sidecar", default="", help="Optional .critic.pt sidecar to initialize persistent critic/aux heads (auto-detects sibling <init-cvfc>.critic.pt when omitted)")
     t.add_argument("--save-critic-sidecar", default="", help="Optional output path for persistent critic/aux heads sidecar (defaults to sibling <out-cvfc>.critic.pt)")
     t.add_argument("--freeze-backbone", action="store_true")
