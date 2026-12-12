@@ -1,0 +1,96 @@
+"""Unit tests for Antithetic CRN-ES PureCivFormer optimizer (`scripts/fc_es_policy_opt.py`)."""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+for p in (str(REPO_ROOT / "scripts"), str(REPO_ROOT / "src")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+import fc_es_policy_opt as es
+from civ_ai.civ5.models.pure_civformer import PureCivFormer, export_cvfc_binary, load_cvfc_binary
+
+
+def test_es_fitness_strict_win_and_survival_dominance():
+    slow_win = es.compute_es_fitness({
+        "official_win": True, "non_time_win": False, "end_turn": 330,
+        "cap_lost": False, "ss_parts_added": 0, "t200_sci": 50,
+        "major_combat_kills": 0, "major_combat_losses": 50,
+        "bankrupt_turns": 100, "unhappy_turns": 100,
+    })
+    rich_kept_loss = es.compute_es_fitness({
+        "official_win": False, "non_time_win": False, "end_turn": 329,
+        "cap_lost": False, "ss_parts_added": 6, "t200_sci": 900,
+        "major_combat_kills": 50, "major_combat_losses": 1,
+        "bankrupt_turns": 0, "unhappy_turns": 0,
+    })
+    poor_kept_loss = es.compute_es_fitness({
+        "official_win": False, "non_time_win": False, "end_turn": 329,
+        "cap_lost": False, "ss_parts_added": 0, "t200_sci": 0,
+        "major_combat_kills": 0, "major_combat_losses": 50,
+        "bankrupt_turns": 100, "unhappy_turns": 100,
+    })
+    rich_cap_lost = es.compute_es_fitness({
+        "official_win": False, "non_time_win": False, "end_turn": 329,
+        "cap_lost": True, "cap_loss_turn": 328, "ss_parts_added": 6, "t200_sci": 900,
+        "major_combat_kills": 50, "major_combat_losses": 1,
+        "bankrupt_turns": 0, "unhappy_turns": 0,
+    })
+    assert slow_win > rich_kept_loss + 5.0
+    assert poor_kept_loss > rich_cap_lost + 1.0
+
+
+def test_derange_weights_fixed_point_free():
+    w = [float(i) for i in range(1, 21)]
+    d = es.derange_weights(w, seed=12345)
+    assert sorted(d) == sorted(w)
+    assert all(a != b for a, b in zip(w, d))
+
+
+def test_antithetic_pair_and_matched_norm_causal_step(tmp_path: Path):
+    m = PureCivFormer()
+    base = tmp_path / "base.cvfc"
+    export_cvfc_binary(m, str(base))
+
+    p_plus, p_minus = es.export_perturbed_pair(base, tmp_path / "pairs", 0, 1001, sigma=0.25)
+    mp = load_cvfc_binary(str(p_plus)).state_dict()
+    mm = load_cvfc_binary(str(p_minus)).state_dict()
+    mb = load_cvfc_binary(str(base)).state_dict()
+    # Exact antithetic symmetry around base
+    for n in es.ES_HEAD_NAMES:
+        mid = 0.5 * (mp[n] + mm[n])
+        assert torch.allclose(mid, mb[n], atol=1e-5)
+    # Non-ES trunk weights remain byte-identical
+    assert torch.equal(mp["world_blocks.0.qkv.weight"], mb["world_blocks.0.qkv.weight"])
+
+    # Real vs Permuted causal steps have identical per-tensor RMS norm and differ in direction
+    out_r = tmp_path / "es_real.cvfc"
+    out_p = tmp_path / "es_perm.cvfc"
+    meta = es.build_es_update_checkpoints(
+        base, [1001, 1002, 1003, 1004, 1005, 1006],
+        [1.5, -0.8, 0.4, -1.2, 0.9, -0.3],
+        step_scale=0.20, out_real=out_r, out_perm=out_p,
+    )
+    assert abs(meta["step_rms_real_mean"] - meta["step_rms_perm_mean"]) < 1e-5
+    mr = load_cvfc_binary(str(out_r)).state_dict()
+    mperm = load_cvfc_binary(str(out_p)).state_dict()
+    assert not torch.allclose(mr["logit_hid.weight"], mperm["logit_hid.weight"])
+    assert torch.equal(mr["world_blocks.0.qkv.weight"], mb["world_blocks.0.qkv.weight"])
+
+
+def test_summarize_antithetic_pair_filters_bad_and_pairs_exact():
+    rows = [
+        {"arm": "challenger", "seed": 1, "rc": 0, "cp_leak": 0, "unhandled": 0, "official_win": True, "non_time_win": True, "end_turn": 260, "cap_lost": False},
+        {"arm": "champion", "seed": 1, "rc": 0, "cp_leak": 0, "unhandled": 0, "official_win": False, "non_time_win": False, "end_turn": 280, "cap_lost": True, "cap_loss_turn": 150},
+        {"arm": "challenger", "seed": 2, "rc": 0, "cp_leak": 0, "unhandled": 0, "official_win": False, "cap_lost": False},
+        {"arm": "champion", "seed": 2, "rc": 1, "cp_leak": 0, "unhandled": 0, "official_win": False, "cap_lost": True},
+    ]
+    st = es.summarize_antithetic_pair(rows)
+    assert st["n_paired"] == 1
+    assert st["bad_rows"] == 1
+    assert st["cp_leaks"] == 0
+    assert st["plus_wins"] == 1 and st["minus_wins"] == 0 and st["win_discordant"] == 1
+    assert st["delta_fitness_mean"] > 8.0

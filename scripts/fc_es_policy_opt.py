@@ -1,0 +1,572 @@
+#!/usr/bin/env python3
+"""Antithetic Common-Random-Numbers Evolution Strategies (CRN-ES) for PureCivFormer (.cvfc).
+
+Directly optimizes the compact decision-scoring parameters of search-free `PureCivFormer`
+against full-game terminal outcomes (`official_win`, `cap_kept`, launch speed, combat K/D,
+solvency) across our Spot CPU fleet — completely bypassing BPTT=1 credit assignment,
+cold-start critic bias, and `.fct1`/NPZ controller-merge RAM bottlenecks (~20x cheaper
+per game than online RL rollouts).
+
+Built-in causal control: every ES generation exports BOTH:
+  - `es_real.cvfc`: step along the real antithetic fitness gradient `sum_k w_k * eps_k`
+  - `es_perm.cvfc`: step along a fixed-point-free deranged permutation `sum_k w_{pi(k)} * eps_k`
+    with IDENTICAL per-tensor RMS step norm (exact causal null control).
+
+Both checkpoints MUST pass local strict hidden-mutation FoW certification (`passed: true`)
+and FP32 parity (`< 5e-5`) before any cloud unseen-seed evaluation.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import json
+import math
+import os
+import shlex
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+for p in (str(REPO_ROOT / "scripts"), str(REPO_ROOT / "src")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from civ_ai.civ5.models.pure_civformer import export_cvfc_binary, load_cvfc_binary  # noqa: E402
+import fc_eval  # noqa: E402
+import fc_eval_fleet  # noqa: E402
+
+# Compact decision-scoring subspace (~59,706 params = 2.4% of PureCivFormer):
+# Preserves pretrained world/action Transformer representations while adapting all
+# action scoring, verb/subsystem embeddings, candidate projections, FiLM & plan heads.
+ES_HEAD_NAMES: Tuple[str, ...] = (
+    "domain_temp_scale",
+    "plan_fc2.weight",
+    "plan_fc2.bias",
+    "sub_emb.weight",
+    "verb_emb.weight",
+    "cand_fc1.weight",
+    "cand_fc1.bias",
+    "cand_fc2.weight",
+    "cand_fc2.bias",
+    "sub_film_gamma.weight",
+    "sub_film_beta.weight",
+    "logit_norm.weight",
+    "logit_hid.weight",
+    "logit_hid.bias",
+    "logit_out.weight",
+    "logit_out.bias",
+    "act_q.weight",
+    "cand_k.weight",
+)
+
+
+def compute_es_fitness(row: Mapping[str, Any]) -> float:
+    """Strictly win-dominated terminal fitness scalar for CRN-ES.
+
+    Guarantees:
+      - Any official win (`>= 13.0`) strictly dominates any non-win (`<= 5.3`).
+      - Any capital-kept non-win (`>= 3.7`) strictly dominates any capital-lost game (`<= 2.3`).
+    """
+    win = 1.0 if row.get("official_win") else 0.0
+    nt_win = 1.0 if row.get("non_time_win") else 0.0
+    end_t = float(row.get("end_turn") or 330.0)
+    cap_lost = bool(row.get("cap_lost"))
+    cap_kept = 0.0 if cap_lost else 1.0
+    cap_t = float(row.get("cap_loss_turn") or end_t or 330.0)
+    ss_parts = float(row.get("ss_parts_added") or 0.0)
+    t200_sci = float(row.get("t200_sci") or 0.0)
+    kills = float(row.get("major_combat_kills") or 0.0)
+    losses = float(row.get("major_combat_losses") or 0.0)
+    kd = kills / max(1.0, losses)
+    bkr = float(row.get("bankrupt_turns") or 0.0)
+    unh = float(row.get("unhappy_turns") or 0.0)
+
+    win_term = 10.0 * win + 2.0 * nt_win * max(0.0, (330.0 - end_t) / 100.0)
+    surv_term = 3.0 * cap_kept + 1.0 * (min(cap_t, 330.0) / 330.0 if cap_lost else 1.0)
+    prog_term = (
+        0.50 * min(1.0, max(0.0, ss_parts) / 6.0)
+        + 0.30 * min(1.0, max(0.0, t200_sci) / 600.0)
+        + 0.20 * min(1.5, max(0.0, kd))
+        - 0.15 * min(1.0, max(0.0, bkr) / 40.0)
+        - 0.15 * min(1.0, max(0.0, unh) / 60.0)
+    )
+    return float(win_term + surv_term + prog_term)
+
+
+def _tensor_rms(t: torch.Tensor) -> float:
+    return max(float(t.detach().float().pow(2).mean().sqrt().item()), 0.05)
+
+
+def make_perturbation(
+    base_state: Mapping[str, torch.Tensor],
+    seed: int,
+    param_names: Sequence[str] = ES_HEAD_NAMES,
+) -> Dict[str, torch.Tensor]:
+    """Deterministically generate unit-Gaussian noise tensors keyed by param name."""
+    g = torch.Generator().manual_seed(int(seed))
+    eps: Dict[str, torch.Tensor] = {}
+    for name in param_names:
+        if name not in base_state:
+            raise KeyError(f"ES parameter {name!r} missing from PureCivFormer state_dict")
+        eps[name] = torch.randn(base_state[name].shape, generator=g, dtype=torch.float32)
+    return eps
+
+
+def export_perturbed_pair(
+    base_ckpt: Path,
+    out_dir: Path,
+    pair_idx: int,
+    noise_seed: int,
+    sigma: float,
+    param_names: Sequence[str] = ES_HEAD_NAMES,
+) -> Tuple[Path, Path]:
+    """Export antithetic `(theta + sigma*rms*eps, theta - sigma*rms*eps)` `.cvfc` checkpoints."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    m_base = load_cvfc_binary(str(base_ckpt))
+    base_sd = {k: v.detach().clone() for k, v in m_base.state_dict().items()}
+    eps = make_perturbation(base_sd, noise_seed, param_names=param_names)
+
+    paths: List[Path] = []
+    for label, sign in (("plus", +1.0), ("minus", -1.0)):
+        m = load_cvfc_binary(str(base_ckpt))
+        with torch.no_grad():
+            for n, p in m.named_parameters():
+                if n in eps:
+                    scale = float(sigma) * _tensor_rms(base_sd[n])
+                    p.copy_(base_sd[n] + sign * scale * eps[n].to(dtype=p.dtype))
+        out_p = out_dir / f"pair_{pair_idx:02d}_{label}.cvfc"
+        export_cvfc_binary(m, str(out_p))
+        paths.append(out_p)
+    return paths[0], paths[1]
+
+
+def derange_weights(weights: Sequence[float], seed: int = 99991) -> List[float]:
+    """Return a deterministic fixed-point-free permutation (derangement) of `weights`."""
+    n = len(weights)
+    if n <= 1:
+        return list(weights)
+    rng = np.random.default_rng(int(seed))
+    for _ in range(256):
+        perm = rng.permutation(n)
+        if not np.any(perm == np.arange(n)):
+            return [float(weights[int(i)]) for i in perm]
+    # Deterministic cyclic shift fallback (guaranteed fixed-point-free for n >= 2)
+    return [float(weights[(i + 1) % n]) for i in range(n)]
+
+
+def build_es_update_checkpoints(
+    base_ckpt: Path,
+    pair_noise_seeds: Sequence[int],
+    pair_deltas: Sequence[float],
+    *,
+    step_scale: float,
+    out_real: Path,
+    out_perm: Path,
+    perm_seed: int = 99991,
+    param_names: Sequence[str] = ES_HEAD_NAMES,
+) -> Dict[str, Any]:
+    """Construct `es_real.cvfc` and `es_perm.cvfc` with IDENTICAL per-tensor RMS step norm."""
+    if len(pair_noise_seeds) != len(pair_deltas) or not pair_deltas:
+        raise ValueError("pair_noise_seeds and pair_deltas must be non-empty and equal length")
+
+    deltas = np.asarray(pair_deltas, dtype=np.float64)
+    std = float(np.std(deltas))
+    if std < 1e-12:
+        raise RuntimeError("Zero variance across antithetic pair fitness deltas; cannot form ES step")
+    # Standardized clipped weights (mean-preserving around 0 since antithetic pairs are symmetric!)
+    w_real = np.clip(deltas / std, -2.5, 2.5).tolist()
+    w_perm = derange_weights(w_real, seed=perm_seed)
+
+    m_base = load_cvfc_binary(str(base_ckpt))
+    base_sd = {k: v.detach().clone() for k, v in m_base.state_dict().items()}
+
+    def _apply(weights: Sequence[float], out_path: Path) -> Dict[str, float]:
+        accum: Dict[str, torch.Tensor] = {
+            n: torch.zeros_like(base_sd[n], dtype=torch.float32) for n in param_names
+        }
+        for nseed, w in zip(pair_noise_seeds, weights):
+            if abs(float(w)) < 1e-12:
+                continue
+            eps = make_perturbation(base_sd, int(nseed), param_names=param_names)
+            for n in param_names:
+                accum[n].add_(eps[n], alpha=float(w))
+
+        m = load_cvfc_binary(str(base_ckpt))
+        step_norms: Dict[str, float] = {}
+        with torch.no_grad():
+            for n, p in m.named_parameters():
+                if n not in accum:
+                    continue
+                g_t = accum[n]
+                g_rms = float(g_t.pow(2).mean().sqrt().item())
+                if g_rms > 1e-12:
+                    target_rms = float(step_scale) * _tensor_rms(base_sd[n])
+                    delta_t = g_t * (target_rms / g_rms)
+                    p.copy_(base_sd[n] + delta_t.to(dtype=p.dtype))
+                    step_norms[n] = float(delta_t.pow(2).mean().sqrt().item())
+                else:
+                    step_norms[n] = 0.0
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        export_cvfc_binary(m, str(out_path))
+        return step_norms
+
+    norms_real = _apply(w_real, out_real)
+    norms_perm = _apply(w_perm, out_perm)
+    return {
+        "n_pairs": len(pair_deltas),
+        "delta_mean": round(float(np.mean(deltas)), 5),
+        "delta_std": round(std, 5),
+        "w_real": [round(float(x), 4) for x in w_real],
+        "w_perm": [round(float(x), 4) for x in w_perm],
+        "step_scale": float(step_scale),
+        "step_rms_real_mean": round(float(np.mean(list(norms_real.values()))), 6),
+        "step_rms_perm_mean": round(float(np.mean(list(norms_perm.values()))), 6),
+    }
+
+
+def summarize_antithetic_pair(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Compute exact matched-seed antithetic delta `F(plus) - F(minus)` from `fishtest` rows."""
+    plus_by_seed: Dict[int, Mapping[str, Any]] = {}
+    minus_by_seed: Dict[int, Mapping[str, Any]] = {}
+    cp_leaks = 0
+    bad_rows = 0
+    for r in rows:
+        cp_leaks += int(r.get("cp_leak") or 0)
+        if int(r.get("rc") or 0) != 0 or int(r.get("unhandled") or 0) > 0 or int(r.get("cp_leak") or 0) != 0:
+            bad_rows += 1
+            continue
+        arm = str(r.get("arm") or "")
+        seed = int(r["seed"])
+        if arm == "challenger":
+            plus_by_seed[seed] = r
+        elif arm == "champion":
+            minus_by_seed[seed] = r
+
+    common = sorted(set(plus_by_seed) & set(minus_by_seed))
+    deltas: List[float] = []
+    plus_wins = 0
+    minus_wins = 0
+    plus_cap_kept = 0
+    minus_cap_kept = 0
+    win_discordant = 0
+    for s in common:
+        rp = plus_by_seed[s]
+        rm = minus_by_seed[s]
+        fp = compute_es_fitness(rp)
+        fm = compute_es_fitness(rm)
+        deltas.append(fp - fm)
+        wp = bool(rp.get("official_win"))
+        wm = bool(rm.get("official_win"))
+        plus_wins += int(wp)
+        minus_wins += int(wm)
+        if wp != wm:
+            win_discordant += 1
+        plus_cap_kept += int(not rp.get("cap_lost"))
+        minus_cap_kept += int(not rm.get("cap_lost"))
+
+    return {
+        "n_paired": len(common),
+        "bad_rows": bad_rows,
+        "cp_leaks": cp_leaks,
+        "delta_fitness_mean": float(np.mean(deltas)) if deltas else 0.0,
+        "delta_fitness_std": float(np.std(deltas)) if deltas else 0.0,
+        "plus_wins": plus_wins,
+        "minus_wins": minus_wins,
+        "win_discordant": win_discordant,
+        "plus_cap_kept": plus_cap_kept,
+        "minus_cap_kept": minus_cap_kept,
+    }
+
+
+def _run_pair_on_vm(
+    vm: Dict[str, Any],
+    *,
+    pair_idx: int,
+    plus_ckpt: Path,
+    minus_ckpt: Path,
+    args: argparse.Namespace,
+    out_dir: Path,
+) -> Path:
+    """Upload one antithetic pair `(plus, minus)` to `vm` and run paired `fc_eval.py --mode fishtest`."""
+    ip = vm["ip"]
+    rr = vm["remote_root"]
+    fc_eval_fleet._scp_to([plus_ckpt, minus_ckpt], ip, f"{rr}/weights")
+
+    eff_binary = vm.get("binary") or args.binary
+    eff_workers = fc_eval_fleet.compute_vm_workers(
+        args.workers_per_vm,
+        physical_cores=False,
+        machine_type=vm.get("machine_type"),
+        vm_name=vm.get("name"),
+        vcpus=vm.get("vcpus"),
+    )
+    remote_out = f"{rr}/out_pair_{pair_idx:02d}"
+    remote_work_fallback = f"/tmp/fc_es_work_{pair_idx:02d}"
+    remote_work_shm = f"/dev/shm/fc_es_work_{pair_idx:02d}_$$"
+    engine_env = fc_eval_fleet.collect_forwarded_engine_env()
+    env_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in engine_env.items())
+    py_entry = f"PYTHONPATH={rr}/src python3 {rr}/scripts/fc_eval.py"
+    if env_prefix:
+        py_entry = f"{env_prefix} {py_entry}"
+
+    cmd_parts = [
+        py_entry,
+        "--mode fishtest",
+        f"--binary {eff_binary}",
+        f"--db-path {args.db_path}",
+        f"--lua-root {args.lua_root}",
+        f"--checkpoint {rr}/weights/{plus_ckpt.name}",
+        f"--champion {rr}/weights/{minus_ckpt.name}",
+        f"--tag {args.tag}_p{pair_idx:02d}",
+        "--difficulties king",
+        f"--maps {args.maps}",
+        f"--seed-start {args.seed_start}",
+        f"--global-seed-start {args.seed_start}",
+        f"--n-seeds {args.seeds_per_pair}",
+        f"--turns {args.turns}",
+        "--temp 0.0",
+        "--feat-schema 2",
+        f"--workers {eff_workers}",
+        '--work-dir "$FC_WORK_DIR"',
+        f"--out-dir {remote_out}",
+        "--no-record-fct1",
+        "--skip-h2h",
+        "--shard-only",
+    ]
+    remote_cmd = (
+        f"set -euo pipefail && unset CIV5_STOP_ON_SEAT0_DEAD && mkdir -p {remote_out} && "
+        f'FC_WORK_DIR={remote_work_fallback}; '
+        f'if [ -d /dev/shm ] && [ -w /dev/shm ] && [ "$(df -Pm /dev/shm 2>/dev/null | awk \'NR==2{{print $4+0}}\')" -ge 4096 ]; then '
+        f'FC_WORK_DIR="{remote_work_shm}"; fi; '
+        f'trap \'rm -rf "$FC_WORK_DIR"\' EXIT && '
+        + " ".join(cmd_parts)
+    )
+
+    t0 = time.time()
+    proc = subprocess.run(
+        [*fc_eval_fleet._ssh_base(ip, connect_timeout=20), remote_cmd],
+        capture_output=True,
+        text=True,
+        timeout=fc_eval_fleet.SHARD_EVAL_TIMEOUT_SEC,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"pair {pair_idx} on {vm['name']} failed rc={proc.returncode}:\n{proc.stderr[-600:]}"
+        )
+
+    local_jsonl = out_dir / f"pair_{pair_idx:02d}_games.jsonl"
+    fc_eval_fleet._scp_from(ip, f"{remote_out}/eval_games.jsonl", local_jsonl)
+    dt = time.time() - t0
+    print(
+        f"[crn-es] pair {pair_idx:02d} ({vm['name']}, workers={eff_workers}, "
+        f"{args.seeds_per_pair}x2 games) done in {dt:.1f}s",
+        flush=True,
+    )
+    return local_jsonl
+
+
+def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
+    fc_eval_fleet.assert_no_stop_on_seat0_dead()
+    base_ckpt = Path(args.base_checkpoint).resolve()
+    out_dir = Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    pairs_dir = out_dir / "pairs"
+    pairs_dir.mkdir(parents=True, exist_ok=True)
+
+    n_pairs = int(args.n_pairs)
+    print(
+        f"[crn-es] Exporting {n_pairs} antithetic pairs (sigma={args.sigma}, "
+        f"noise_seed_base={args.noise_seed_base}) from {base_ckpt}...",
+        flush=True,
+    )
+    pair_specs: List[Tuple[int, int, Path, Path]] = []
+    for k in range(n_pairs):
+        nseed = int(args.noise_seed_base) + k
+        p_plus, p_minus = export_perturbed_pair(
+            base_ckpt, pairs_dir, k, nseed, sigma=float(args.sigma)
+        )
+        pair_specs.append((k, nseed, p_plus, p_minus))
+
+    run_id = f"es_{args.tag}_{int(time.time())}"
+    claim_owner = f"fc_es_policy_opt:{args.tag}:{os.getpid()}"
+    claims_dir = fc_eval_fleet.DEFAULT_CLAIMS_DIR
+    n_vms_want = min(int(args.vms), n_pairs)
+
+    primary_vms, fallback_vms, claim_owner = fc_eval_fleet.select_and_claim_vms(
+        fleet=list(fc_eval_fleet.DEFAULT_FLEET),
+        vms=n_vms_want,
+        fleet_offset=int(args.fleet_offset),
+        use_claims=True,
+        claims_dir=claims_dir,
+        claim_owner=claim_owner,
+        claim_ttl_sec=3600.0,
+        note=f"crn-es:{args.tag}",
+        spot_health_path=fc_eval_fleet.DEFAULT_SPOT_HEALTH_PATH,
+    )
+    claimed_vms: List[Tuple[str, str]] = list(primary_vms)
+    if not primary_vms:
+        raise RuntimeError("No free Spot CPU VMs could be claimed for CRN-ES")
+
+    started_vms: List[Tuple[str, str]] = list(primary_vms)
+    ready_vms: List[Dict[str, Any]] = []
+    pair_jsonl_map: Dict[int, Path] = {}
+
+    try:
+        with fc_eval_fleet._termination_signal_guard("crn-es"):
+            with fc_eval_fleet._claim_heartbeat(
+                claimed_vms, claims_dir=claims_dir, owner=claim_owner, ttl_sec=3600.0, note=f"crn-es:{args.tag}"
+            ):
+                ready_vms = fc_eval_fleet._boot_fleet_with_backfill(
+                    primary_vms,
+                    desired_vms=n_vms_want,
+                    fallback_vms=fallback_vms,
+                    binary=args.binary,
+                    checkpoint=base_ckpt,
+                    champion=None,
+                    run_id=run_id,
+                    use_claims=True,
+                    claims_dir=claims_dir,
+                    claim_owner=claim_owner,
+                    claim_ttl_sec=3600.0,
+                    note=f"crn-es:{args.tag}",
+                    started_vms=started_vms,
+                    claimed_vms=claimed_vms,
+                    spot_health_path=fc_eval_fleet.DEFAULT_SPOT_HEALTH_PATH,
+                )
+                if not ready_vms:
+                    raise RuntimeError("No Spot CPU VMs booted for CRN-ES")
+
+                # Dynamic work-stealing queue across ready VMs so 1 slow/preempted VM cannot stall
+                queue: List[Tuple[int, int, Path, Path]] = list(pair_specs)
+                q_lock = __import__("threading").Lock()
+                errors: List[str] = []
+
+                def _worker(vm: Dict[str, Any]) -> None:
+                    while True:
+                        with q_lock:
+                            if not queue:
+                                return
+                            spec = queue.pop(0)
+                        k, _ns, p_plus, p_minus = spec
+                        try:
+                            jp = _run_pair_on_vm(
+                                vm, pair_idx=k, plus_ckpt=p_plus, minus_ckpt=p_minus,
+                                args=args, out_dir=out_dir,
+                            )
+                            with q_lock:
+                                pair_jsonl_map[k] = jp
+                        except Exception as exc:
+                            with q_lock:
+                                errors.append(f"pair {k} on {vm['name']}: {exc}")
+                            print(f"[crn-es] WARN: pair {k} on {vm['name']} failed: {exc}", flush=True)
+                            return
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(ready_vms)) as ex:
+                    futs = [ex.submit(_worker, vm) for vm in ready_vms]
+                    for fut in concurrent.futures.as_completed(futs):
+                        fut.result()
+    finally:
+        if ready_vms:
+            fc_eval_fleet._cleanup_remote_run_dirs(ready_vms, run_id=run_id)
+        if started_vms:
+            print(f"[crn-es] Unconditionally stopping {len(started_vms)} Spot CPU VMs...", flush=True)
+            fc_eval_fleet._stop_vms_checked(started_vms)
+        if claimed_vms:
+            fc_eval_fleet.release_vm_claims(claimed_vms, claims_dir=claims_dir, owner=claim_owner)
+
+    # Aggregate results and build es_real.cvfc + es_perm.cvfc
+    pair_summaries: List[Dict[str, Any]] = []
+    valid_seeds: List[int] = []
+    valid_deltas: List[float] = []
+    total_cp_leaks = 0
+    total_win_disc = 0
+    for k, nseed, _pp, _pm in pair_specs:
+        jp = pair_jsonl_map.get(k)
+        if jp is None or not jp.is_file():
+            continue
+        rows = [json.loads(line) for line in jp.read_text(encoding="utf-8").splitlines() if line.strip()]
+        st = summarize_antithetic_pair(rows)
+        st["pair_idx"] = k
+        st["noise_seed"] = nseed
+        pair_summaries.append(st)
+        total_cp_leaks += int(st["cp_leaks"])
+        total_win_disc += int(st["win_discordant"])
+        if st["cp_leaks"] == 0 and st["n_paired"] >= max(6, int(args.seeds_per_pair) // 2):
+            valid_seeds.append(nseed)
+            valid_deltas.append(float(st["delta_fitness_mean"]))
+
+    if total_cp_leaks > 0:
+        raise RuntimeError(f"STRICT ZERO-LEAK VIOLATION in CRN-ES rollouts: cp_leaks={total_cp_leaks}")
+    if len(valid_seeds) < max(4, n_pairs // 2):
+        raise RuntimeError(f"Too few valid antithetic pairs ({len(valid_seeds)}/{n_pairs}) to form ES step")
+
+    out_real = out_dir / "es_real.cvfc"
+    out_perm = out_dir / "es_perm.cvfc"
+    step_meta = build_es_update_checkpoints(
+        base_ckpt,
+        valid_seeds,
+        valid_deltas,
+        step_scale=float(args.step_scale),
+        out_real=out_real,
+        out_perm=out_perm,
+        perm_seed=int(args.noise_seed_base) + 77777,
+    )
+
+    summary = {
+        "tag": args.tag,
+        "base_checkpoint": str(base_ckpt),
+        "binary": str(args.binary),
+        "sigma": float(args.sigma),
+        "step_scale": float(args.step_scale),
+        "seed_start": int(args.seed_start),
+        "seeds_per_pair": int(args.seeds_per_pair),
+        "n_pairs_requested": n_pairs,
+        "n_pairs_valid": len(valid_seeds),
+        "total_cp_leaks": total_cp_leaks,
+        "total_win_discordant": total_win_disc,
+        "out_real": str(out_real),
+        "out_perm": str(out_perm),
+        "step_meta": step_meta,
+        "pairs": pair_summaries,
+    }
+    (out_dir / "es_gen_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(
+        f"[crn-es] DONE: valid_pairs={len(valid_seeds)}/{n_pairs} win_disc={total_win_disc} "
+        f"delta_std={step_meta['delta_std']:.4f} -> {out_real.name}, {out_perm.name}",
+        flush=True,
+    )
+    return summary
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Antithetic CRN-ES optimizer for PureCivFormer (.cvfc)")
+    ap.add_argument("--base-checkpoint", required=True)
+    ap.add_argument("--binary", required=True)
+    ap.add_argument("--db-path", default=fc_eval_fleet.DEFAULT_DB)
+    ap.add_argument("--lua-root", default=fc_eval_fleet.DEFAULT_LUA)
+    ap.add_argument("--maps", default="Pangaea,Continents,Archipelago")
+    ap.add_argument("--seed-start", type=int, default=1100001)
+    ap.add_argument("--seeds-per-pair", type=int, default=18)
+    ap.add_argument("--n-pairs", type=int, default=20)
+    ap.add_argument("--sigma", type=float, default=0.35)
+    ap.add_argument("--step-scale", type=float, default=0.22)
+    ap.add_argument("--noise-seed-base", type=int, default=50001)
+    ap.add_argument("--turns", type=int, default=330)
+    ap.add_argument("--vms", type=int, default=20)
+    ap.add_argument("--fleet-offset", type=int, default=0)
+    ap.add_argument("--workers-per-vm", type=int, default=96)
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--tag", default="crn_es_g1")
+    args = ap.parse_args(argv)
+    run_es_generation(args)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

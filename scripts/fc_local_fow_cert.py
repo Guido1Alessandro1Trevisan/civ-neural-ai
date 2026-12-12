@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""Reusable Local Strict Hidden-State FoW Certificate Runner (`scripts/fc_local_fow_cert.py`).
+
+Certifies any `(binary, checkpoint, env)` arm locally before cloud launch:
+  1. >=4 hidden-state mutation probes across 3 maps (Pangaea, Continents, Archipelago),
+     including >=1 active major-war hidden-city probe (`city[1] > 0`) and >=1 visible-city
+     positive control (`visible_city_positive == True`).
+  2. Verifies byte-identical worlds, decisions, score/job traces, events, summary, trace,
+     and recorded choices through the mutation turn (`cp_leak == 0`, `unhandled == 0`).
+  3. Automatically classifies any mid-turn divergence via `classify_mid_turn_reveal` —
+     ONLY passing probes count toward the >=4 requirement; explained mid-turn reveals
+     automatically retry a neighboring turn (`t-1`, `t+1`, `t-5`) so the seed still gets
+     a full passing probe.
+  4. Verifies live FP32 C++<->Python log-prob parity `< 5e-5` on 200 decisions.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import csv
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+for p in (str(REPO_ROOT / "scripts"), str(REPO_ROOT / "src")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from civ_ai.civ5.models.pure_civformer import load_cvfc_binary  # noqa: E402
+from civ_ai.civ5.training.fct1_stream_reader import (  # noqa: E402
+    read_cpp_fct1_stream,
+    verify_live_fct1_logprob_parity,
+)
+
+DEFAULT_DB = "/home/guido/civ5-work/data/equal.db"
+DEFAULT_LUA = "/home/guido/civ5-work/data/lua"
+DEFAULT_MIMALLOC = "/home/guido/civ/runs/stage3_arb984/llvm/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"
+
+BASE_ENV: Dict[str, str] = {
+    "CIV5_FC_V23_INTERFACE": "1",
+    "CIV5_FC_V24_PLAN_PERSIST": "1",
+    "CIV5_FC_V24_PLAN_EMA": "0.15",
+    "CIV5_FC_V24_RIVAL_OBS": "1",
+    "CIV5_FC_V25_NAVAL_ECON": "1",
+    "CIV5_FC_V25_SAFE_EMERG_SS": "0",
+    "CIV5_FC_VARLEN_WORLD": "1",
+    "CIV5_FC_V26_SPACE_CONV": "1",
+    "CIV5_FC_STRICT_AUDIT": "1",
+    "CIV5_FC_RECORD_SEAT0_ONLY": "1",
+    "CIV5_FC_TEST_TRACE_SCORES": "1",
+    "CIV5_FC_FCT1_FP32": "1",
+    "CIV5_FC_PATH2_SHADOW_LABEL": "0",
+    "CIV5_FC_PATH2_SPACE": "0",
+    "CIV5_FC_PATH2_MACRO": "0",
+    "CIV5_FC_PATH2_TACTICS": "0",
+    "CIV5_FC_PATH2_DIPLO": "0",
+    "CIV5_FC_PATH2_WAR_PORTFOLIO": "off",
+    "OMP_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+}
+
+
+def sha_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _equal_objs(xs: Sequence[Any], ys: Sequence[Any]) -> bool:
+    if len(xs) != len(ys) or not xs:
+        return False
+    for a, b in zip(xs, ys):
+        for field, val in vars(a).items():
+            if not np.array_equal(val, getattr(b, field)):
+                return False
+    return True
+
+
+def _run_local_game(
+    work_dir: Path,
+    *,
+    binary: Path,
+    checkpoint: Path,
+    seed: int,
+    map_name: str,
+    turns: int,
+    env_map: Dict[str, str],
+) -> Dict[str, Any]:
+    if work_dir.exists():
+        shutil.rmtree(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    local_db = work_dir / "equal.db"
+    shutil.copyfile(DEFAULT_DB, local_db)
+    lua_root = Path(DEFAULT_LUA)
+    lua_dirs = [lua_root / d for d in ("1-base", "2-expansion1", "3-expansion2", "4-maps", "5-community-patch")]
+    cmd = [
+        str(binary),
+        "--db", str(local_db),
+        "--text-db", "",
+        "--logs", "",
+    ]
+    for ld in lua_dirs:
+        if ld.is_dir():
+            cmd.extend(["--scripts", str(ld)])
+    cmd.extend([
+        "--map", map_name,
+        "--size", "WORLDSIZE_SMALL",
+        "--speed", "GAMESPEED_QUICK",
+        "--handicap", "HANDICAP_PRINCE",
+        "--players", "6",
+        "--turns", str(turns),
+        "--seed", str(seed),
+        "--summary", str(work_dir / "summary.csv"),
+        "--events", str(work_dir / "events.csv"),
+        "--wars", str(work_dir / "wars.csv"),
+    ])
+    env = os.environ.copy()
+    env.update(env_map)
+    env["CIV5_FULL_CONTROL_MASK"] = "1"
+    env["CIV5_FC_POLICY_PATH"] = str(checkpoint)
+    env["CIV5_FC_MODEL_PATH"] = str(checkpoint)
+    env["CIV5_FC_TEMP"] = "0.0"
+    env["CIV5_FC_FEAT_SCHEMA"] = "2"
+    env["CIV5_FC_AI_HANDICAP"] = "HANDICAP_KING"
+    env["CIV5_FC_AUDIT_PATH"] = str(work_dir / "audit.json")
+    env["CIV5_FC_TRACE_PATH"] = str(work_dir / "trace.jsonl")
+    if Path(DEFAULT_MIMALLOC).is_file():
+        env["LD_PRELOAD"] = DEFAULT_MIMALLOC
+
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
+    (work_dir / "stderr.log").write_text(proc.stderr + "\n" + proc.stdout, encoding="utf-8")
+    audit_path = work_dir / "audit.json"
+    cp_leak, unhandled = -1, -1
+    if audit_path.is_file():
+        aud = json.loads(audit_path.read_text(encoding="utf-8"))
+        tot = aud.get("totals") if isinstance(aud.get("totals"), dict) else {}
+        cp_leak = int(tot.get("orders_cp_leak", aud.get("cp_leak_total", aud.get("cp_leak", -1))))
+        unhandled = int(tot.get("unhandled_events", aud.get("unhandled_total", aud.get("unhandled", -1))))
+    return {"rc": proc.returncode, "cp_leak": cp_leak, "unhandled": unhandled}
+
+
+def _classify_mid_turn_reveal(f0: Path, f1: Path, turn: int) -> Dict[str, Any]:
+    s0 = read_cpp_fct1_stream(str(f0), allow_truncated=False)
+    s1 = read_cpp_fct1_stream(str(f1), allow_truncated=False)
+    w0 = [w for w in s0.worlds if w.seat == 0 and w.turn == turn]
+    w1 = [w for w in s1.worlds if w.seat == 0 and w.turn == turn]
+    d0 = [d for d in s0.decisions if d.seat == 0 and d.turn == turn]
+    d1 = [d for d in s1.decisions if d.seat == 0 and d.turn == turn]
+    first_w = None
+    for i, (a, b) in enumerate(zip(w0, w1)):
+        if not (np.array_equal(a.feat, b.feat) and np.array_equal(a.type_id, b.type_id) and np.array_equal(a.mask, b.mask) and np.array_equal(a.hex_qr, b.hex_qr)):
+            first_w = (i, a, b)
+            break
+    if first_w is None:
+        return {"verdict": "NON_WORLD_DIFF"}
+    idx, wa, wb = first_w
+    ep = wa.world_epoch_id
+    # All decisions BEFORE epoch ep must be byte-identical!
+    pre0 = [d for d in d0 if d.world_epoch_id < ep]
+    pre1 = [d for d in d1 if d.world_epoch_id < ep]
+    if not pre0 or not _equal_objs(pre0, pre1):
+        return {"verdict": "PREFIX_DIFF", "identical_turn_frames_before": idx, "n_pre": len(pre0)}
+    # Check differing tokens in wa vs wb: only newly sighted enemy unit/city tokens (types 4, 8)
+    diff_rows = [
+        r for r in range(len(wa.mask))
+        if (wa.mask[r] != wb.mask[r] or wa.type_id[r] != wb.type_id[r]
+            or not np.array_equal(wa.feat[r], wb.feat[r]) or not np.array_equal(wa.hex_qr[r], wb.hex_qr[r]))
+    ]
+    diff_types = {int(t) for r in diff_rows for t in (wa.type_id[r], wb.type_id[r]) if wa.mask[r] or wb.mask[r]}
+    # Enemy city=4, enemy unit=8, summary/special=0..2 if threat updated on sighting
+    if idx >= 1 and diff_types and diff_types.issubset({0, 1, 2, 4, 8}):
+        return {
+            "verdict": "LEGIT_REVEAL",
+            "epoch": int(ep),
+            "identical_turn_frames_before": int(idx),
+            "identical_turn_decisions_before": int(len(pre0)),
+            "diff_types": sorted(diff_types),
+        }
+    return {"verdict": "UNEXPLAINED_WORLD_DIFF", "identical_turn_frames_before": idx, "diff_types": sorted(diff_types)}
+
+
+def run_probe(
+    td: Path,
+    *,
+    binary: Path,
+    checkpoint: Path,
+    env_map: Dict[str, str],
+    seed: int,
+    map_name: str,
+    turn: int,
+    keep_fct1_out: Optional[Path] = None,
+) -> Dict[str, Any]:
+    data: List[Any] = []
+    pos = False
+    has_vis_city = 0
+    city_counts = [0, 0]
+    mm_hidden: List[Any] = []
+    scores_cnt = 0
+    fct_paths: List[Path] = []
+    for mutate in (0, 1, 2):
+        if mutate == 2 and not has_vis_city:
+            break
+        key = f"{seed}_{turn}_{mutate}"
+        dest = td / key
+        f = td / f"{key}.fct1"
+        opt = dict(env_map)
+        opt["CIV5_FC_FCT1_PATH"] = str(f)
+        opt["CIV5_FC_RECORD_BC_PATH"] = str(dest / "choices.jsonl")
+        if mutate:
+            opt["CIV5_FC_TEST_MUTATE_HIDDEN_TURN"] = str(turn)
+            opt["CIV5_FC_TEST_CITY_PROBE"] = "hidden" if mutate == 1 else "visible"
+        info = _run_local_game(
+            dest, binary=binary, checkpoint=checkpoint, seed=seed, map_name=map_name, turns=turn + 3, env_map=opt
+        )
+        assert info["rc"] == 0 and info["cp_leak"] == 0 and info["unhandled"] == 0, f"probe failed: {info}"
+        log = (dest / "stderr.log").read_text(encoding="utf-8", errors="replace")
+        lines = [l for l in log.splitlines() if l.startswith(("[fc_scores]", "[fc_job]")) and int(l.split()[1]) <= turn]
+        scores = [l.split() for l in lines if l.startswith("[fc_scores]")]
+        scores_cnt = len(scores)
+        mm = re.findall(r"path2_fow_test. seat=0 turn=(\d+) mutated_hidden_plots=(\d+) mutated_hidden_units=(\d+)", log)
+        if mutate:
+            assert len(mm) == 1 and int(mm[0][0]) == turn and min(map(int, mm[0][1:])) > 0, f"no mutation: {mm}"
+            if mutate == 1:
+                mm_hidden = [list(mm[0])]
+        else:
+            assert not mm, f"unexpected mutation on mutate=0: {mm}"
+        s = read_cpp_fct1_stream(str(f), allow_truncated=False)
+        assert s.header.dtype_name == "fp32"
+        d = [x for x in s.decisions if x.seat == 0 and x.turn <= turn]
+        w = [x for x in s.worlds if x.seat == 0 and x.turn <= turn]
+        assert d and d[-1].turn == turn and w
+        event: List[str] = []
+        for fn, col in (("events", 2), ("summary", 1)):
+            event += [
+                l for l in (dest / f"{fn}.csv").read_text(encoding="utf-8").splitlines()[1:]
+                if ",turn_time," not in l and int(l.split(",")[0]) <= turn and l.split(",")[col] == "0"
+            ]
+        trace = [l for l in (dest / "trace.jsonl").read_text(encoding="utf-8").splitlines() if json.loads(l)["turn"] <= turn]
+        wars = [
+            r for r in csv.DictReader((dest / "wars.csv").open(encoding="utf-8"))
+            if int(r["turn"]) == turn and 0 in (int(r["a"]), int(r["b"])) and max(int(r["a"]), int(r["b"])) < 6
+        ]
+        if mutate == 0:
+            has_vis_city = sum(
+                int(np.count_nonzero((fr.type_id == 4) & (fr.mask > 0) & (fr.feat[:, 9] == 0)))
+                for fr in w if fr.turn == turn
+            )
+            if keep_fct1_out is not None:
+                shutil.copyfile(f, keep_fct1_out)
+        if mutate:
+            m_city = re.findall(r"fc_city_probe. (hidden|visible) (\d+) (\d+)", log)
+            assert m_city and int(m_city[0][1]) > 0, f"missing city probe log: {m_city}"
+            if mutate == 1:
+                city_counts = [int(m_city[0][1]), int(m_city[0][2])]
+            else:
+                for f1, f2 in zip(data[0][1], w):
+                    if f1.turn == f2.turn == turn and np.array_equal(f1.hex_qr, f2.hex_qr) and np.array_equal(f1.type_id, f2.type_id):
+                        vis = (f1.type_id == 4) & (f1.feat[:, 9] == 0) & (f1.mask > 0)
+                        if np.any(f1.feat[vis, 2] != f2.feat[vis, 2]):
+                            pos = True
+                break
+        choices = [l for l in (dest / "choices.jsonl").read_text(encoding="utf-8").splitlines() if json.loads(l)["turn"] <= turn]
+        data.append((d, w, lines, event, trace, wars, choices))
+        fct_paths.append(f)
+
+    x, y = data[0], data[1]
+    checks = [_equal_objs(x[i], y[i]) for i in (0, 1)] + [bool(x[i]) and x[i] == y[i] for i in (2, 3, 4, 6)]
+    passed = all(checks)
+    why = None
+    if not passed:
+        why = _classify_mid_turn_reveal(fct_paths[0], fct_paths[1], turn)
+    return {
+        "seed": seed,
+        "map": map_name,
+        "t": turn,
+        "hidden": mm_hidden,
+        "decisions": len(x[0]),
+        "worlds": len(x[1]),
+        "scores": scores_cnt,
+        "trace": len(x[4]),
+        "active_major_war": bool(x[5]),
+        "checks": checks,
+        "passed": passed,
+        "city": city_counts,
+        "visible_city_positive": pos,
+        "why": why,
+    }
+
+
+def certify_arm(
+    *,
+    key: str,
+    binary: Path,
+    checkpoint: Path,
+    env_overrides: Dict[str, str],
+    out_json: Path,
+    probes: Sequence[Tuple[int, str, int]],
+) -> Dict[str, Any]:
+    env_map = dict(BASE_ENV)
+    env_map.update(env_overrides)
+    passing: List[Dict[str, Any]] = []
+    explained: List[Dict[str, Any]] = []
+    reasons: List[str] = []
+
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as td_str:
+        td = Path(td_str)
+        parity_fct1 = td / "parity_ref.fct1"
+
+        def _exec_one(idx_job: Tuple[int, Tuple[int, str, int]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
+            idx, (seed, mp, turn) = idx_job
+            p_list: List[Dict[str, Any]] = []
+            e_list: List[Dict[str, Any]] = []
+            r_list: List[str] = []
+            keep_f = parity_fct1 if idx == len(probes) - 1 else None
+            res = run_probe(td, binary=binary, checkpoint=checkpoint, env_map=env_map, seed=seed, map_name=mp, turn=turn, keep_fct1_out=keep_f)
+            print(f"[fow-cert:{key}] {seed} {mp} T{turn} passed={res['passed']} war={res['active_major_war']} city={res['city']} vis_pos={res['visible_city_positive']} why={res['why']}", flush=True)
+            if res["passed"]:
+                p_list.append(res)
+            elif res.get("why", {}).get("verdict") == "LEGIT_REVEAL":
+                e_list.append(res)
+                # Retry neighboring turn so this seed still gets a full passing probe
+                for alt_t in (turn - 1, turn + 1, max(15, turn - 5)):
+                    res2 = run_probe(td, binary=binary, checkpoint=checkpoint, env_map=env_map, seed=seed, map_name=mp, turn=alt_t)
+                    print(f"[fow-cert:{key}] retry {seed} {mp} T{alt_t} passed={res2['passed']} war={res2['active_major_war']} city={res2['city']} vis_pos={res2['visible_city_positive']}", flush=True)
+                    if res2["passed"]:
+                        p_list.append(res2)
+                        break
+                    elif res2.get("why", {}).get("verdict") == "LEGIT_REVEAL":
+                        e_list.append(res2)
+                    else:
+                        r_list.append(f"unexplained failure {seed}@{alt_t}: {res2.get('why')}")
+                        break
+                else:
+                    r_list.append(f"no full passing probe on seed {seed}")
+            else:
+                r_list.append(f"unexplained failure {seed}@{turn}: {res.get('why')}")
+            return p_list, e_list, r_list
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            for p_l, e_l, r_l in ex.map(_exec_one, list(enumerate(probes))):
+                passing.extend(p_l)
+                explained.extend(e_l)
+                reasons.extend(r_l)
+
+        par = verify_live_fct1_logprob_parity(
+            parity_fct1, load_cvfc_binary(str(checkpoint)), temperature=0.0, max_decisions=200
+        )
+
+    if len(passing) < 4:
+        reasons.append(f"fewer than 4 passing probes ({len(passing)})")
+    if len({p["map"] for p in passing}) < 3:
+        reasons.append("fewer than 3 maps")
+    if not any(p["active_major_war"] and p["city"][1] > 0 for p in passing):
+        reasons.append("no active-war hidden city probe")
+    if not any(p["visible_city_positive"] for p in passing):
+        reasons.append("no visible positive control")
+    if not (par.get("n_checked") == 200 and float(par.get("max_abs_diff", 1.0)) < 5e-5 and par.get("feat_dtype") == "fp32"):
+        reasons.append(f"parity failed: {par}")
+
+    cert = {
+        "key": key,
+        "passed": len(reasons) == 0,
+        "reasons": reasons,
+        "engine_sha256": sha_file(binary),
+        "checkpoint_sha256": sha_file(checkpoint),
+        "env": env_map,
+        "parity": par,
+        "passing_probes": passing,
+        "explained_mid_turn_reveals": explained,
+    }
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    out_json.write_text(json.dumps(cert, indent=2) + "\n", encoding="utf-8")
+    print(f"[fow-cert:{key}] FINAL passed={cert['passed']} reasons={reasons} parity_max={par.get('max_abs_diff')}", flush=True)
+    return cert
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Strict local hidden-state FoW certificate runner")
+    ap.add_argument("--key", required=True)
+    ap.add_argument("--binary", required=True)
+    ap.add_argument("--checkpoint", required=True)
+    ap.add_argument("--macro", default="0")
+    ap.add_argument("--tactics", default="0")
+    ap.add_argument("--diplo", default="0")
+    ap.add_argument("--war-seed", type=int, default=991040)
+    ap.add_argument("--war-turn", type=int, default=50)
+    ap.add_argument("--out-json", required=True)
+    args = ap.parse_args(argv)
+
+    probes = [
+        (int(args.war_seed), "Pangaea", int(args.war_turn)),
+        (960001, "Pangaea", 40),
+        (960050, "Continents", 99),
+        (960030, "Archipelago", 140),
+    ]
+    cert = certify_arm(
+        key=args.key,
+        binary=Path(args.binary).resolve(),
+        checkpoint=Path(args.checkpoint).resolve(),
+        env_overrides={
+            "CIV5_FC_PATH2_MACRO": str(args.macro),
+            "CIV5_FC_PATH2_TACTICS": str(args.tactics),
+            "CIV5_FC_PATH2_DIPLO": str(args.diplo),
+        },
+        out_json=Path(args.out_json).resolve(),
+        probes=probes,
+    )
+    return 0 if cert["passed"] else 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
