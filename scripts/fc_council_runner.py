@@ -149,14 +149,17 @@ def audit_batch_distribution(npz_path: Path) -> Dict[str, Any]:
 
 
 def find_latest_training_batch(runs_dir: Path) -> Optional[Path]:
-    """Return the most recently modified `runs/online_rl/*/iter_*/batch.npz` if present."""
-    rl_root = runs_dir / "online_rl"
-    if not rl_root.is_dir():
-        return None
-    cands = list(rl_root.glob("*/iter_*/batch.npz"))
-    if not cands:
-        return None
-    return max(cands, key=lambda p: p.stat().st_mtime)
+    """Include archived learner batches, excluding shuffled and derived audit datasets."""
+    cands = list(runs_dir.glob("online_rl/*/iter_*/batch.npz"))
+    for iteration in runs_dir.glob("v*_*/rl_*/iter_*"):
+        number = iteration.name.removeprefix("iter_")
+        if not number.isdecimal():
+            continue
+        arm = iteration.parent
+        batch = iteration / "batch.npz"
+        archived = arm.parent / "audit" / f"{arm.name[3:]}{int(number)}.npz"
+        cands.append(batch if batch.is_file() else archived)
+    return max((p for p in cands if p.is_file()), key=lambda p: p.stat().st_mtime_ns, default=None)
 
 
 def select_rotated_pair(

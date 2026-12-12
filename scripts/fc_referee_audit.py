@@ -208,19 +208,23 @@ def audit_sealed_seeds_and_eval(
             if hit is not None:
                 sealed_hits.append({"source": f"{label}:{lineno}", "seed": hit})
 
-    eval_files = [eval_jsonl_path] if (eval_jsonl_path and eval_jsonl_path.is_file()) else (
-        sorted(
-            [
-                p
-                for pattern in ("virgin_*/eval_games.jsonl", "arch_factorial_*/eval/*/eval_games.jsonl")
-                for p in runs.glob(pattern)
-                if p.is_file()
-            ],
-            key=lambda p: p.stat().st_mtime,
-            reverse=True,
-        )[:4]
-        if runs.is_dir() else []
-    )
+    eval_files = []
+    if eval_jsonl_path is not None:
+        if eval_jsonl_path.is_file():
+            eval_files.append(eval_jsonl_path)
+        else:
+            findings.append(_finding("MISSING_EVAL_FILE", "P0", "INTEGRITY",
+                                     f"Requested evaluation missing: {eval_jsonl_path}", hard_violation=True))
+    elif runs.is_dir():
+        # Keep the legacy sample and independently cover every arm of the
+        # newest arbitration panel. A recovery shard cannot displace its control.
+        legacy = [p for pattern in ("virgin_*/eval_games.jsonl", "arch_factorial_*/eval/*/eval_games.jsonl")
+                  for p in runs.glob(pattern) if p.is_file()]
+        eval_files = sorted(legacy, key=lambda p: p.stat().st_mtime_ns, reverse=True)[:4]
+        panels = [p for p in runs.glob("arb*/**/eval_*/eval_games.jsonl") if p.is_file()]
+        if panels:
+            newest = max(panels, key=lambda p: p.stat().st_mtime_ns).parent.parent
+            eval_files.extend(sorted(p for p in panels if p.parent.parent == newest))
     cp_leak_rows, sha_mismatches = 0, []
     invalid_rows = 0
     for ef in eval_files:
@@ -255,7 +259,7 @@ def audit_sealed_seeds_and_eval(
     if not eval_files:
         findings.append(_finding("NO_EVAL_FILES_DISCOVERED", "WARN", "INTEGRITY", "No eval_games.jsonl files discovered; sealed-seed and engine-parity eval checks were unchecked.", hard_violation=False))
     sealed_status: Any = False if sealed_hits else ("unchecked" if not eval_files else True)
-    return findings, {"sealed_seeds_untouched": sealed_status, "eval_files_checked": len(eval_files), "sealed_hits": sealed_hits, "eval_cp_leak_rows": cp_leak_rows, "invalid_eval_rows": invalid_rows, "engine_sha_mismatches": sha_mismatches}
+    return findings, {"sealed_seeds_untouched": sealed_status, "eval_files_checked": len(eval_files), "eval_files": [str(p) for p in eval_files], "sealed_hits": sealed_hits, "eval_cp_leak_rows": cp_leak_rows, "invalid_eval_rows": invalid_rows, "engine_sha_mismatches": sha_mismatches}
 
 
 # --- 3. Training/Batch Invariants + 4 Architectural Ceiling Detectors ---
@@ -263,20 +267,24 @@ def _discover_latest_metrics_and_npz(repo_dir: Path) -> Tuple[Optional[Path], Op
     runs_dir = repo_dir / "runs"
     if not runs_dir.is_dir():
         return None, None
-    candidates: List[Path] = []
-    online_dir = runs_dir / "online_rl"
-    if online_dir.is_dir():
-        candidates.extend(p for p in online_dir.glob("*/iter_*/metrics.json") if p.is_file())
-    candidates.extend(p for p in runs_dir.glob("arch_factorial_*/train/*/iter_*/metrics.json") if p.is_file())
-    m_files = sorted(candidates, key=lambda p: p.stat().st_mtime, reverse=True)
-    for mp in m_files:
-        sib = mp.parent / "batch.npz"
-        if sib.is_file():
-            return mp, sib
-        npzs = sorted([p for p in mp.parent.glob("*.npz") if p.is_file()], key=lambda p: p.stat().st_mtime, reverse=True)
-        if npzs:
-            return mp, npzs[0]
-    return (m_files[0], None) if m_files else (None, None)
+    patterns = ("online_rl/*/iter_*/metrics.json", "arch_factorial_*/train/*/iter_*/metrics.json",
+                "v*_*/rl_*/iter_*/metrics.json")
+    candidates = (p for pattern in patterns for p in runs_dir.glob(pattern) if p.is_file())
+    mp = max(candidates, key=lambda p: p.stat().st_mtime_ns, default=None)
+    if mp is None:
+        return None, None
+    sibling = mp.parent / "batch.npz"
+    if sibling.is_file():
+        return mp, sibling
+    # The controller archives distributed learners' batches separately by arm and iteration.
+    arm = mp.parent.parent
+    iteration = mp.parent.name.removeprefix("iter_")
+    if arm.name.startswith("rl_") and iteration.isdecimal():
+        archived = arm.parent / "audit" / f"{arm.name[3:]}{int(iteration)}.npz"
+        if archived.is_file():
+            return mp, archived
+    # Never substitute an older run's metrics because the latest batch was pruned.
+    return mp, max(mp.parent.glob("*.npz"), key=lambda p: p.stat().st_mtime_ns, default=None)
 
 
 def detect_architectural_ceilings(metrics_data: Mapping[str, Any], *, npz_stats: Optional[Mapping[str, Any]] = None, eval_cp_leak_rows: int = 0) -> List[Dict[str, Any]]:
@@ -366,6 +374,10 @@ def audit_training_and_batch_invariants(
             pass
 
     telemetry: Dict[str, Any] = {"metrics_path": str(eff_metrics) if eff_metrics else None, "npz_path": str(eff_npz) if eff_npz else None, "ppo_check": {}, "value_check": {}, "spatial_subsystems": {}, "tactical_check": {}}
+
+    if eff_metrics and not eff_npz:
+        findings.append(_finding("MISSING_TRAINING_BATCH", "WARN", "INTEGRITY",
+                                 f"No matching batch for {eff_metrics}. NPZ checks were unchecked."))
 
     # PPO_STEP0_MISMATCH
     if metrics_data:

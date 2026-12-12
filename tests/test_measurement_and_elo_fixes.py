@@ -13,6 +13,16 @@ from fc_lab_coord import enqueue_candidate
 from fc_lab_ledger import DifficultyWinRecord, check_confirmation_eligibility
 
 
+def _official(**fields):
+    row = dict(difficulty="king", seat=0, rc=0, cp_leak=0, missing_audit=False,
+               neural_ownership_pct=100, unhandled=0, summary_valid=True,
+               official_ended=True, official_win=True, non_time_win=True,
+               map="Pangaea", engine_hash="engine", db_hash="db", lua_hash="lua",
+               major_civs={"0": "A", "1": "B"}, major_leaders={"0": "X", "1": "Y"},
+               seat_civ="A", seat_leader="X")
+    return {**row, **fields}
+
+
 def test_plackett_luce_6seat_elo_and_spearman_calibration():
     # 6-seat multiplayer finish orders: strong > mid > weak consistently
     orders = [
@@ -43,6 +53,9 @@ def test_dev_ladder_avoids_zero_non_time_deadlock_and_1game_prince_veto():
         champ_rows.append({"difficulty": "king", "seed": s, "seat": 0, "rc": 0, "cp_leak": 0, "official_win": i < 1, "non_time_win": False, "bankrupt_turns": 30})
         chall_rows.append({"difficulty": "king", "seed": s, "seat": 0, "rc": 0, "cp_leak": 0, "official_win": i < 9, "non_time_win": False, "bankrupt_turns": 25})
 
+    champ_rows = [_official(**r) for r in champ_rows]
+    chall_rows = [_official(**r) for r in chall_rows]
+
     # Legacy mode deadlocks on 0 vs 0 non_time_win + 1-game Prince drop
     legacy = evaluate_promotion_gate(chall_rows, champ_rows, target_difficulty="king", dev_ladder=False)
     assert legacy["verdict"] == "NO-PROMOTE"
@@ -61,7 +74,7 @@ def test_deity_certified_strictly_requires_exact_36_sealed_seeds():
         {"difficulty": "deity", "seed": 899101 + i, "seat": 0, "rc": 0, "cp_leak": 0, "official_win": i < 30, "non_time_win": i < 20}
         for i in range(36)
     ]
-    res_dev = evaluate_promotion_gate(dev_deity, None)
+    res_dev = evaluate_promotion_gate([_official(**r) for r in dev_deity], None)
     assert res_dev["deity_certified"] is False
     assert res_dev["deity_milestone"] == "EXCEPTIONAL"
     assert res_dev["checks"]["deity_sealed_seeds_exact"] is False
@@ -71,7 +84,7 @@ def test_deity_certified_strictly_requires_exact_36_sealed_seeds():
         {"difficulty": "deity", "seed": 900001 + i, "seat": 0, "rc": 0, "cp_leak": 0, "official_win": i < 28, "non_time_win": i < 20}
         for i in range(36)
     ]
-    res_sealed = evaluate_promotion_gate(sealed_deity, None)
+    res_sealed = evaluate_promotion_gate([_official(**r) for r in sealed_deity], None)
     assert res_sealed["deity_certified"] is True
     assert res_sealed["deity_milestone"] == "DEITY_CERTIFIED"
     assert res_sealed["checks"]["deity_sealed_seeds_exact"] is True
@@ -153,3 +166,95 @@ def test_referee_rejects_crash_without_counting_it_as_observed_leak(tmp_path):
     assert info["eval_cp_leak_rows"] == 0
     assert info["invalid_eval_rows"] == 1
     assert any(x["code"] == "INVALID_EVAL_AUDIT" and x["hard_violation"] for x in issues)
+
+
+def test_promotion_requires_complete_unique_openings_and_build():
+    a = [_official(seed=i) for i in range(36)]
+    b = [_official(seed=i, official_win=False, non_time_win=False) for i in reversed(range(36))]
+    assert evaluate_promotion_gate(a, b, n_boot=100)["verdict"] == "PROMOTE"
+    for key, value in (("map", "Archipelago"), ("engine_hash", "other"), ("lua_hash", "other"),
+                       ("db_hash", "other"), ("major_civs", {"0": "C"}), ("major_leaders", {}),
+                       ("seed", None), ("seed", 34), ("seed", 99), ("unhandled", 1),
+                       ("neural_ownership_pct", 99), ("official_ended", False)):
+        bad = [{**b[0], key: value}, *b[1:]]
+        gate = evaluate_promotion_gate(a, bad, n_boot=100)
+        assert gate["checks"]["two_tier_verdict"] == "NO-PROMOTE", key
+        assert gate["checks"]["n_paired_games"] == 0
+    assert evaluate_promotion_gate(a, b[1:], n_boot=100)["verdict"] == "NO-PROMOTE"
+
+
+def test_no_positional_pairs_with_one_missing_seed():
+    from fc_eval import _pair_rows_by_key
+    a = [_official(seed=i) for i in range(36)]
+    b = [_official(seed=i, official_win=False, non_time_win=False) for i in range(36)]
+    a[0].pop("seed")
+    assert _pair_rows_by_key(a, b) == []
+    assert evaluate_promotion_gate(a, b, n_boot=100)["verdict"] == "NO-PROMOTE"
+
+
+def test_certification_counts_all_attempts(monkeypatch):
+    import fc_eval
+    monkeypatch.setattr(fc_eval, "SEALED_DEITY_SEEDS", set(range(36)))
+    rows = [_official(seed=i, difficulty="deity", official_win=i < 23, non_time_win=i < 23)
+            for i in range(36)]
+    assert not evaluate_promotion_gate(rows)["deity_certified"]
+    for extra in ([dict(rows[0], seed=None)] * 3, [dict(rows[0], rc=1)], [rows[0]]):
+        gate = evaluate_promotion_gate(rows + extra)
+        assert not gate["checks"]["deity_sealed_seeds_exact"]
+        assert not gate["deity_certified"]
+
+
+def test_futility_targets_requested_difficulty_and_possible_ladder_metrics():
+    from fc_eval import evaluate_paired_batch_mathematical_futility as check
+    a, b = ([_official(difficulty=d, seed=i, official_win=(d == "king") == side,
+                       non_time_win=(d == "king") == side)
+             for d in ("king", "emperor", "deity") for i in range(36)] for side in (True, False))
+    early = [r for r in a if r["seed"] < 30], [r for r in b if r["seed"] < 30]
+    rem = dict(king=6, emperor=6, deity=6)
+    assert check(*early, remaining_pairs_by_diff=rem)["early_stop"]
+    result = check(*early, remaining_pairs_by_diff=rem, target_difficulty="king")
+    assert not result["early_stop"]
+    assert result["checks"]["remaining_total_pairs"] == 6
+    assert evaluate_promotion_gate(a, b, target_difficulty="king", n_boot=100)["verdict"] == "PROMOTE"
+    # 4/36 is above 10%, but 4/41 can switch the gate back to official wins.
+    c = [_official(seed=i, non_time_win=False) for i in range(36)]
+    h = [_official(seed=i, non_time_win=i < 4, official_win=i < 4) for i in range(36)]
+    assert not check(c, h, remaining_pairs_by_diff={"king": 5}, dev_ladder=True)["early_stop"]
+
+
+def test_referee_discovers_all_current_arbitration_arms(tmp_path):
+    from fc_referee_audit import audit_sealed_seeds_and_eval
+    for i in range(5):
+        path = tmp_path / "runs" / "arb1000" / "rep" / f"eval_{i}" / "eval_games.jsonl"
+        path.parent.mkdir(parents=True)
+        path.write_text('{"rc": 0, "cp_leak": 0}\n' if i else '{"rc": 1}\n')
+    findings, summary = audit_sealed_seeds_and_eval(tmp_path)
+    assert summary["eval_files_checked"] == 5
+    assert summary["invalid_eval_rows"] == 1 and findings[0]["hard_violation"]
+    findings, _ = audit_sealed_seeds_and_eval(tmp_path, eval_jsonl_path=tmp_path / "missing")
+    assert findings[0]["hard_violation"]
+
+
+def test_current_learner_metrics_and_batch_discovery(tmp_path):
+    import os
+    from fc_council_runner import find_latest_training_batch
+    from fc_referee_audit import _discover_latest_metrics_and_npz
+
+    runs = tmp_path / "runs"
+    old = runs / "online_rl" / "legacy" / "iter_0001"
+    current = runs / "v13_example" / "rl_awr" / "iter_0004"
+    archive = runs / "v13_example" / "audit"
+    for folder in (old, current, archive):
+        folder.mkdir(parents=True)
+    for name in ("batch.npz", "metrics.json"):
+        (old / name).touch()
+        os.utime(old / name, (1, 1))
+    metrics = current / "metrics.json"
+    metrics.touch()
+    assert _discover_latest_metrics_and_npz(tmp_path) == (metrics, None)
+    batch = archive / "awr4.npz"
+    batch.touch()
+    (archive / "awr4_emp.npz").touch()
+    (archive / "perm.npz").touch()
+    assert _discover_latest_metrics_and_npz(tmp_path) == (metrics, batch)
+    assert find_latest_training_batch(runs) == batch

@@ -238,3 +238,66 @@ int main() {
     subprocess.run(["c++", "-std=c++11", "-x", "c++", "-", "-o", exe],
                    input=program, text=True, check=True)
     subprocess.run([exe], check=True)
+
+
+def test_operation_target_and_staging_ignore_hidden_cities(tmp_path):
+    """Mutate a remembered tile's live city, capital flag and owner under fixed visibility."""
+    for folder in (ROOT / "wave13-path2-war-v1", ROOT.parent / "policy"):
+        units = (folder / "CivFullControlUnits.h").read_text()
+        helpers = units[units.index("inline bool IsPlotRevealed"):units.index("inline bool IsUnitUsable")]
+        staging = units.split("inline void FindStagingPlotFoW", 1)[1].split("\n}", 1)[0]
+        targets = units.split("for (const CvCity* pEnemyCity = kOther.firstCity", 1)[1]
+        guard = targets[targets.index("const CvPlot* pCityPlot"):targets.index("const int tx")]
+        feature = targets.split("cand.feat[2] = ", 1)[1].split(";", 1)[0]
+        program = """
+#include <cstdio>
+#include <cstdlib>
+using TeamTypes = int;
+struct CvPlot {
+    bool visible, city, capital;
+    int owner;
+    const CvPlot* plot() const { return this; }
+    bool isVisible(int) const { return visible; }
+    bool isRevealed(int) const { return true; }
+    bool isCity() const { return city; }
+    bool isCapital() const { return capital; }
+    int getTeam() const { return owner; }
+    int getX() const { return 3; }
+    int getY() const { return 0; }
+    bool isWater() const { return false; }
+    bool isImpassable(int) const { return false; }
+    bool isHills() const { return false; }
+} tile;
+int plotDistance(int x, int, int y, int) { return std::abs(x-y); }
+const CvPlot* plotXYWithRangeCheck(int,int,int dx,int dy,int) {
+    return dx==3 && dy==0 ? &tile : NULL;
+}
+namespace UnitsDetail {
+""" + helpers + "inline void FindStagingPlotFoW" + staging + """
+}
+}
+int main() {
+    const int eTeam=0;
+    const float readyRatio=1;
+    const CvPlot* pEnemyCity=&tile;
+    for (int vis=0; vis<=1; ++vis) {
+        for (int state=0; state<3; ++state) {
+            tile={bool(vis),state!=0,state==2,state};
+            float feature=0;
+            if (tile.city) do {
+""" + guard + "feature=" + feature + """;
+            } while(false);
+            int x=0,y=0;
+            UnitsDetail::FindStagingPlotFoW(eTeam,0,0,6,0,x,y);
+            std::printf("%.1f/%d ", feature,x);
+        }
+    }
+}
+"""
+        exe = tmp_path / "operations"
+        subprocess.run(["c++", "-std=c++11", "-x", "c++", "-", "-o", exe],
+                       input=program, text=True, check=True)
+        out = subprocess.check_output([exe], text=True).split()
+        hidden, visible = out[:3], out[3:]
+        assert visible == ["0.0/3", "1.0/0", "1.8/0"]
+        assert len(set(hidden)) == 1, (folder, hidden)

@@ -393,8 +393,9 @@ def summarize_progress_self_awareness(registry_db: Path) -> Dict[str, Any]:
         try:
             rows = conn.execute(
                 "SELECT tag, win_rate_pct, cap_lost_frac, combat_kd, verdict, config_json FROM experiments "
-                "WHERE win_rate_pct IS NOT NULL ORDER BY id DESC LIMIT 20"
-            ).fetchall()
+                "WHERE win_rate_pct IS NOT NULL ORDER BY id DESC"
+            )
+            rows = [dict(row) for row in rows if lab_mem._is_comparable_production_wave(dict(row))][:20]
             consec_np = 0
             best_wr_all: Optional[float] = None
             best_wr_powered: Optional[float] = None

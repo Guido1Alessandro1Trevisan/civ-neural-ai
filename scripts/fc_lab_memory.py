@@ -16,6 +16,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import sys
@@ -765,9 +766,19 @@ def _parse_exp_config(exp: Mapping[str, Any]) -> Dict[str, Any]:
     return {}
 
 
+def is_recovery_shard(exp: Mapping[str, Any]) -> bool:
+    """Retain recovery telemetry in the registry, but score only the assembled panel."""
+    cfg = _parse_exp_config(exp)
+    tag = str(exp.get("tag", "")).lower()
+    directory = Path(str(exp.get("out_dir") or cfg.get("out_dir") or "")).name.lower()
+    return bool(exp.get("recovery_only") or cfg.get("recovery_only")
+                or re.search(r"[_-]shard[_-]?\d+$", tag)
+                or re.match(r"recovery(?:$|[_-]|\d)", directory))
+
+
 def _is_comparable_production_wave(exp: Mapping[str, Any]) -> bool:
     """Return True iff `exp` is a scored production eval wave eligible for stagnation comparison."""
-    if exp.get("win_rate_pct") is None:
+    if exp.get("win_rate_pct") is None or is_recovery_shard(exp):
         return False
     tag = str(exp.get("tag") or "").strip().lower()
     if not tag:

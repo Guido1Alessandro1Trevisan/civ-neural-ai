@@ -2229,9 +2229,9 @@ def evaluate_promotion_gate(
     deity_attempts = [r for r in challenger_rows if str(r.get("difficulty", "")).lower() == "deity"]
     deity_leaks = sum(max(0, audit_leak_count(r)) for r in deity_attempts)
     deity_missing = sum(map(invalid_eval_row, deity_attempts))
-    deity_seeds = [int(r["seed"]) for r in deity_rows if r.get("seed") is not None]
+    deity_seeds = [r.get("seed") for r in deity_rows if type(r.get("seed")) is int]
     sealed_seeds_exact = (
-        len(deity_seeds) == len(SEALED_DEITY_SEEDS)
+        len(deity_attempts) == deity_n == len(deity_seeds) == len(SEALED_DEITY_SEEDS)
         and set(deity_seeds) == SEALED_DEITY_SEEDS
     )
     deity_lo, deity_hi = wilson_ci_95(deity_wins, deity_n)
@@ -2241,7 +2241,10 @@ def evaluate_promotion_gate(
         cp_leak=deity_leaks,
         missing_audit=deity_missing,
     )
-    if require_sealed_seeds_for_cert and deity_milestone == "DEITY_CERTIFIED" and not sealed_seeds_exact:
+    if deity_milestone == "DEITY_CERTIFIED" and (
+        (require_sealed_seeds_for_cert and not sealed_seeds_exact)
+        or not _complete_official_panel(deity_rows)
+    ):
         # Never award DEITY_CERTIFIED on non-sealed dev seeds; cap milestone at EXCEPTIONAL until 900001..900036
         deity_milestone = "EXCEPTIONAL"
     deity_certified = (deity_milestone == "DEITY_CERTIFIED")
@@ -2293,9 +2296,14 @@ def evaluate_promotion_gate(
         if champ_nt_rate < 0.10:
             effective_metric = "official_win"
 
-    # Intersect matched (difficulty, seed, seat) pairs so map-seed clusters align 1-to-1;
-    # FAIL CLOSED when matched_gate_pairs is empty (NEVER fall back to unmatched rows!).
-    matched_gate_pairs = _pair_rows_by_key(c_gate, h_gate)
+    # Validate both full arms before slicing. Prince and bankruptcy guards also use
+    # outcomes outside the target difficulty.
+    complete = (_complete_official_panel(c_valid) and _complete_official_panel(h_valid)
+                and bool(_pair_rows_by_key(c_valid, h_valid)))
+    checks["complete_matched_panel"] = complete
+    if not complete:
+        reasons.append("INVALID_OR_UNMATCHED_PANEL")
+    matched_gate_pairs = _pair_rows_by_key(c_gate, h_gate) if complete else []
     if matched_gate_pairs:
         c_gate_aligned = [cr for cr, _ in matched_gate_pairs]
         h_gate_aligned = [hr for _, hr in matched_gate_pairs]
@@ -2503,28 +2511,45 @@ def evaluate_promotion_gate(
     }
 
 
+_PAIR_CONTEXT = ("map", "engine_hash", "db_hash", "lua_hash", "major_civs",
+                 "major_leaders", "seat_civ", "seat_leader")
+
+
+def _complete_official_panel(rows: Sequence[Mapping[str, Any]]) -> bool:
+    """Require one pinned build and an auditable, completed outcome on every opening."""
+    if not rows:
+        return False
+    for r in rows:
+        if (any(not r.get(k) for k in _PAIR_CONTEXT)
+                or any(r[k] != rows[0][k] for k in ("engine_hash", "db_hash", "lua_hash"))
+                or type(r.get("seed")) is not int or type(r.get("seat")) is not int
+                or not r.get("difficulty") or r.get("official_ended") is not True
+                or type(r.get("official_win")) is not bool or type(r.get("non_time_win")) is not bool
+                or r.get("unhandled") != 0 or r.get("neural_ownership_pct") != 100
+                or r.get("missing_audit") is not False or r.get("summary_valid") is not True):
+            return False
+    return True
+
+
 def _pair_rows_by_key(
     challenger_rows: Sequence[Mapping[str, Any]],
     champion_rows: Sequence[Mapping[str, Any]],
 ) -> List[Tuple[Mapping[str, Any], Mapping[str, Any]]]:
-    if not challenger_rows or not champion_rows:
+    """Reject the whole comparison on missing, duplicate or mismatched openings."""
+    if not challenger_rows or len(challenger_rows) != len(champion_rows):
         return []
-    c_has_seed = all(r.get("seed") is not None for r in challenger_rows)
-    h_has_seed = all(r.get("seed") is not None for r in champion_rows)
-    if c_has_seed and h_has_seed:
-        c_map = {
-            (str(r.get("difficulty", "")).strip().lower(), int(r["seed"]), int(r.get("seat", 0) or 0)): r
-            for r in challenger_rows
-        }
-        h_map = {
-            (str(r.get("difficulty", "")).strip().lower(), int(r["seed"]), int(r.get("seat", 0) or 0)): r
-            for r in champion_rows
-        }
-        shared = sorted(set(c_map.keys()) & set(h_map.keys()))
-        return [(c_map[k], h_map[k]) for k in shared]
-    if len(challenger_rows) == len(champion_rows):
-        return list(zip(challenger_rows, champion_rows))
-    return []
+    if any(type(r.get("seed")) is not int for arm in (challenger_rows, champion_rows) for r in arm):
+        return []
+    try:
+        c = {_canonical_pair_key(r): r for r in challenger_rows}
+        h = {_canonical_pair_key(r): r for r in champion_rows}
+    except (TypeError, ValueError):
+        return []
+    if len(c) != len(challenger_rows) or c.keys() != h.keys():
+        return []
+    if any(c[k].get(field) != h[k].get(field) for k in c for field in _PAIR_CONTEXT):
+        return []
+    return [(c[k], h[k]) for k in sorted(c)]
 
 
 def _compute_dow_rate(rows: Sequence[Mapping[str, Any]]) -> float:
@@ -2734,6 +2759,7 @@ def evaluate_paired_batch_mathematical_futility(
     champion_rows: Sequence[Mapping[str, Any]],
     *,
     remaining_pairs_by_diff: Mapping[str, int],
+    target_difficulty: Optional[str] = None,
     gate_metric: str = "non_time_win",
     fair_difficulty: str = "prince",
     max_fair_drop_pp: Optional[float] = None,
@@ -2782,17 +2808,31 @@ def evaluate_paired_batch_mathematical_futility(
                 f"MATH_FUTILE_FAIR_PRINCE(max_possible_delta={max_possible_fair_delta_pp:+.2f}pp < -{eff_fair_drop_pp:.1f}pp)"
             )
 
+    target = normalize_difficulty(target_difficulty) if target_difficulty else None
     all_pairs = _pair_rows_by_key(c_valid, h_valid)
-    eff_metric = gate_metric
-    if dev_ladder and gate_metric == "non_time_win" and h_valid:
-        champ_nt_rate = sum(1 for r in h_valid if bool(r.get("non_time_win", False))) / float(len(h_valid))
-        if champ_nt_rate < 0.10:
-            eff_metric = "official_win"
-    n01 = sum(1 for cr, hr in all_pairs if bool(cr.get(eff_metric, False)) and not bool(hr.get(eff_metric, False)))
-    n10 = sum(1 for cr, hr in all_pairs if not bool(cr.get(eff_metric, False)) and bool(hr.get(eff_metric, False)))
-    rem_total = sum(max(0, int(v or 0)) for v in remaining_pairs_by_diff.values())
+    if target:
+        all_pairs = [(c, h) for c, h in all_pairs if normalize_difficulty(c["difficulty"]) == target]
+    rem_total = sum(max(0, int(v or 0)) for d, v in remaining_pairs_by_diff.items()
+                    if not target or normalize_difficulty(d) == target)
+
+    # At the end of a dev ladder the champion non-time rate can cross 10%
+    # in either direction. Bound every metric that can still be selected.
+    metrics = [gate_metric]
+    if dev_ladder and gate_metric == "non_time_win":
+        nt = sum(bool(h.get("non_time_win")) for _, h in all_pairs)
+        total = len(all_pairs) + rem_total
+        if 10 * nt < total:
+            metrics = ["official_win"]
+            if 10 * (nt + rem_total) >= total:
+                metrics.append("non_time_win")
+
+    def flips(metric: str) -> Tuple[int, int]:
+        return (sum(bool(c.get(metric)) and not h.get(metric, False) for c, h in all_pairs),
+                sum(not c.get(metric, False) and bool(h.get(metric)) for c, h in all_pairs))
+
+    n01, n10 = max(map(flips, metrics), key=lambda counts: counts[0] - counts[1])
     max_possible_net = (n01 - n10) + rem_total
-    net_wins_impossible = max_possible_net < int(min_net_wins)
+    net_wins_impossible = gate_metric != "progress_index" and max_possible_net < int(min_net_wins)
     if net_wins_impossible:
         reasons.append(
             f"MATH_FUTILE_NET_WINS(max_possible_net={max_possible_net} < min={int(min_net_wins)}, n01={n01}, n10={n10}, rem={rem_total})"
@@ -3606,7 +3646,11 @@ def compute_reward_quality_and_routing(
     all_rows = list(rows or ())
     valid = [r for r in all_rows if int(r.get("rc", 0) or 0) == 0]
     n = len(valid)
-    hist = list(ledger_history or ())
+    hist = []
+    if ledger_history:
+        # Only the controller has the ledger. Workers receive fc_eval.py alone.
+        from fc_lab_memory import is_recovery_shard
+        hist = [entry for entry in ledger_history if not is_recovery_shard(entry)]
 
     def _has_cp_leak_err(val: Any) -> bool:
         if val is None:
@@ -4193,6 +4237,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     cand_so_far,
                     champ_so_far,
                     remaining_pairs_by_diff=rem_by_diff,
+                    target_difficulty=args.target_difficulty or None,
                     gate_metric=args.gate_metric,
                     max_fair_drop_pp=args.max_fair_drop_pp,
                     min_net_wins=args.min_net_wins,

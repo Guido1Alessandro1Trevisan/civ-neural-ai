@@ -322,9 +322,14 @@ def _select_primary_eval_cohort(
 
 
 def _row_kills_losses(row: Mapping[str, Any]) -> Tuple[int, int]:
+    # Match fc_eval._row_combat_kills_losses, including genuine zero-count games.
+    if row.get("major_combat_kills") is not None or row.get("major_combat_losses") is not None:
+        return (_safe_int(row.get("major_combat_kills"), 0),
+                _safe_int(row.get("major_combat_losses"), 0))
     k = 0
     l = 0
-    has_split = any(row.get(key) is not None for key in ("units_killed_land", "units_killed_naval", "units_killed_embarked"))
+    has_split = any(row.get(key) is not None for key in ("units_killed_land", "units_killed_naval", "units_killed_embarked",
+                                                         "units_lost_land", "units_lost_naval", "units_lost_embarked"))
     if has_split:
         for key in ("units_killed_land", "units_killed_naval", "units_killed_embarked"):
             k += max(0, _safe_int(row.get(key), 0))

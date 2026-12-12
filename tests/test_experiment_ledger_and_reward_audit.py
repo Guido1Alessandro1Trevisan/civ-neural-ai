@@ -561,3 +561,24 @@ def test_pooled_combat_kd_eliminates_peaceful_ratio_mirage() -> None:
     res_zl = fc_eval.compute_reward_quality_and_routing([zero_loss_row])
     assert res_zl["combat_kd_mean"] == pytest.approx(5.0, abs=1e-4)
     assert res_zl["combat_kd_pangaea"] == pytest.approx(5.0, abs=1e-4)
+
+
+def test_recovery_rows_are_not_wave_predecessors():
+    import fc_lab_memory as memory
+    panel = dict(tag="panel", win_rate_pct=20.0)
+    assert memory._is_comparable_production_wave(panel)
+    for shard in (dict(tag="panel_shard6"), dict(out_dir="runs/arb998/recovery_m12_s3"),
+                  dict(config_json='{"out_dir":"runs/arb997/recovery6"}')):
+        entry = {**panel, **shard, "win_rate_pct": 30.0}
+        assert not memory._is_comparable_production_wave(entry)
+        result = fc_eval.compute_reward_quality_and_routing([dict(rc=0, cp_leak=0, official_win=True)],
+                                                           ledger_history=[panel, entry])
+        assert result["win_rate_delta_pp"] == 80.0
+
+
+def test_specialist_matches_evaluator_major_combat_counts():
+    from fc_specialist_analysts import _row_kills_losses
+    broad = dict(units_killed_land=15, units_lost_land=8, units_lost_naval=2)
+    for row in (broad, dict(broad, major_combat_kills=4, major_combat_losses=9),
+                dict(broad, major_combat_kills=0, major_combat_losses=0), dict(units_lost_land=3)):
+        assert _row_kills_losses(row) == fc_eval._row_combat_kills_losses(row)

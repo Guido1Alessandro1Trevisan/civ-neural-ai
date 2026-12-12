@@ -1968,7 +1968,7 @@ inline float ScoreWorkerBuild(CvPlayer& kPlayer,
     return -5.0f;
 }
 
-// Finds a revealed staging plot 3-4 hexes from (targetX, targetY) in the direction of (homeX, homeY).
+// Finds a visible staging plot 3-4 hexes from (targetX, targetY) in the direction of (homeX, homeY).
 // Supports water staging hexes when allowWater==true (coastal cities + naval operations, #32)!
 inline void FindStagingPlotFoW(TeamTypes eTeam,
                                int targetX,
@@ -1987,7 +1987,7 @@ inline void FindStagingPlotFoW(TeamTypes eTeam,
     for (int dx = -4; dx <= 4; ++dx) {
         for (int dy = -4; dy <= 4; ++dy) {
             const CvPlot* pLoop = plotXYWithRangeCheck(targetX, targetY, dx, dy, 4);
-            if (pLoop == NULL || !pLoop->isRevealed(eTeam)) continue;
+            if (!IsPlotVisible(pLoop, eTeam)) continue;
             if (pLoop->isImpassable(eTeam) || pLoop->isCity()) continue;
             // Strictly separate land staging (allowWater=false -> land hex) from naval staging (allowWater=true -> water hex)
             if (allowWater ? !pLoop->isWater() : pLoop->isWater()) continue;
@@ -2315,7 +2315,7 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
     }
 
     // ------------------------------------------------------------------
-    // B) Scan met enemy civs at war for revealed enemy cities (strict FoW!)
+    // B) Scan met enemy civs at war for visible enemy cities (strict FoW!)
     // ------------------------------------------------------------------
     bool bAtWarWithAny = false;
     for (int iOther = 0; iOther < MAX_CIV_PLAYERS; ++iOther) {
@@ -2335,7 +2335,8 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
              pEnemyCity != NULL;
              pEnemyCity = kOther.nextCity(&ecIter)) {
             const CvPlot* pCityPlot = pEnemyCity->plot();
-            if (!UnitsDetail::IsPlotRevealed(pCityPlot, eTeam)) continue;
+            // The live city list and capital flag can change behind fog.
+            if (!UnitsDetail::IsPlotVisible(pCityPlot, eTeam)) continue;
 
             const int tx = pEnemyCity->getX();
             const int ty = pEnemyCity->getY();
@@ -2391,19 +2392,11 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
                 }
             }
 
-            // Strict human FoW: only query live city defense & HP when pCityPlot is currently visible!
-            const bool bCityVisible = UnitsDetail::IsPlotVisible(pCityPlot, eTeam);
-            const int ownEra = std::max(0, static_cast<int>(kPlayer.GetCurrentEra()));
-            const int cityStr = bCityVisible
-                ? UnitsDetail::CityStrength1x(pEnemyCity)
-                : (14 + ownEra * 10 + (pEnemyCity->isCapital() ? 6 : 0));
-            float enemyCityHpFrac = 1.0f;
-            if (bCityVisible) {
-                const int cityMaxHp = std::max(1, pEnemyCity->GetMaxHitPoints());
-                enemyCityHpFrac = UnitsDetail::ClampF(
-                    static_cast<float>(cityMaxHp - pEnemyCity->getDamage()) /
-                    static_cast<float>(cityMaxHp), 0.0f, 1.0f);
-            }
+            const int cityStr = UnitsDetail::CityStrength1x(pEnemyCity);
+            const int cityMaxHp = std::max(1, pEnemyCity->GetMaxHitPoints());
+            const float enemyCityHpFrac = UnitsDetail::ClampF(
+                static_cast<float>(cityMaxHp - pEnemyCity->getDamage()) /
+                static_cast<float>(cityMaxHp), 0.0f, 1.0f);
 
             const int requiredStr = static_cast<int>(static_cast<float>(cityStr) * 2.2f * enemyCityHpFrac) + visDefStr;
             const int distFromHome = plotDistance(homeX, homeY, tx, ty);
