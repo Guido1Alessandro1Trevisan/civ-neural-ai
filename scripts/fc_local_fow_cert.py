@@ -518,10 +518,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--binary", required=True)
     ap.add_argument("--checkpoint", required=True)
     ap.add_argument("--macro", default="0")
+    ap.add_argument("--space", default="0")
     ap.add_argument("--tactics", default="0")
     ap.add_argument("--diplo", default="0")
     ap.add_argument("--war-seed", type=int, default=991040)
     ap.add_argument("--war-turn", type=int, default=50)
+    ap.add_argument("--extra-probe", action="append", default=[], help="Optional extra seed:Map:turn probe (e.g. 1000438:Pangaea:210)")
     ap.add_argument("--out-json", required=True)
     args = ap.parse_args(argv)
 
@@ -531,12 +533,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         (960050, "Continents", 99),
         (960030, "Archipelago", 140),
     ]
+    for spec in args.extra_probe:
+        s_str, m_str, t_str = spec.split(":", 2)
+        probes.append((int(s_str), m_str, int(t_str)))
     cert = certify_arm(
         key=args.key,
         binary=Path(args.binary).resolve(),
         checkpoint=Path(args.checkpoint).resolve(),
         env_overrides={
             "CIV5_FC_PATH2_MACRO": str(args.macro),
+            "CIV5_FC_PATH2_SPACE": str(args.space),
             "CIV5_FC_PATH2_TACTICS": str(args.tactics),
             "CIV5_FC_PATH2_DIPLO": str(args.diplo),
         },
