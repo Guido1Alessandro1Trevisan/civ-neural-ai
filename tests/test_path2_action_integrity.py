@@ -175,3 +175,66 @@ def test_staged_queue_trade_and_targets():
     assert "if (pLoop->isVisible(eTeam)) {\n                foodSum +=" in units
     assert "if (!choseCurrent && (bV26ReevalInterrupt || bEmergencyInterrupt)) {\n" \
            "            summary = empire_detail::CollectEmpireSummary(kPlayer);" in empire
+
+
+def test_early_war_portfolio_scope(tmp_path):
+    """Exercise the staged C++ router, including peace, off modes and scope exit."""
+    header = (ROOT / "wave13-path2-war-v1/CivFullControlPlayer.h").read_text()
+    router = header[header.index("class EarlyWarPortfolio"):header.index("inline void RunFullControlTurnPre")]
+    program = """
+#include <cassert>
+#include <cstdlib>
+#include <cstring>
+namespace path2 {
+    struct RuntimeConfig { int macro_mode, tactics_mode, shadow_label_mode; };
+    RuntimeConfig cfg = {3, 0, 0};
+    RuntimeConfig& MutableConfig() { return cfg; }
+}
+using TeamTypes = int;
+const int MAX_MAJOR_CIVS = 3;
+struct CvPlayer { int getTeam() const { return 1; } };
+struct CvTeam {
+    int met, war;
+    bool isHasMet(int other) const { return other == met; }
+    bool isAtWar(int other) const { return other == war; }
+} active = {0, 0};
+const CvTeam& GET_TEAM(int own) { assert(own == 1); return active; }
+struct Game {
+    int turn;
+    int getGameTurn() const { return turn; }
+    Game& getGame() { return *this; }
+} GC = {150};
+""" + router + """
+void check(const char* mode, int macro, int tactics) {
+    setenv("CIV5_FC_PATH2_WAR_PORTFOLIO", mode, 1);
+    const auto before = path2::cfg;
+    {
+        EarlyWarPortfolio scope(CvPlayer{});
+        assert(path2::cfg.macro_mode == macro && path2::cfg.tactics_mode == tactics);
+    }
+    assert(path2::cfg.macro_mode == before.macro_mode);
+    assert(path2::cfg.tactics_mode == before.tactics_mode);
+}
+int main() {
+    check("off", 3, 0);
+    check("economy", 4, 0);
+    check("tactics", 3, 3);
+    check("joint", 4, 3);
+    GC.turn = 151;
+    check("joint", 3, 0);
+    GC.turn = 50;
+    active.war = -1;
+    check("joint", 3, 0);
+    active.war = 2;
+    check("joint", 3, 0);
+    active.met = 2;
+    path2::cfg.shadow_label_mode = 1;
+    check("joint", 3, 0);
+    path2::cfg = {0, 0, 0};
+    check("joint", 0, 0);
+}
+"""
+    exe = tmp_path / "war_scope"
+    subprocess.run(["c++", "-std=c++11", "-x", "c++", "-", "-o", exe],
+                   input=program, text=True, check=True)
+    subprocess.run([exe], check=True)

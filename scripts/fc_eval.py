@@ -2906,6 +2906,7 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "CIV5_FC_PATH2_TACTICS",
             "CIV5_FC_PATH2_DIPLO",
             "CIV5_FC_PATH2_GENOME",
+            "CIV5_FC_PATH2_WAR_PORTFOLIO",
         ):
             _ev = os.environ.get(_ek, "")
             if _ev != "":
