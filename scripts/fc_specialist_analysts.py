@@ -1658,7 +1658,7 @@ def digest_eval_control_budget_referee(
     l3_ready = promoted_count > 0 and (n_eval >= 72 and eval_wins > 0 and (win_ci[0] or 0.0) >= 0.15)
 
     # 5. $10 / $25 / $50 / $262 Reserve Compliance
-    total_cap = _safe_float(budget_state.get("total_budget_usd")) or 850.0
+    total_cap = _safe_float(budget_state.get("total_budget_usd")) or 1050.0
     reserve_floor = _safe_float(budget_state.get("reserve_floor_usd")) or BUDGET_TIERS_USD["hard_reserve_floor"]
     remaining = _safe_float(budget_state.get("remaining_budget_usd"))
     eff_spend = _safe_float(budget_state.get("effective_spend_usd") or budget_state.get("spent_usd"))

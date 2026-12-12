@@ -546,14 +546,14 @@ def test_level2_independent_research_critic_digest_and_strategic_autonomy(tmp_pa
         newly_finished=[],
         new_bugs=[],
         audit_surface=None,
-        budget_state={"remaining_budget_usd": 357.74, "total_budget_usd": 850.0, "reserve_floor_usd": 20.0},
+        budget_state={"remaining_budget_usd": 481.99, "total_budget_usd": 1050.0, "reserve_floor_usd": 20.0},
         progress_awareness={"stagnation_alarm": True, "consecutive_no_promote": 10, "best_recent_wr_pct": 15.5, "consecutive_flat_waves": 5},
     )
     assert "FULL STRATEGIC AUTONOMY" in prompt
     assert "strongest unrestricted legitimate agent" in prompt
     assert "strongest search-free neural agent" in prompt
     assert "Continuous Expert Iteration" in prompt
-    assert "$40 diagnostic tranche" in prompt
+    assert "+$200 diagnostic tranche" in prompt
     assert "$262 scaling reserve" in prompt
     assert "HIGH-VELOCITY PARALLEL THROUGHPUT" in prompt
     assert "certify Wave 14 binary" not in prompt
