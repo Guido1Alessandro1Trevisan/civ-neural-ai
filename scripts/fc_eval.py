@@ -3651,10 +3651,29 @@ def compute_reward_quality_and_routing(
     valid = [r for r in all_rows if int(r.get("rc", 0) or 0) == 0]
     n = len(valid)
     hist = []
+    scoped_history = False
     if ledger_history:
         # Only the controller has the ledger. Workers receive fc_eval.py alone.
         from fc_lab_memory import is_recovery_shard
         hist = [entry for entry in ledger_history if not is_recovery_shard(entry)]
+
+        # An adjacent receipt can be a different difficulty in a concurrent
+        # fleet. Preserve legacy all-unlabelled histories, but never mix them
+        # into a labelled series. Compare a ladder only with the same ladder.
+        def difficulties(entry: Mapping[str, Any]) -> frozenset[str]:
+            raw = entry.get("difficulties") or entry.get("difficulty") or ()
+            if isinstance(raw, str):
+                raw = raw.split(",")
+            return frozenset(str(d).strip().lower() for d in raw if d and str(d).strip())
+
+        current = {d for row in all_rows for d in difficulties(row)}
+        if current and any(difficulties(entry) for entry in hist):
+            scoped_history = True
+            hist = [entry for entry in hist if difficulties(entry) == current]
+        elif current:
+            # Legacy fleet receipts use primary_win_rate_pct. A free-form
+            # experiment note with win_rate_pct has no identifiable cohort.
+            hist = [entry for entry in hist if "primary_win_rate_pct" in entry]
 
     def _has_cp_leak_err(val: Any) -> bool:
         if val is None:
@@ -3782,11 +3801,12 @@ def compute_reward_quality_and_routing(
         curr_delta = primary_win_rate_pct - hist_wrs[-1]
         if prev_delta < 5.0 - 1e-9 and curr_delta < 5.0 - 1e-9:
             two_flat_waves = True
-    elif n > 0 and len(hist) >= 1 and win_rate_delta_pp is not None:
+    # Old stored deltas have no predecessor identity and can cross difficulties.
+    elif not scoped_history and n > 0 and len(hist) >= 1 and win_rate_delta_pp is not None:
         prev_explicit = _extract_ledger_delta_pp(hist[-1])
         if prev_explicit is not None and prev_explicit < 5.0 - 1e-9 and win_rate_delta_pp < 5.0 - 1e-9:
             two_flat_waves = True
-    elif len(hist) >= 2:
+    elif not scoped_history and len(hist) >= 2:
         last_two_explicit = [_extract_ledger_delta_pp(e) for e in hist[-2:]]
         if all(d is not None and d < 5.0 - 1e-9 for d in last_two_explicit):
             if win_rate_delta_pp is None or win_rate_delta_pp < 5.0 - 1e-9:

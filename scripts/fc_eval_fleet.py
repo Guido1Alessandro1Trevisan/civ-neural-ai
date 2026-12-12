@@ -1872,11 +1872,12 @@ def merge_and_summarize(
             if ("mode" not in e or str(e.get("mode", "")) == cur_mode)
             and ("sealed" not in e or bool(e.get("sealed", False)) == cur_sealed)
             and ("dev_ladder" not in e or bool(e.get("dev_ladder", False)) == dev_ladder)
-            and (not cur_diffs or not e.get("difficulties") or sorted(e.get("difficulties", [])) == cur_diffs)
         ]
         if raw_history is not None
         else None
     )
+    # Let routing see all difficulty labels so it can distinguish an older
+    # unlabelled ledger from a first evaluation at a new difficulty.
     routing_audit = fc_eval.compute_reward_quality_and_routing(cand_cp_rows, ledger_history=ledger_history)
 
     payload: Dict[str, Any] = {

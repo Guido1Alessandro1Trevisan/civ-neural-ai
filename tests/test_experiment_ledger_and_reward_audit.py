@@ -582,3 +582,45 @@ def test_specialist_matches_evaluator_major_combat_counts():
     for row in (broad, dict(broad, major_combat_kills=4, major_combat_losses=9),
                 dict(broad, major_combat_kills=0, major_combat_losses=0), dict(units_lost_land=3)):
         assert _row_kills_losses(row) == fc_eval._row_combat_kills_losses(row)
+
+
+def test_routing_excludes_other_difficulties_and_unscoped_deltas():
+    rows = [_make_row(seed=i, difficulty="emperor", official_win=i < 3,
+                      shaping_score=float(i < 3), bankrupt_turns=22) for i in range(10)]
+    king = dict(difficulties=["King"], primary_win_rate_pct=31, mean_bankrupt_turns=1)
+    old = dict(difficulty="EMPEROR", primary_win_rate_pct=29,
+               mean_bankrupt_turns=22, win_rate_delta_pp=-2)
+    history = [dict(king, primary_win_rate_pct=33), king]
+    result = fc_eval.compute_reward_quality_and_routing(rows, history)
+    assert result["win_rate_delta_pp"] is None
+    assert "two_flat_waves" not in result["triggered_audits"]
+    assert "economy_drift" not in result["triggered_audits"]
+    # Legacy deltas may themselves cross difficulties. Require two scoped rates.
+    result = fc_eval.compute_reward_quality_and_routing(rows, [old, *history])
+    assert result["win_rate_delta_pp"] == 1
+    assert "two_flat_waves" not in result["triggered_audits"]
+    earlier = dict(difficulties="emperor", primary_win_rate_pct=28)
+    result = fc_eval.compute_reward_quality_and_routing(rows, [earlier, old, *history])
+    assert "two_flat_waves" in result["triggered_audits"]
+    result = fc_eval.compute_reward_quality_and_routing(
+        rows, [dict(king, difficulties=["emperor", "king"]), dict(primary_win_rate_pct=33)])
+    assert result["win_rate_delta_pp"] is None
+
+
+def test_first_deity_fleet_receipt_has_no_king_predecessor(tmp_path):
+    ledger = tmp_path / "EXPERIMENT_LEDGER.jsonl"
+    # Reproduce arb1030. The fleet used to drop labelled King receipts
+    # before routing, leaving an unlabelled King write-up as the last rate.
+    for entry in (dict(tag="king_writeup", win_rate_pct=14.48),
+                  dict(tag="king_elite", difficulties=["king"], primary_win_rate_pct=31.78)):
+        fc_eval.append_experiment_ledger(ledger, entry)
+    shard = tmp_path / "shard.jsonl"
+    shard.write_text(json.dumps(_make_row(seed=888100, difficulty="deity")) + "\n")
+    args = argparse.Namespace(mode="sealed", tag="deity_screen", checkpoint="model.cvfc",
+                              sealed=False, dev_ladder=False, fast=False, no_record_fct1=True,
+                              gate_metric="official_win", target_difficulty="",
+                              max_fair_drop_pp=None, max_bankrupt_delta_turns=15.0)
+    result = fleet.merge_and_summarize([shard], out_dir=tmp_path, args=args, wall_s=1.,
+                                       fleet_used=["worker"], experiment_ledger_path=ledger)
+    assert result["reward_quality_and_routing"]["win_rate_delta_pp"] is None
+    assert fc_eval.load_experiment_ledger(ledger)[-1]["win_rate_delta_pp"] is None

@@ -694,3 +694,20 @@ def test_queue_observes_early_exit_without_relaunch(tmp_path):
     assert not (runs / "gate.rc").exists()
     assert dependent.get("status", "queued") == "queued"
     assert tick() == []
+
+
+def test_certificate_scripts_do_not_shadow_stdlib_queue(tmp_path: Path) -> None:
+    # Python puts a directly launched script's directory first. Probe that
+    # directory without importing anything that might submit work or edit pins.
+    from importlib.machinery import PathFinder
+
+    def shadowing_scripts(runs: Path):
+        return [p for p in runs.glob("*/cert.py")
+                if PathFinder.find_spec("queue", [str(p.parent)]) is not None]
+
+    job = tmp_path / "job"
+    job.mkdir()
+    (job / "cert.py").touch()
+    (job / "queue.py").write_text("raise RuntimeError('unexpected import')")
+    assert shadowing_scripts(tmp_path) == [job / "cert.py"]
+    assert not shadowing_scripts(SCRIPTS_DIR.parent / "runs")
