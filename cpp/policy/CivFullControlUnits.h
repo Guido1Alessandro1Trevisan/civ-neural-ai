@@ -5056,8 +5056,8 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                         c.feat[12] = isOpTarget ? 1.0f : 0.0f;
                         c.feat[13] = nearDefCity ? 1.0f : 0.0f;
                         c.feat[14] = (!bIsCity && pDef != NULL && (pDef->GetRange() > 0 || UnitsDetail::IsSiegeUnit(pDef))) ? 1.0f : 0.0f;
-                        // Direct target identity disambiguator (even when outside 64 world slots!)
-                        c.feat[15] = static_cast<float>((targId >= 0 ? (targId % 97) : 0)) / 97.0f;
+                        // Disambiguate visible targets by plot. Engine IDs reflect hidden spawn order.
+                        c.feat[15] = static_cast<float>((tx * 17 + ty) % 97) / 97.0f;
 
                         ScoredRanged sr;
                         sr.cand = c;
@@ -5291,8 +5291,8 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                     c.feat[10] = bCanCaptureCity ? 1.0f : 0.0f;
                     c.feat[11] = riverCross ? 1.0f : 0.0f;
                     c.feat[13] = bCivilianCapture ? 1.0f : 0.0f;
-                    c.feat[14] = (pEnemyCity != NULL && GET_PLAYER(pEnemyCity->getOwner()).getNumCities() == 1) ? 1.0f : 0.0f;
-                    c.feat[15] = static_cast<float>((mTargId >= 0 ? (mTargId % 97) : 0)) / 97.0f;
+                    c.feat[14] = 0.0f; // A visible city does not reveal the owner's empire size.
+                    c.feat[15] = static_cast<float>((pAdj->getX() * 17 + pAdj->getY()) % 97) / 97.0f;
                     cands.push_back(c);
                 }
             }

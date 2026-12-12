@@ -3911,3 +3911,30 @@ def test_bug73_prince_archipelago_baseline_refuses_zero_or_tiny_latch_and_warns_
 
 
 
+
+
+def test_sparse_gae_discounts_elapsed_time_and_preserves_truncation():
+    from civ_ai.civ5.training.rl_methodology_fixes import compute_decision_level_turn_gae
+    adv, ret = compute_decision_level_turn_gae(
+        [0., 0., 1., 0.], [0., 0., .4, .5], [3, 3, 9, 1], [False, False, True, False],
+        episode_ids=[1, 1, 1, 2], gamma=.9, lam=.8, normalize=False)
+    expected = .9 ** 6 * .4 + (.9 * .8) ** 6 * .6
+    assert adv[:2] == pytest.approx([expected, expected])
+    assert ret[2:] == pytest.approx([1., .45])
+
+
+def test_r6_accrued_debt_monotone_across_survival_gates():
+    import fc_online_actor_worker as w
+    for debt in (0, 30, 60, 100):
+        scores = []
+        for c in range(145, 206):
+            rows = {t: dict(cities=3 - (t >= c), science=100, population=36,
+                            gold=0, gpt=-6 if 30 <= t < 30 + debt else 0) for t in range(301)}
+            game = dict(end_turn=300, cap_loss_turn=c, cap_lost=True, term_alive=True, cities_lost=1,
+                        bankrupt_turns=debt, reward_v6_event=True,
+                        snapshots={f"t{t}": rows[t] for t in (50, 100, 150, 200)})
+            total = w.compute_deity_v4_monotone_episode_reward(game)
+            rewards = w.compute_causal_deity_v4_turn_rewards(
+                rows, total, seat_rows=rows, cap_loss_turn=c, reward_v6_event=True)
+            scores.append(sum(.9985 ** t * r for t, r in rewards.items()))
+        assert min(np.diff(scores)) >= -1e-9

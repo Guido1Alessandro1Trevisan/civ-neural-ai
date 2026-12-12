@@ -1946,3 +1946,36 @@ def test_mutation_dagger_short_long_world_batches(monkeypatch):
 
     monkeypatch.setattr(dag, "_matched_batches", halve_long_batches)
     assert "dagger_row_budgets" in gate.run_gate()["failed_checks"]
+
+
+@pytest.mark.parametrize("fault", ["alias", "timing", "mc", "gae", "owner", "debt"])
+def test_sparse_event_mutations_rejected(monkeypatch, fault):
+    if fault == "alias":
+        orig = worker.compute_r6_milestone_at_turn
+        def missing(t, snap, **kw):
+            return orig(t, dict(snap, improved_plots=0), **kw)
+        monkeypatch.setattr(worker, "compute_r6_milestone_at_turn", missing)
+    elif fault == "timing":
+        orig = worker.compute_causal_deity_v4_turn_rewards
+        def always_hit(*args, **kwargs):
+            result = orig(*args, **kwargs)
+            kwargs["diag_out"]["cap_loss_on_capture_turn"] = True
+            return result
+        monkeypatch.setattr(worker, "compute_causal_deity_v4_turn_rewards", always_hit)
+    elif fault in ("mc", "gae"):
+        mod, fn = ((worker, "compute_discounted_turn_returns") if fault == "mc"
+                   else (rl_fix, "compute_turn_gae"))
+        orig = getattr(mod, fn)
+        def compress(*args, **kwargs):
+            kwargs.pop("turn_ids", None)
+            return orig(*args, **kwargs)
+        monkeypatch.setattr(mod, fn, compress)
+    elif fault == "owner":
+        orig = fc_eval.capital_event_direction
+        monkeypatch.setattr(fc_eval, "capital_event_direction",
+                            lambda row, seat: -1 if "orig_cap=1" in row["detail"] else orig(row, seat))
+    else:
+        orig = worker.compute_deity_v4_monotone_episode_reward
+        monkeypatch.setattr(worker, "compute_deity_v4_monotone_episode_reward",
+                            lambda g: orig(g) - (0.08 if g["cap_loss_turn"] > 150 else 0.))
+    assert not gate.check_sparse_reward_events()["ok"]

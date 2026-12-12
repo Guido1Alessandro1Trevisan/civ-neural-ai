@@ -3467,7 +3467,8 @@ def test_shared_budget_effective_spend_no_double_count_and_terminal_registry_rec
     rows = fc_lab_memory.query_recent("experiments", limit=10, db_path=reg_db)
     assert len(rows) == 1
     assert rows[0]["tag"] == "online_rl:budget_nodbl"
-    assert rows[0]["verdict"] == "COMPLETED"
+    assert rows[0]["verdict"] == "DRY_RUN_COMPLETED"
+    assert json.loads(rows[0]["config_json"])["dry_run"] is True
     assert rows[0]["cost_usd"] == pytest.approx(22.0, abs=1e-2)
     assert "accepted_steps=" in rows[0]["notes"]
 

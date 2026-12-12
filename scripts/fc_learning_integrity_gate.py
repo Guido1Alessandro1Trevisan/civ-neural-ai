@@ -1950,6 +1950,49 @@ def check_batch_preflight_health(
 # Top-Level Gate Runner & CLI
 # ============================================================================
 
+def check_sparse_reward_events() -> Dict[str, Any]:
+    """Exercise production schema, sparse credit, and original capital identity."""
+    reasons = []
+    gamma = DEFAULT_GAMMA_TURN
+    turns = [128, 282]
+    mc = worker.compute_discounted_turn_returns([0., 1.], gamma=gamma, turn_ids=turns)
+    _, ret = rl_fix.compute_decision_level_turn_gae(
+        [0., 1.], [0., 0.], turns, [False, True], gamma=gamma, lam=1., normalize=False)
+    if not np.allclose([mc[0], ret[0]], gamma ** 154, rtol=0, atol=1e-6):
+        reasons.append("sparse turn discount compressed")
+    for retained in ([10, 20, 180], [20], [174], [10, 174, 180]):
+        diag = {}
+        _call_turn_rewards_compat(retained, -0.36, cap_loss_turn=174, reward_v6_event=True, diag_out=diag)
+        if diag.get("cap_loss_on_capture_turn") != (174 in retained):
+            reasons.append(f"false capture timing for {retained}")
+    snap = fc_eval._row_to_snapshot({"turn": "100", "cities": "3", "improved_plots": "34"})
+    gain = worker.compute_r6_milestone_at_turn(100, snap) - worker.compute_r6_milestone_at_turn(
+        100, dict(snap, improved_plots=0))
+    if abs(gain - .01) > 1e-8:
+        reasons.append("improved_plots missing from T100 reward")
+    for t in (150, 200):
+        totals = [worker.compute_deity_v4_monotone_episode_reward(dict(
+            end_turn=300, cap_lost=True, cap_loss_turn=c, cities_lost=1, bankrupt_turns=100,
+            term_alive=True, reward_v6_event=True)) for c in (t, t + 1)]
+        if totals[1] < totals[0]:
+            reasons.append(f"bankruptcy rewards earlier capital loss at {t}")
+    with tempfile.TemporaryDirectory() as tmp:
+        events = Path(tmp) / "events.csv"
+        events.write_text("turn,type,a,b,detail\n"
+                          "147,capture,0,2,Athens|orig_cap=1|orig_owner=0|recapture=1\n"
+                          "160,capture,3,2,City|capital=0\n"
+                          "222,capture,3,2,Paris|orig_cap=1|capital=1|orig_owner=2\n")
+        for mod in (worker, bnw_rl):
+            if mod is None:
+                continue
+            captures = mod.extract_capital_events_from_game(Path(tmp) / "summary.csv", events, seat=2)
+            if captures["capital_capture_turns"] != [222]:
+                reasons.append(f"{mod.__name__} misidentified capital owner")
+        if fc_eval.parse_events_csv(events, seat=2).get("first_capital_loss_turn") != 222:
+            reasons.append("evaluation misidentified capital owner")
+    return {"ok": not reasons, "reasons": reasons, "metrics": {"tile_gain": gain, "gap_return": float(mc[0])}}
+
+
 def check_dagger_capital_loss() -> Dict[str, Any]:
     """An untagged elimination must agree with the full-game evaluation."""
     import fc_dagger_bootstrap as dag
@@ -1993,6 +2036,7 @@ def run_gate(
     """Execute all Learning Integrity & Mutation Gate checks and return structured report."""
     t0 = time.monotonic()
     checks: Dict[str, Dict[str, Any]] = {
+        "sparse_reward_events": check_sparse_reward_events(),
         "dagger_row_budgets": check_dagger_row_budgets(),
         "dagger_capital_loss": check_dagger_capital_loss(),
         "varlen_fct1_space_signal": check_varlen_fct1_space_signal(),

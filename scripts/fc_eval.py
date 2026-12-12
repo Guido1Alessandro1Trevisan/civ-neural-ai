@@ -1082,6 +1082,33 @@ def parse_xray_events_csv(events_path: Union[Path, str], seat: int = 0) -> Dict[
     return out
 
 
+def capital_event_direction(row: Mapping[str, Any], seat: int) -> int:
+    """Return -1 for losing our original capital, +1 for regaining it, else 0."""
+    event = str(row.get("type", row.get("event", ""))).strip().lower()
+    if event not in ("capture", "city_capture", "city_captured", "city_lost"):
+        return 0
+    detail = str(row.get("detail", row.get("extra", ""))).lower()
+    tokens = set(re.split(r"[|,;\s]+", detail))
+    fields = dict(t.split("=", 1) for t in tokens if "=" in t)
+    if "orig_owner" in fields and fields["orig_owner"] != str(seat):
+        return 0
+    # Accept legacy bare markers and tagged rows, including orig_cap-only recaptures.
+    if not tokens.intersection({"capital", "own_capital", "cap=1", "capital=1", "orig_cap=1"}):
+        return 0
+    a = int(_fv(row, "a", "player", "winner", default=-1))
+    b = int(_fv(row, "b", "from_player", "old_owner", "loser", default=-1))
+    if b == seat or (b < 0 and (
+        any(fields.get(k) == str(seat) for k in ("from", "old_owner", "loser"))
+        or (event == "city_lost" and a == seat)
+    )):
+        return -1
+    if a == seat and ("orig_owner" in fields or tokens.intersection(
+        {"own_capital", "recapture", "recapture=1", "liberated", "liberated=1"}
+    )):
+        return 1
+    return 0
+
+
 def parse_events_csv(events_csv: Path, seat: int = 0) -> Dict[str, Any]:
     """Parse `events.csv` for official victory, DoWs, captures, capital loss, and `v25_3` X-Ray telemetry."""
     xray = parse_xray_events_csv(events_csv, seat=seat)
@@ -1143,8 +1170,9 @@ def parse_events_csv(events_csv: Path, seat: int = 0) -> Dict[str, Any]:
                     out["cities_captured"] += 1
                 if b_id == seat:
                     out["cities_lost"] += 1
-                    if "capital" in det.lower():
+                    if capital_event_direction(row, seat) == -1:
                         out["cap_lost"] = True
+                        out["first_capital_loss_turn"] = min(t, out.get("first_capital_loss_turn", t))
     return out
 
 
@@ -3002,6 +3030,7 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "cities_lost": int(e_info["cities_lost"]),
             "cities_captured": int(e_info["cities_captured"]),
             "cap_lost": seat_lost_capital(s_info, e_info),
+            "cap_loss_turn": e_info.get("first_capital_loss_turn"),
         }
         row["loss_cause"] = classify_loss_cause(row)
         row["loss_cause_confidence"] = LOSS_CAUSE_CONFIDENCE_HYPOTHESIS

@@ -351,6 +351,7 @@ def sha256_file_full(path: Path) -> str:
 def compute_discounted_turn_returns(
     turn_rewards: np.ndarray,
     gamma: float = DEFAULT_GAMMA_TURN,
+    *, turn_ids: Optional[Sequence[int]] = None,
 ) -> np.ndarray:
     """Pure-NumPy FP64 discounted Monte Carlo turn returns (`lam=1.0`, zero PyTorch)."""
     r_np = np.asarray(turn_rewards, dtype=np.float64).reshape(-1)
@@ -359,9 +360,13 @@ def compute_discounted_turn_returns(
         return np.empty((0,), dtype=np.float64)
     g = float(gamma)
     out = np.empty((n,), dtype=np.float64)
+    ids = np.arange(n) if turn_ids is None else np.asarray(turn_ids, dtype=np.int64)
+    if ids.shape != (n,) or np.any(np.diff(ids) <= 0):
+        raise ValueError("Expected one strictly increasing turn ID per reward")
     acc = 0.0
     for i in range(n - 1, -1, -1):
-        acc = float(r_np[i]) + g * acc
+        dt = int(ids[i + 1] - ids[i]) if i + 1 < n else 1
+        acc = float(r_np[i]) + g ** dt * acc
         out[i] = acc
     return out
 
@@ -717,7 +722,7 @@ def compute_r6_milestone_at_turn(
         cit = _snap_fv(snap, "cities", "t50_cities")
         wrk = _snap_fv(snap, "workers", "t50_workers")
         sci = _snap_fv(snap, "sci", "science", "t50_sci")
-        imp = _snap_fv(snap, "improved_tiles", "imp_tiles", "t50_improved_tiles")
+        imp = _snap_fv(snap, "improved_plots", "improved_tiles", "imp_tiles", "t50_improved_tiles")
         val = 0.0
         if mil >= 3.0:
             val += 0.007
@@ -734,7 +739,7 @@ def compute_r6_milestone_at_turn(
         cit = _snap_fv(snap, "cities", "t100_cities")
         wrk = _snap_fv(snap, "workers", "t100_workers")
         sci = _snap_fv(snap, "sci", "science", "t100_sci")
-        imp = _snap_fv(snap, "improved_tiles", "imp_tiles", "t100_improved_tiles")
+        imp = _snap_fv(snap, "improved_plots", "improved_tiles", "imp_tiles", "t100_improved_tiles")
         tr = _snap_fv(snap, "active_trade_routes", "trade_routes", "t100_trade_routes")
         val = 0.015  # T100 survival milestone
         # Lean defensive army (no t100_mil >= 11 upkeep bloat!)
@@ -766,7 +771,7 @@ def compute_r6_milestone_at_turn(
         sci = _snap_fv(snap, "sci", "science", "t150_sci")
         pop = _snap_fv(snap, "pop", "population", "t150_pop")
         cit = _snap_fv(snap, "cities", "t150_cities")
-        imp = _snap_fv(snap, "improved_tiles", "imp_tiles", "t150_improved_tiles")
+        imp = _snap_fv(snap, "improved_plots", "improved_tiles", "imp_tiles", "t150_improved_tiles")
         val = 0.010  # T150 survival milestone
         val += 0.032 * min(1.0, max(sci, 0.0) / 280.0)
         val += 0.014 * min(1.0, max(pop, 0.0) / 70.0)
@@ -783,7 +788,7 @@ def compute_r6_milestone_at_turn(
         pop = _snap_fv(snap, "pop", "population", "t200_pop")
         cit = _snap_fv(snap, "cities", "t200_cities")
         prod = _snap_fv(snap, "prod", "production", "t200_prod")
-        imp = _snap_fv(snap, "improved_tiles", "imp_tiles", "t200_improved_tiles")
+        imp = _snap_fv(snap, "improved_plots", "improved_tiles", "imp_tiles", "t200_improved_tiles")
         val = 0.015  # T200 survival milestone
         # Two-tier science scaling with live positive gradient all the way from 0 -> 300 -> 850+!
         val += 0.055 * min(1.0, max(sci, 0.0) / 300.0)
@@ -911,14 +916,20 @@ def compute_deity_v4_monotone_episode_reward_components(g: Mapping[str, Any]) ->
     if surv_gate > 0.0:
         surv_frac = min(1.0, max(0.0, surv_t / 200.0)) * surv_gate
         r_solv = 0.80 * surv_frac * max(0.0, 1.0 - bkr / 60.0)
-        if r5_surv:
+        if r5_surv and not r6_event:
             # Smooth continuous bankruptcy slope through 25..125T + continuation through 125..200T!
             r_pen -= (
                 0.70 * min(1.0, max(0.0, (bkr - 25.0) / 100.0))
                 + 0.45 * min(1.0, max(0.0, (bkr - 125.0) / 75.0))
             ) * surv_gate
-        else:
+        elif not r6_event:
             r_pen -= min(0.70, 0.005 * max(0.0, bkr - 25.0)) * surv_gate
+    if r6_event:
+        # Accrued debt must not disappear when the capital falls before T150/T200.
+        r_pen -= (
+            0.70 * min(1.0, max(0.0, (bkr - 25.0) / 100.0))
+            + 0.45 * min(1.0, max(0.0, (bkr - 125.0) / 75.0))
+        )
 
     if r5_surv and cap_lost and not official_win:
         # Gate empire/science/Space/solvency bonuses to 25% when capital is lost so survival dominates!
@@ -946,7 +957,7 @@ def compute_deity_v4_monotone_episode_reward_components(g: Mapping[str, Any]) ->
             "cities": t50_cit,
             "workers": _snap_fv(s50, "workers", default=_snap_fv(g, "t50_workers")),
             "sci": _snap_fv(s50, "sci", "science", default=_snap_fv(g, "t50_sci")),
-            "improved_tiles": _snap_fv(s50, "improved_tiles", "imp_tiles", default=_snap_fv(g, "t50_improved_tiles")),
+            "improved_tiles": _snap_fv(s50, "improved_plots", "improved_tiles", "imp_tiles", default=_snap_fv(g, "t50_improved_tiles")),
         }
         snap100_eff = {
             **s100,
@@ -954,7 +965,7 @@ def compute_deity_v4_monotone_episode_reward_components(g: Mapping[str, Any]) ->
             "workers": t100_wrk,
             "cities": t100_cit,
             "sci": _snap_fv(s100, "sci", "science", default=_snap_fv(g, "t100_sci")),
-            "improved_tiles": _snap_fv(s100, "improved_tiles", "imp_tiles", default=_snap_fv(g, "t100_improved_tiles")),
+            "improved_tiles": _snap_fv(s100, "improved_plots", "improved_tiles", "imp_tiles", default=_snap_fv(g, "t100_improved_tiles")),
             "active_trade_routes": _snap_fv(
                 s100, "active_trade_routes", "trade_routes", default=_snap_fv(g, "t100_trade_routes")
             ),
@@ -964,7 +975,7 @@ def compute_deity_v4_monotone_episode_reward_components(g: Mapping[str, Any]) ->
             "sci": _snap_fv(s150, "sci", "science", default=_snap_fv(g, "t150_sci")),
             "pop": _snap_fv(s150, "pop", "population", default=_snap_fv(g, "t150_pop")),
             "cities": _snap_fv(s150, "cities", default=_snap_fv(g, "t150_cities")),
-            "improved_tiles": _snap_fv(s150, "improved_tiles", "imp_tiles", default=_snap_fv(g, "t150_improved_tiles")),
+            "improved_tiles": _snap_fv(s150, "improved_plots", "improved_tiles", "imp_tiles", default=_snap_fv(g, "t150_improved_tiles")),
         }
         snap200_eff = {
             **s200,
@@ -972,7 +983,7 @@ def compute_deity_v4_monotone_episode_reward_components(g: Mapping[str, Any]) ->
             "pop": _snap_fv(s200, "pop", "population", default=_snap_fv(g, "t200_pop")),
             "cities": _snap_fv(s200, "cities", default=_snap_fv(g, "t200_cities")),
             "prod": _snap_fv(s200, "prod", "production", default=_snap_fv(g, "t200_prod")),
-            "improved_tiles": _snap_fv(s200, "improved_tiles", "imp_tiles", default=_snap_fv(g, "t200_improved_tiles")),
+            "improved_tiles": _snap_fv(s200, "improved_plots", "improved_tiles", "imp_tiles", default=_snap_fv(g, "t200_improved_tiles")),
         }
 
         m50 = (
@@ -1029,7 +1040,7 @@ def compute_deity_v4_monotone_episode_reward_components(g: Mapping[str, Any]) ->
             )
             term_imp = max(
                 _snap_fv(snap200_eff, "improved_tiles"),
-                _snap_fv(s_term, "improved_tiles", "imp_tiles"),
+                _snap_fv(s_term, "improved_plots", "improved_tiles", "imp_tiles"),
                 _snap_fv(g, "terminal_improved_tiles"),
             )
             r6_late_scale = (
@@ -1203,7 +1214,7 @@ def compute_causal_deity_v4_turn_rewards(
             diag_out.update(
                 {
                     "cap_loss_pen_turn": uniq_t[0] if cap_t_i is not None else None,
-                    "cap_loss_on_capture_turn": (True if cap_t_i is not None else None),
+                    "cap_loss_on_capture_turn": (uniq_t[0] == cap_t_i if cap_t_i is not None else None),
                 }
             )
         return {uniq_t[0]: float(r_tot)}
@@ -1227,7 +1238,7 @@ def compute_causal_deity_v4_turn_rewards(
         techs = fc_eval._fv(row, "techs")
         workers = fc_eval._fv(row, "workers")
         mil = fc_eval._fv(row, "military_might", "might")
-        imp = fc_eval._fv(row, "improved_tiles", "imp_tiles")
+        imp = fc_eval._fv(row, "improved_plots", "improved_tiles", "imp_tiles")
         if r6_event:
             return float(
                 0.025 * min(max(cities, 0.0), 10.0)
@@ -1384,7 +1395,7 @@ def compute_causal_deity_v4_turn_rewards(
                 if r6_event:
                     # Potential-based shaping gamma*Phi(s_{t}) - Phi(s_{t-1}) with Phi(s_terminal)=0
                     phi_scale = pot_coef if cap_intact_t else (0.25 * pot_coef)
-                    r_t += phi_scale * (g_turn * pot_t - prev_pot)
+                    r_t += phi_scale * (g_turn ** (t_val - prev_t) * pot_t - prev_pot)
                 else:
                     r_t += 0.15 * (pot_t - prev_pot)
             prev_pot = pot_t
@@ -1452,14 +1463,14 @@ def compute_causal_deity_v4_turn_rewards(
             diag_out.update(
                 {
                     "cap_loss_pen_turn": int(cap_pen_turn) if cap_pen_turn is not None else int(uniq_t[-1]),
-                    "cap_loss_on_capture_turn": True,
+                    "cap_loss_on_capture_turn": cap_pen_turn == cap_t_int,
                 }
             )
         else:
             diag_out.update(
                 {
                     "cap_loss_pen_turn": int(uniq_t[-1]),
-                    "cap_loss_on_capture_turn": bool(cap_t_int >= uniq_t[-1]),
+                    "cap_loss_on_capture_turn": bool(cap_t_int == uniq_t[-1]),
                 }
             )
     return turn_r
@@ -1500,29 +1511,11 @@ def extract_capital_events_from_game(
                 t = int(fc_eval._fv(row, "turn", default=-1))
                 if t >= 0:
                     max_obs = max(max_obs, t)
-                etype = str(row.get("type", row.get("event", ""))).strip().lower()
-                det = str(row.get("detail", row.get("extra", "")))
-                det_l = det.lower()
-                a_id = int(fc_eval._fv(row, "a", "player", "winner", default=-1))
-                b_id = int(fc_eval._fv(row, "b", "from_player", "old_owner", "loser", default=-1))
-                is_cap = ("capital" in det_l) or ("cap=1" in det_l) or ("orig_cap=1" in det_l)
-                if etype in ("capture", "city_capture", "city_captured", "city_lost") and is_cap and t >= 0:
-                    is_loss = (
-                        (b_id == seat)
-                        or (f"from={seat}" in det_l)
-                        or (f"old_owner={seat}" in det_l)
-                        or (f"loser={seat}" in det_l)
-                        or (etype == "city_lost" and b_id < 0 and a_id == seat)
-                    )
-                    if is_loss:
-                        capture_turns.append(t)
-                    elif a_id == seat and (
-                        (f"orig_owner={seat}" in det_l)
-                        or ("own_capital" in det_l)
-                        or ("recapture" in det_l)
-                        or ("liberated" in det_l)
-                    ):
-                        recapture_turns.append(t)
+                direction = fc_eval.capital_event_direction(row, seat)
+                if t >= 0 and direction == -1:
+                    capture_turns.append(t)
+                elif t >= 0 and direction == 1:
+                    recapture_turns.append(t)
 
     held_map: Optional[Dict[int, bool]] = explicit_held if explicit_held else None
     if held_map is None and seat_alive_turns and not capture_turns:
@@ -2821,7 +2814,7 @@ def run_one_game_job(
                 )
 
                 tr_uniq = np.array([turn_r_by_t[t_val] for t_val in uniq_t], dtype=np.float64)
-                ret_uniq = compute_discounted_turn_returns(tr_uniq, gamma=float(gamma_turn))
+                ret_uniq = compute_discounted_turn_returns(tr_uniq, gamma=float(gamma_turn), turn_ids=uniq_t)
                 g_by_t = {int(t_val): float(ret_uniq[i_t]) for i_t, t_val in enumerate(uniq_t)}
 
                 cap_lbls, cap_vals = compute_capital_captured_within_20t_labels(
@@ -2867,6 +2860,8 @@ def run_one_game_job(
             "end_turn": int(end_t),
             "cap_lost": bool(cap_lost),
             "cap_loss_turn": first_cap_loss_turn,
+            "reward_revision": "r6.1" if eff_r6 else None,
+            "cap_loss_pen_turn": turn_r_diag.get("cap_loss_pen_turn"),
             "cap_loss_on_capture_turn": turn_r_diag.get("cap_loss_on_capture_turn") if cap_lost else None,
             "reward_components": {
                 "win_bonus": float(reward_comps["win_bonus"]),
@@ -3015,7 +3010,7 @@ def aggregate_telemetry(
     cap_loss_n = 0
     for g in completed:
         cl_flag = g.get("cap_loss_on_capture_turn")
-        if cl_flag is not None:
+        if g.get("cap_lost") or cl_flag is not None:
             cap_loss_n += 1
             if bool(cl_flag):
                 cap_loss_hits += 1

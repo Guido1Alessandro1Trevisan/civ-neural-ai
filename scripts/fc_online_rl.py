@@ -10118,6 +10118,8 @@ class OnlineRLLineage:
             db_path = self._resolve_registry_db_path()
             tag = f"online_rl:{self.config.lineage_id}"
             verdict = str(self.status or "stopped").upper()
+            if self.config.dry_run:
+                verdict = f"DRY_RUN_{verdict}"
             spend_usd = round(max(0.0, float(self.session_spend_usd)), 4)
             notes = (
                 f"status={self.status}; halt_reason={self.halt_reason}; "
@@ -10125,6 +10127,7 @@ class OnlineRLLineage:
                 f"spend_usd={spend_usd:.4f}"
             )
             cfg_payload = {
+                "dry_run": bool(self.config.dry_run),
                 "lineage_id": self.config.lineage_id,
                 "mode": self.config.mode,
                 "actor_mode": self.config.actor_mode,

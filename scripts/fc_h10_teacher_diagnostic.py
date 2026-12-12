@@ -139,29 +139,8 @@ def build_arm_env(
 
 
 def first_capital_loss_turn(events_csv: Path, *, seat: int = 0) -> Optional[int]:
-    """Turn of the first `capture` event in which `seat` loses a capital (None if never).
-
-    `fc_eval.parse_events_csv` only returns the boolean `cap_lost`; the multi-horizon ladder needs the turn.
-    Mirrors its matching rule exactly (type in capture/city_capture/city_captured, b == seat, "capital" in detail).
-    """
-    import csv
-
-    if not Path(events_csv).is_file():
-        return None
-    first: Optional[int] = None
-    with open(events_csv, "r", encoding="utf-8", errors="replace") as fp:
-        for row in csv.DictReader(fp):
-            if str(row.get("type", "")).strip().lower() not in ("capture", "city_capture", "city_captured"):
-                continue
-            try:
-                b_id = int(float(row.get("b", -1) or -1))
-                t = int(float(row.get("turn", 0) or 0))
-            except (TypeError, ValueError):
-                continue
-            if b_id == int(seat) and "capital" in str(row.get("detail", "")).lower():
-                if first is None or t < first:
-                    first = t
-    return first
+    """Use the same original-owner and capital markers as full-game evaluation."""
+    return fc_eval.parse_events_csv(events_csv, seat=seat).get("first_capital_loss_turn")
 
 
 def seat_official_win(e_info: Mapping[str, Any], s_info: Mapping[str, Any], *, seat: int = 0) -> Tuple[bool, int]:

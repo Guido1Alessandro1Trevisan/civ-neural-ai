@@ -86,3 +86,27 @@ def test_unobserved_queue_outcomes_are_explicit():
         production = (headers / "CivFullControlEmpire.h").read_text()
         before = production.split("audit.RecordQueueEntered(ePlayer, SUB_CITY_PRODUCTION)")[0]
         assert before.rstrip().endswith("if (entered && !choseCurrent && !sameProcess) {")
+
+
+def test_attack_inputs_ignore_private_target_ids_and_empire_size(tmp_path):
+    # v11 R2 Pangaea T50 exposed IDs 39 and 41 modulo 97 after hidden T40 mutation.
+    for version in (11, 12, None):
+        folder = ROOT / f"wave13-path2-arch-v{version}" if version else ROOT.parent / "policy"
+        units = (folder / "CivFullControlUnits.h").read_text()
+        def feature_after(marker):
+            return units.split(marker, 1)[1].split("c.feat[15] = ", 1)[1].split(";", 1)[0]
+        ranged = feature_after("const int targId =")
+        melee = feature_after("const int mTargId =")
+        source = """
+struct Plot { int getX() { return 3; } int getY() { return 7; } };
+float ranged(int targId, int tx, int ty) { return """ + ranged + """; }
+float melee(int mTargId, Plot* pAdj) { return """ + melee + """; }
+int main() {
+    Plot p;
+    return (ranged(39,3,7) != ranged(41,3,7)) + 2*(melee(39,&p) != melee(41,&p));
+}
+"""
+        exe = tmp_path / f"target{version}"
+        subprocess.run(["c++", "-x", "c++", "-", "-o", exe], input=source, text=True, check=True)
+        assert subprocess.run([exe]).returncode == (3 if version == 11 else 0)
+        assert ("GET_PLAYER(pEnemyCity->getOwner()).getNumCities()" in units) == (version == 11)

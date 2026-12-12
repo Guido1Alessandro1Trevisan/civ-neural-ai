@@ -138,6 +138,7 @@ def compute_turn_gae(
     normalize: bool = True,
     *,
     next_values: Optional[ArrayLike] = None,
+    turn_ids: Optional[ArrayLike] = None,
     episode_ids: Optional[Union[np.ndarray, torch.Tensor, Sequence[int]]] = None,
     decision_turn_indices: Optional[Union[np.ndarray, torch.Tensor, Sequence[int]]] = None,
     clip_adv: Optional[float] = None,
@@ -229,6 +230,19 @@ def compute_turn_gae(
             )
         return empty_adv.astype(out_np_dtype), empty_ret.astype(out_np_dtype)
 
+    # Elapsed game turns, excluding resets. Truncated boundaries retain one-step bootstrap.
+    elapsed = np.ones(t_len, dtype=np.int64)
+    if turn_ids is not None:
+        ids = turn_ids.detach().cpu().numpy() if _is_torch_tensor(turn_ids) else np.asarray(turn_ids)
+        if ids.shape != (t_len,):
+            raise ValueError("Expected one turn ID per turn reward")
+        continuous = ~d_np[:-1]
+        if ep_np is not None:
+            continuous &= ep_np[:-1] == ep_np[1:]
+        elapsed[:-1] = np.where(continuous, np.diff(ids.astype(np.int64)), 1)
+        if np.any(elapsed <= 0):
+            raise ValueError("Turn IDs must increase within each episode")
+
     # Exact backward GAE(lambda) recursion in FP64 (zero numerical drift over 300-500+ turns)
     turn_adv = np.empty((t_len,), dtype=np.float64)
     gae = 0.0
@@ -247,8 +261,9 @@ def compute_turn_gae(
             v_next = float(v_np[t + 1])
 
         gae_next = 0.0 if (is_done or is_ep_boundary) else gae
-        delta = float(r_np[t]) + gamma_f * v_next * nonterminal - float(v_np[t])
-        gae = delta + gamma_f * lam_f * nonterminal * gae_next
+        dt = int(elapsed[t])
+        delta = float(r_np[t]) + gamma_f ** dt * v_next * nonterminal - float(v_np[t])
+        gae = delta + (gamma_f * lam_f) ** dt * nonterminal * gae_next
         turn_adv[t] = gae
 
     turn_ret = turn_adv + v_np
@@ -438,6 +453,7 @@ def compute_decision_level_turn_gae(
         normalize=normalize,
         next_values=turn_next_values,
         episode_ids=turn_ep_ids,
+        turn_ids=t_sorted[bucket_starts],
         decision_turn_indices=dec_to_turn,
         clip_adv=clip_adv,
         eps=eps,

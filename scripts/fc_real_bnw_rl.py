@@ -1439,6 +1439,7 @@ def compute_turn_returns_from_game(
             turn_r_arr,
             turn_v_zeros,
             turn_d_arr,
+            turn_ids=turns,
             gamma=float(gamma_turn),
             lam=1.0,
             normalize=False,
@@ -1654,6 +1655,7 @@ def compute_turn_returns_from_game(
         turn_r_arr,
         turn_v_zeros,
         turn_d_arr,
+        turn_ids=turns,
         gamma=float(gamma_turn),
         lam=1.0,
         normalize=False,
@@ -4038,29 +4040,11 @@ def extract_capital_events_from_game(
                 t = int(fc_eval._fv(row, "turn", default=-1))
                 if t >= 0:
                     max_obs = max(max_obs, t)
-                etype = str(row.get("type", row.get("event", ""))).strip().lower()
-                det = str(row.get("detail", row.get("extra", "")))
-                det_l = det.lower()
-                a_id = int(fc_eval._fv(row, "a", "player", "winner", default=-1))
-                b_id = int(fc_eval._fv(row, "b", "from_player", "old_owner", "loser", default=-1))
-                is_cap = ("capital" in det_l) or ("cap=1" in det_l) or ("orig_cap=1" in det_l)
-                if etype in ("capture", "city_capture", "city_captured", "city_lost") and is_cap and t >= 0:
-                    is_loss = (
-                        (b_id == seat)
-                        or (f"from={seat}" in det_l)
-                        or (f"old_owner={seat}" in det_l)
-                        or (f"loser={seat}" in det_l)
-                        or (etype == "city_lost" and b_id < 0 and a_id == seat)
-                    )
-                    if is_loss:
-                        capture_turns.append(t)
-                    elif a_id == seat and (
-                        (f"orig_owner={seat}" in det_l)
-                        or ("own_capital" in det_l)
-                        or ("recapture" in det_l)
-                        or ("liberated" in det_l)
-                    ):
-                        recapture_turns.append(t)
+                direction = fc_eval.capital_event_direction(row, seat)
+                if t >= 0 and direction == -1:
+                    capture_turns.append(t)
+                elif t >= 0 and direction == 1:
+                    recapture_turns.append(t)
 
     # If no explicit held column but seat died (0 cities) without a logged capture event, treat as non-held from elimination
     held_map: Optional[Dict[int, bool]] = explicit_held if explicit_held else None
