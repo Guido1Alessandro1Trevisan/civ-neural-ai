@@ -853,3 +853,20 @@ Zero extra daemons and `$0` extra GCP: event-driven directly inside [`scripts/fc
 - **Tested, confounded** for predictions 0099 and 0101. ES training had 76 paired win flips in 720 games and directional variance 3.98 vs 2.00 under sign randomization (p = .00705). Split-half correlation was .177. An unexplained contact change on Archipelago 960030 T89 blocked the real model's FoW certificate. No transfer games ran. The earlier RL attempt returned zero shards. On archived King AWR4 (72 episodes, 24 per map, 14 subsystems), the original shuffle changed zero of 400,175 score rows. Repair changed 272,422 but residual advantage correlation was .199 and only 8 openings mixed wins and losses. Neither track supplies strength evidence.
 - **Tested, falsified** as a standalone teacher label. Earlier Education by T150 ranked only 35/74 ES and 68/113 baseline non-tied paired win flips, below 65% on both. The last balanced 36 games per 1004 arm saturated shaping in 47% of hybrid and 42% of neural games despite win AUC above .98. Keep official wins primary.
 - **Proposed** for a different counterfactual test. Of 38 hybrid losses with capital retained and 4–5 parts added, 25 had at least 60 turns after Apollo. Lower science could also explain this. Compare joint tech, production and delivery scheduling to research alone and the incumbent at first Plastics on 36 openings chosen without observing outcomes. Require repeated terminal gains and independent Turn-0 confirmation. No scaling from a faster projected finish.
+
+### 2026-12-12 · Matched King factorial 1006, prediction 0100
+
+**Deployed and tested.** Matched King Quick 360 per arm, no leaks. ctrl 77 wins, 192 capitals lost, KD 0.4878, 911 embarked losses, 523 wars received, 79 rival Diplo, diplo3 68 wins, 192 capitals lost, KD 0.4952, 956 embarked losses, 492 wars received, 85 rival Diplo, tact5 71 wins, 177 capitals lost, KD 0.6396, 227 embarked losses, 531 wars received, 87 rival Diplo, joint 71 wins, 179 capitals lost, KD 0.6707, 287 embarked losses, 501 wars received, 79 rival Diplo.
+
+| Arm | First 36 wins | Paired gains / losses | Delta pp (95% paired bootstrap) | Exact p | Approx. pairs for 5pp |
+|---|---:|---:|---:|---:|---:|
+| ctrl | 10 | — | — | — | — |
+| diplo3 | 9 | 31 / 40 | -2.5 [-7.22, 1.94] | 0.342471 | 621 |
+| tact5 | 12 | 48 / 54 | -1.67 [-7.22, 3.89] | 0.620768 | 891 |
+| joint | 9 | 52 / 58 | -1.67 [-7.5, 3.9] | 0.633756 | 960 |
+
+Tactics saved 15 capitals but lost 6 net wins. No treatment clears +5pp. No promotion or scaling. Retire these bundles. Test joint scheduling against research alone on official terminal outcomes.
+
+First 36 nested in 360, equal allocation across three maps. Intervals stratify by map. Sample sizes use observed discordance, two-sided 5% and 80% power per comparison. No equivalent-effect claim from nonsignificance.
+
+The reward audit flags science at 280 and net combat at 40 in production. The playbook also calls for reviewing net combat at 12. Both triggered a methodology audit. Proxy AUC includes survival and spacecraft progress, so it cannot certify early action credit.
