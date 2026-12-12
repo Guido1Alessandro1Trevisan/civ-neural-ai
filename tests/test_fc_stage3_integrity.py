@@ -356,3 +356,67 @@ end)
             return [row for row in rows if json.loads(row)["turn"] <= 11]
 
         assert choices("false") == choices("true")
+
+
+def test_visible_city_control_uses_pre_move_observation():
+    a, _ = _presence_pair(4, (2, 0))
+    first, later = a.worlds
+    later.feat[3, 8] = 1
+    assert not cert._has_initial_visible_major_city([first, later], 55)
+    assert cert._has_initial_visible_major_city([later, first], 55)
+    later.feat[3, 9] = 1
+    assert not cert._has_initial_visible_major_city([later], 55)
+    later.feat[3, 9] = 0
+    later.mask[3] = 0
+    assert not cert._has_initial_visible_major_city([later], 55)
+    with pytest.raises(ValueError):
+        cert._has_initial_visible_major_city([later], 56)
+
+
+@pytest.mark.parametrize("fault", [None, "seen", "minor", "hidden", "unrelated", "far", "memory"])
+def test_simultaneous_city_hp_and_unit_sighting(monkeypatch, fault):
+    a, b = _presence_pair(8, (5, 7))
+    for stream in (a, b):
+        for w in stream.worlds:
+            w.type_id[1] = 4
+            w.hex_qr[1] = (5, 6) if fault != "far" else (2, 2)
+            w.feat[1, 8] = float(fault == "seen" or (w.world_epoch_id == 2 and fault != "hidden"))
+            w.feat[1, 9] = float(fault == "minor")
+    b.worlds[1].feat[1, 2] = 0.5
+    if fault == "unrelated":
+        b.worlds[1].feat[0, 2] = 0.5
+    if fault == "memory":
+        b.worlds[1].mem[0] = 1
+    monkeypatch.setattr(cert, "read_cpp_fct1_stream", lambda p, **kw: {"a": a, "b": b}[p])
+    result = cert._classify_mid_turn_reveal("a", "b", 55)
+    if fault is None:
+        assert result["kind"] == "enemy_unit_and_city_hp"
+        assert result["verdict"] == "LEGIT_REVEAL"
+    else:
+        assert result["verdict"] == "UNEXPLAINED_WORLD_DIFF"
+
+
+@pytest.mark.parametrize("retry", ["pass", "unexplained", "exhausted"])
+def test_explained_probe_never_substitutes_for_pass(tmp_path, monkeypatch, retry):
+    attempts = []
+
+    def probe(td, *, seed, turn, map_name, **kw):
+        if seed == 5:
+            attempts.append(turn)
+        ok = seed != 5 or (retry == "pass" and turn == 40)
+        verdict = "PREFIX_DIFF" if retry == "unexplained" and turn == 49 else "LEGIT_REVEAL"
+        return dict(passed=ok, why=None if ok else dict(verdict=verdict), active_major_war=True,
+                    visible_city_positive=True, city=[2, 1], map=map_name, t=turn)
+
+    monkeypatch.setattr(cert, "run_probe", probe)
+    monkeypatch.setattr(cert, "load_cvfc_binary", lambda f: None)
+    monkeypatch.setattr(cert, "verify_live_fct1_logprob_parity",
+                        lambda *a, **kw: dict(n_checked=200, max_abs_diff=0.0, feat_dtype="fp32"))
+    result = cert.certify_arm(key="test", binary=Path(__file__), checkpoint=Path(__file__),
+                              env_overrides={}, out_json=tmp_path / "cert.json",
+                              probes=[(i, ("Pangaea", "Continents", "Archipelago")[i % 3], 50)
+                                      for i in range(1, 6)])
+    assert result["passed"] == (retry == "pass")
+    assert len(result["passing_probes"]) == (5 if retry == "pass" else 4)
+    assert attempts == {"pass": [50, 49, 51, 45, 40], "unexplained": [50, 49],
+                        "exhausted": [50, 49, 51, 45, 40, 35]}[retry]

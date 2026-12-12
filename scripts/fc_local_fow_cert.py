@@ -9,7 +9,7 @@ Certifies any `(binary, checkpoint, env)` arm locally before cloud launch:
      and recorded choices through the mutation turn (`cp_leak == 0`, `unhandled == 0`).
   3. Automatically classifies any mid-turn divergence via `classify_mid_turn_reveal` —
      ONLY passing probes count toward the >=4 requirement; explained mid-turn reveals
-     automatically retry a neighboring turn (`t-1`, `t+1`, `t-5`) so the seed still gets
+     automatically retry nearby turns (`t-1`, `t+1`, `t-5`, `t-10`, `t-15`) so the seed still gets
      a full passing probe.
   4. Verifies live FP32 C++<->Python log-prob parity `< 5e-5` on 200 decisions.
 """
@@ -168,7 +168,8 @@ def _classify_token_presence(a: Any, b: Any, prefix: Sequence[Any], seen: set) -
     The hidden-unit probe hops a unit one hex. Two rule-driven consequences are possible
     once the seat acts: (1) the hop moves the unit into or out of a hex the seat sees,
     so a visible enemy-unit token exists in one run only, and (2) BNW contact rules flip
-    `isHasMet`, the sole gate for rival-civ tokens. Everything else must be identical.
+    `isHasMet`, the sole gate for rival-civ tokens. A newly visible major city adjacent
+    to the extra unit can simultaneously expose the hidden HP intervention.
     Returns None (fail closed) on anything else.
     """
     ra, rb = np.flatnonzero(a.mask), np.flatnonzero(b.mask)
@@ -207,8 +208,21 @@ def _classify_token_presence(a: Any, b: Any, prefix: Sequence[Any], seen: set) -
                    if big.type_id[r] in (_TOK_OWN_CITY, _TOK_OWN_UNIT)]
             near = any(_hex_distance(big, h, o) <= 3
                        for o in own)
-            if diff.any() or tuple(big.hex_qr[k]) in seen or not near:
+            if h in seen or not near:
                 continue
+            if diff.any():
+                # After removing the extra unit, only one newly seen major
+                # city's HP may differ. This probe still cannot count as a pass.
+                changes = np.argwhere(diff)
+                if changes.shape != (1, 2):
+                    continue
+                r, col = changes[0]
+                city = tuple(small.hex_qr[r])
+                if (col != 2 or kept_types[r] != 4 or small.feat[r, 8] != 1
+                        or small.feat[r, 9] != 0 or city in seen
+                        or _hex_distance(small, h, city) != 1):
+                    continue
+                return {"kind": "enemy_unit_and_city_hp", "extra_in": extra, "diff_types": [4, 8]}
             return {"kind": "enemy_unit_presence", "extra_in": extra, "diff_types": [tok]}
         if tok == _TOK_OPP_CIV:
             n_met = int(np.sum(small.type_id[:n - 1] == _TOK_OPP_CIV))
@@ -323,6 +337,15 @@ def _classify_mid_turn_reveal(f0: Path, f1: Path, turn: int) -> Dict[str, Any]:
             "diff_types": sorted(set(map(int, a.type_id[changed])))}
 
 
+def _has_initial_visible_major_city(worlds: Sequence[Any], turn: int) -> bool:
+    """The HP mutation runs before movement. Later sightings cannot be targets."""
+    first = next((w for w in worlds if w.turn == turn), None)
+    if first is None:
+        raise ValueError(f"no initial world for turn {turn}")
+    return bool(np.any((first.type_id == 4) & (first.mask > 0) &
+                       (first.feat[:, 8] == 1) & (first.feat[:, 9] == 0)))
+
+
 def run_probe(
     td: Path,
     *,
@@ -385,15 +408,15 @@ def run_probe(
             if int(r["turn"]) == turn and 0 in (int(r["a"]), int(r["b"])) and max(int(r["a"]), int(r["b"])) < 6
         ]
         if mutate == 0:
-            has_vis_city = sum(
-                int(np.count_nonzero((fr.type_id == 4) & (fr.mask > 0) & (fr.feat[:, 8] == 1) & (fr.feat[:, 9] == 0)))
-                for fr in w if fr.turn == turn
-            )
+            has_vis_city = _has_initial_visible_major_city(w, turn)
             if keep_fct1_out is not None:
                 shutil.copyfile(f, keep_fct1_out)
         if mutate:
             m_city = re.findall(r"fc_city_probe. (hidden|visible) (\d+) (\d+)", log)
-            assert m_city and int(m_city[0][1]) > 0, f"missing city probe log: {m_city}"
+            expected = "hidden" if mutate == 1 else "visible"
+            assert len(m_city) == 1 and m_city[0][0] == expected and int(m_city[0][1]) > 0, (
+                f"missing or invalid {expected} city probe log: {m_city}"
+            )
             if mutate == 1:
                 city_counts = [int(m_city[0][1]), int(m_city[0][2])]
             else:
@@ -463,7 +486,8 @@ def certify_arm(
             elif res.get("why", {}).get("verdict") == "LEGIT_REVEAL":
                 e_list.append(res)
                 # Retry neighboring turn so this seed still gets a full passing probe
-                for alt_t in (turn - 1, turn + 1, max(15, turn - 5)):
+                for alt_t in dict.fromkeys((turn - 1, turn + 1, max(15, turn - 5),
+                                            max(15, turn - 10), max(15, turn - 15))):
                     res2 = run_probe(td, binary=binary, checkpoint=checkpoint, env_map=env_map, seed=seed, map_name=mp, turn=alt_t)
                     print(f"[fow-cert:{key}] retry {seed} {mp} T{alt_t} passed={res2['passed']} war={res2['active_major_war']} city={res2['city']} vis_pos={res2['visible_city_positive']}", flush=True)
                     if res2["passed"]:
