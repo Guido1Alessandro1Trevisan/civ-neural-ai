@@ -254,3 +254,53 @@ def test_unit_margin_uses_only_legal_deferred_unit_orders():
     assert scores.grad.tolist() == [[-0.5, 0.5, 0], [0, -0.5, 0.5], [0]*3, [0]*3]
     assert dag.unit_order_margin_loss(ref, ref, mask, sid).item() == 0
     assert dag.unit_order_margin_loss(scores, ref, mask, sid * 0).item() == 0
+
+
+def test_balanced_shard_jobs_eliminates_map_skew_on_multiples_of_three() -> None:
+    all_seeds = dag.make_balanced_seeds(980001, 36)
+    seen = []
+    for si in range(12):
+        jobs = dag.assign_balanced_shard_jobs(all_seeds, si, 12)
+        maps = [m for _s, m in jobs]
+        assert maps == ["Pangaea", "Continents", "Archipelago"]
+        seen.extend(jobs)
+    assert sorted(seen) == sorted(all_seeds)
+
+
+def test_distill_tensor_bank_and_ref_logit_cache_match_eager_forward() -> None:
+    import torch
+    from civ_ai.civ5.models.pure_civformer import PureCivFormer
+
+    torch.manual_seed(0)
+    rng = np.random.default_rng(7)
+    n, l_max, k_max = 6, 96, 64
+    data = {
+        "world_len": np.array([64, 64, 64, 96, 96, 96], dtype=np.int32),
+        "map_w": np.array([66, 66, 66, 66, 66, 66], dtype=np.int32),
+        "world_feat": rng.standard_normal((n, l_max, 24)).astype(np.float32),
+        "world_type": rng.integers(0, 7, size=(n, l_max), dtype=np.uint8),
+        "world_mask": np.ones((n, l_max), dtype=np.bool_),
+        "world_hex_qr": rng.integers(0, 20, size=(n, l_max, 2), dtype=np.int16),
+        "world_rel_packed": rng.integers(0, 255, size=(n, (l_max * l_max + 3) // 4), dtype=np.uint8),
+        "mem_prev": rng.standard_normal((n, 64)).astype(np.float32),
+        "plan_probs": np.full((n, 10), 0.1, dtype=np.float32),
+        "act_feat": rng.standard_normal((n, 16)).astype(np.float32),
+        "act_qr": rng.integers(0, 20, size=(n, 2), dtype=np.int16),
+        "sub_id": np.array([0, 1, 3, 11, 12, 14], dtype=np.uint8),
+        "cand_feat": rng.standard_normal((n, k_max, 16)).astype(np.float32),
+        "cand_verb": rng.integers(0, 8, size=(n, k_max), dtype=np.uint8),
+        "cand_ptr": rng.integers(-1, 64, size=(n, k_max), dtype=np.int16),
+        "cand_rel_qr": rng.integers(-5, 6, size=(n, k_max, 2), dtype=np.int16),
+        "cand_mask": np.ones((n, k_max), dtype=np.bool_),
+        "chosen_idx": np.zeros(n, dtype=np.int64),
+    }
+    net = PureCivFormer().eval()
+    dev = torch.device("cpu")
+    bank = dag._DistillTensorBank(data, dev, use_bf16=False)
+    cached = dag.precompute_ref_logits(net, bank, device=dev, use_bf16=False, batch_size=4)
+    assert cached.shape == (n, k_max)
+    for bkt, ix in ((64, np.array([0, 1, 2])), (96, np.array([3, 4, 5]))):
+        with torch.no_grad():
+            eager = bank.forward_logits(net, ix, bkt, 66, use_sdpa=False)
+        assert torch.allclose(cached[ix], eager, atol=1e-5, rtol=1e-5)
+

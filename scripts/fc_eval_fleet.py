@@ -1532,7 +1532,8 @@ def _run_shard(
     )
     suffix = f"_{stage_label}" if stage_label else ""
     remote_out = f"{rr}/out{suffix}"
-    remote_work = f"/tmp/fc_fleet_work_{shard_idx}{suffix}"
+    remote_work_fallback = f"/tmp/fc_fleet_work_{shard_idx}{suffix}"
+    remote_work_shm = f"/dev/shm/fc_fleet_work_{shard_idx}{suffix}_$$"
     engine_env = collect_forwarded_engine_env()
     env_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in engine_env.items())
     py_entry = f"PYTHONPATH={rr}/src python3 {rr}/scripts/fc_eval.py"
@@ -1556,7 +1557,7 @@ def _run_shard(
         f"--temp {args.temp}",
         f"--feat-schema {args.feat_schema}",
         f"--workers {eff_workers}",
-        f"--work-dir {remote_work}",
+        '--work-dir "$FC_WORK_DIR"',
         f"--out-dir {remote_out}",
         "--shard-only",
     ]
@@ -1574,6 +1575,10 @@ def _run_shard(
         cmd_parts.append("--skip-h2h")
     remote_cmd = (
         f"set -euo pipefail && unset CIV5_STOP_ON_SEAT0_DEAD && mkdir -p {remote_out} && "
+        f'FC_WORK_DIR={remote_work_fallback}; '
+        f'if [ -d /dev/shm ] && [ -w /dev/shm ] && [ "$(df -Pm /dev/shm 2>/dev/null | awk \'NR==2{{print $4+0}}\')" -ge 4096 ]; then '
+        f'FC_WORK_DIR="{remote_work_shm}"; fi; '
+        f'trap \'rm -rf "$FC_WORK_DIR"\' EXIT && '
         + " ".join(cmd_parts)
     )
     t0 = time.monotonic()

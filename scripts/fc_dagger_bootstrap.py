@@ -130,6 +130,34 @@ def make_balanced_seeds(seed_start: int, n_seeds: int) -> List[Tuple[int, str]]:
     return [(int(seed_start) + i, maps[i % 3]) for i in range(int(n_seeds))]
 
 
+def assign_balanced_shard_jobs(
+    all_seeds: Sequence[Tuple[int, str]],
+    shard_idx: int,
+    num_shards: int,
+) -> List[Tuple[int, str]]:
+    """Distribute `(seed, map_name)` jobs across shards so every shard gets a balanced mix of all map types.
+
+    Fixes map-shard skew when `num_shards` is a multiple of 3 (e.g. 12 or 36 shards with 3-map rotation).
+    Preserves exact 1-to-1 disjoint partition of `all_seeds` across `0..num_shards-1`.
+    """
+    n_sh = max(1, int(num_shards))
+    si = int(shard_idx)
+    if si < 0 or si >= n_sh:
+        return []
+    by_map: Dict[str, List[Tuple[int, str]]] = {}
+    for item in all_seeds:
+        by_map.setdefault(str(item[1]), []).append(item)
+    assigned: List[Tuple[int, str]] = []
+    for map_offset, map_name in enumerate(by_map.keys()):
+        for j, item in enumerate(by_map[map_name]):
+            if ((j + map_offset) % n_sh) == si:
+                assigned.append(item)
+    # Run slowest map types (Pangaea -> Continents -> Archipelago) first for LPT packing within shard
+    map_rank = {"Pangaea": 0, "Continents": 1, "Archipelago": 2}
+    assigned.sort(key=lambda it: (map_rank.get(str(it[1]), 9), int(it[0])))
+    return assigned
+
+
 def _annotate_sample(
     rec: Dict[str, Any],
     *,
@@ -337,7 +365,7 @@ def run_collect_worker(args: argparse.Namespace) -> None:
     lua_flags = worker_mod._discover_lua_flags(Path(args.lua_root))
     all_seeds = make_balanced_seeds(int(args.seed_start), int(args.n_seeds))
     si, n_sh = int(args.shard_idx), int(args.num_shards)
-    my_jobs = [j for idx, j in enumerate(all_seeds) if (idx % n_sh) == si]
+    my_jobs = assign_balanced_shard_jobs(all_seeds, si, n_sh)
     workers = max(1, min(int(args.workers), len(my_jobs) if my_jobs else 1))
     shadow_val = "1" if args.collect_mode == "dagger" else "2"
     print(
@@ -593,14 +621,125 @@ def unit_order_margin_loss(logits, reference, mask, sub_ids):
     return torch.where(eligible, (gap - margin).relu(), 0.0).sum() / eligible.sum().clamp_min(1)
 
 
+class _DistillTensorBank:
+    """Device-resident (or CPU-staged) tensor bank eliminating ~60 NumPy->CUDA transfers per optimizer step."""
+
+    def __init__(self, data: Dict[str, np.ndarray], device: Any, *, use_bf16: bool, max_gpu_bytes: int = 12 * 1024**3) -> None:
+        import torch
+
+        self.n = int(len(data["sub_id"]))
+        self.l_stored = int(data["world_feat"].shape[1])
+        self.world_len = np.asarray(data["world_len"])
+        self.map_w = np.asarray(data["map_w"])
+        self.sub_id_np = np.asarray(data["sub_id"])
+        feat_dtype = torch.bfloat16 if (use_bf16 and device.type == "cuda") else torch.float32
+        est_bytes = (
+            data["world_feat"].size * (2 if feat_dtype == torch.bfloat16 else 4)
+            + data["world_rel_packed"].size
+            + data["cand_feat"].size * (2 if feat_dtype == torch.bfloat16 else 4)
+            + data["world_hex_qr"].size * 2
+            + data["cand_rel_qr"].size * 2
+        )
+        store_dev = device if (device.type == "cuda" and est_bytes <= max_gpu_bytes) else torch.device("cpu")
+        self.target_device = device
+        self.store_device = store_dev
+        self.world_feat = torch.from_numpy(np.asarray(data["world_feat"], dtype=np.float32)).to(store_dev, dtype=feat_dtype)
+        self.world_type = torch.from_numpy(np.asarray(data["world_type"], dtype=np.uint8)).to(store_dev)
+        self.world_mask = torch.from_numpy(np.asarray(data["world_mask"], dtype=np.bool_)).to(store_dev)
+        self.world_hex_qr = torch.from_numpy(np.asarray(data["world_hex_qr"], dtype=np.int16)).to(store_dev)
+        self.world_rel_packed = torch.from_numpy(np.asarray(data["world_rel_packed"], dtype=np.uint8)).to(store_dev)
+        self.mem_prev = torch.from_numpy(np.asarray(data["mem_prev"], dtype=np.float32)).to(store_dev, dtype=feat_dtype)
+        pp_np = np.asarray(data["plan_probs"], dtype=np.float32)
+        pv_np = np.isfinite(pp_np).all(axis=-1) & (pp_np.sum(axis=-1) > 0.5)
+        self.plan_probs = torch.from_numpy(pp_np).to(store_dev, dtype=feat_dtype)
+        self.plan_valid = torch.from_numpy(pv_np).to(store_dev)
+        self.all_plan_valid = bool(len(pv_np) > 0 and pv_np.all())
+        self.any_plan_valid = bool(len(pv_np) > 0 and pv_np.any())
+        self.act_feat = torch.from_numpy(np.asarray(data["act_feat"], dtype=np.float32)).to(store_dev, dtype=feat_dtype)
+        self.act_qr = torch.from_numpy(np.asarray(data["act_qr"], dtype=np.int16)).to(store_dev)
+        self.sub_id = torch.from_numpy(np.asarray(data["sub_id"], dtype=np.uint8)).to(store_dev)
+        self.cand_feat = torch.from_numpy(np.asarray(data["cand_feat"], dtype=np.float32)).to(store_dev, dtype=feat_dtype)
+        self.cand_verb = torch.from_numpy(np.asarray(data["cand_verb"], dtype=np.uint8)).to(store_dev)
+        self.cand_ptr = torch.from_numpy(np.asarray(data["cand_ptr"], dtype=np.int16)).to(store_dev)
+        self.cand_rel_qr = torch.from_numpy(np.asarray(data["cand_rel_qr"], dtype=np.int16)).to(store_dev)
+        self.cand_mask = torch.from_numpy(np.asarray(data["cand_mask"], dtype=np.bool_)).to(store_dev)
+        self.chosen_idx = torch.from_numpy(np.asarray(data["chosen_idx"], dtype=np.int64)).to(store_dev)
+
+    def forward_logits(self, net: Any, idx: np.ndarray, L: int, map_w: int, *, use_sdpa: bool) -> Any:
+        import torch
+
+        dev = self.target_device
+        non_blocking = dev.type == "cuda"
+        idx_s = torch.as_tensor(idx, dtype=torch.long, device=self.store_device)
+        wf = self.world_feat[idx_s, :L].to(dev, dtype=torch.float32, non_blocking=non_blocking)
+        wt = self.world_type[idx_s, :L].to(dev, dtype=torch.long, non_blocking=non_blocking)
+        wm = self.world_mask[idx_s, :L].to(dev, non_blocking=non_blocking)
+        wqr = self.world_hex_qr[idx_s, :L].to(dev, dtype=torch.long, non_blocking=non_blocking)
+        wrel_p = self.world_rel_packed[idx_s].to(dev, non_blocking=non_blocking)
+        wrel = ei.unpack_distill_world_rel(wrel_p, l_stored=self.l_stored, l_trim=L)
+        mp = self.mem_prev[idx_s].to(dev, dtype=torch.float32, non_blocking=non_blocking)
+        if self.all_plan_valid:
+            pp = self.plan_probs[idx_s].to(dev, dtype=torch.float32, non_blocking=non_blocking)
+        elif not self.any_plan_valid:
+            pp = None
+        else:
+            pv = self.plan_valid[idx_s]
+            pp = self.plan_probs[idx_s].to(dev, dtype=torch.float32, non_blocking=non_blocking) if bool(pv.any()) else None
+        af = self.act_feat[idx_s].to(dev, dtype=torch.float32, non_blocking=non_blocking)
+        aqr = self.act_qr[idx_s].to(dev, dtype=torch.long, non_blocking=non_blocking)
+        sid = self.sub_id[idx_s].to(dev, dtype=torch.long, non_blocking=non_blocking)
+        cf = self.cand_feat[idx_s].to(dev, dtype=torch.float32, non_blocking=non_blocking)
+        cv = self.cand_verb[idx_s].to(dev, dtype=torch.long, non_blocking=non_blocking)
+        cp = self.cand_ptr[idx_s].to(dev, dtype=torch.long, non_blocking=non_blocking)
+        cr = self.cand_rel_qr[idx_s].to(dev, dtype=torch.long, non_blocking=non_blocking)
+        cm = self.cand_mask[idx_s].to(dev, non_blocking=non_blocking)
+        H_w, _, _ = net.encode_world(wf, wt, wm, wqr, wrel, mp, map_w=map_w, plan_probs_override=pp, use_sdpa=use_sdpa)
+        return net.score_actions(H_w, wm, wqr, af, aqr, sid, cf, cv, cp, cr, cm, map_w=map_w, use_sdpa=use_sdpa)
+
+
+def precompute_ref_logits(
+    ref_model: Any,
+    bank: _DistillTensorBank,
+    *,
+    device: Any,
+    use_bf16: bool,
+    batch_size: int = 512,
+) -> Any:
+    """Precompute frozen reference logits `[N, K_max]` FP32 once (eliminates ~4,800 duplicate ref forwards)."""
+    import torch
+
+    k_max = int(bank.cand_mask.shape[1])
+    out = torch.empty((bank.n, k_max), dtype=torch.float32, device=bank.store_device)
+    if bank.n == 0:
+        return out
+    ref_model.eval()
+    with torch.no_grad():
+        for mw in sorted(np.unique(bank.map_w).tolist()):
+            for bkt in (64, 96, 128, 192):
+                idx = np.where((bank.world_len == bkt) & (bank.map_w == mw))[0]
+                if len(idx) == 0:
+                    continue
+                eff_bs = batch_size if bkt <= 96 else max(128, batch_size // 2)
+                for s in range(0, len(idx), eff_bs):
+                    sl = idx[s : s + eff_bs]
+                    with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+                        lg = bank.forward_logits(ref_model, sl, int(bkt), int(mw), use_sdpa=use_bf16).float()
+                    idx_s = torch.as_tensor(sl, dtype=torch.long, device=bank.store_device)
+                    out[idx_s] = lg.to(bank.store_device)
+    return out
+
+
 def run_train_l4(args: argparse.Namespace) -> None:
-    """Train composite BC / DAgger student on GPU (Spot L4 `civ5-rl-gpu-v2`) with balanced macro CE + deferral KL."""
+    """Train composite BC / DAgger student on GPU (Spot A100/L4) with GPU-resident banks & cached ref logits."""
     import torch
     import torch.nn.functional as F
     from civ_ai.civ5.models.pure_civformer import export_cvfc_binary, load_cvfc_binary
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_bf16 = (device.type == "cuda")
+    if use_bf16:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
     print(f"[train-l4] device={device} bf16={use_bf16} init={args.init_cvfc} out={args.out_cvfc}", flush=True)
 
     model = load_cvfc_binary(args.init_cvfc).to(device)
@@ -645,6 +784,28 @@ def run_train_l4(args: argparse.Namespace) -> None:
         if 0 <= si < 16:
             w_lookup[si] = float(wv)
 
+    # Preload splits onto GPU (or CPU fallback) & precompute frozen reference logits ONCE (~48 MB FP32)
+    t_prep = time.monotonic()
+    ov_tr_bank = _DistillTensorBank(ov_tr, device, use_bf16=use_bf16)
+    ov_va_bank = _DistillTensorBank(ov_va, device, use_bf16=use_bf16)
+    df_tr_bank = _DistillTensorBank(df_tr, device, use_bf16=use_bf16)
+    df_va_bank = _DistillTensorBank(df_va, device, use_bf16=use_bf16)
+    preserve_coef = float(args.preserve_coef)
+    ref_logits_ov = precompute_ref_logits(ref_model, ov_tr_bank, device=device, use_bf16=use_bf16)
+    ref_logits_df = (
+        precompute_ref_logits(ref_model, df_tr_bank, device=device, use_bf16=use_bf16)
+        if (preserve_coef > 0.0 and df_tr_bank.n > 0)
+        else None
+    )
+    del ref_model
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    print(
+        f"[train-l4] bank_dev={ov_tr_bank.store_device} ref_cache_ready in {time.monotonic() - t_prep:.1f}s "
+        f"(eliminated redundant frozen forwards)",
+        flush=True,
+    )
+
     def _bucket_indices(data: Dict[str, np.ndarray], bs: int, rng: np.random.Generator) -> List[Tuple[int, int, np.ndarray]]:
         wlen = data["world_len"]
         mw_arr = data["map_w"]
@@ -661,29 +822,8 @@ def run_train_l4(args: argparse.Namespace) -> None:
         rng.shuffle(batches)
         return batches
 
-    def _forward_logits(net: Any, data: Dict[str, np.ndarray], idx: np.ndarray, L: int, map_w: int) -> torch.Tensor:
-        l_stored = int(data["world_feat"].shape[1])
-        wf = torch.from_numpy(data["world_feat"][idx, :L].astype(np.float32, copy=False)).to(device)
-        wt = torch.from_numpy(data["world_type"][idx, :L].astype(np.int64, copy=False)).to(device)
-        wm = torch.from_numpy(data["world_mask"][idx, :L].astype(np.bool_, copy=False)).to(device)
-        wqr = torch.from_numpy(data["world_hex_qr"][idx, :L].astype(np.int64, copy=False)).to(device)
-        wrel_p = torch.from_numpy(data["world_rel_packed"][idx]).to(device)
-        wrel = ei.unpack_distill_world_rel(wrel_p, l_stored=l_stored, l_trim=L)
-        mp = torch.from_numpy(data["mem_prev"][idx].astype(np.float32, copy=False)).to(device)
-        pp_np = data["plan_probs"][idx].astype(np.float32, copy=False)
-        pp = torch.from_numpy(pp_np).to(device) if (np.isfinite(pp_np).all() and (pp_np.sum(axis=-1) > 0.5).any()) else None
-        af = torch.from_numpy(data["act_feat"][idx].astype(np.float32, copy=False)).to(device)
-        aqr = torch.from_numpy(data["act_qr"][idx].astype(np.int64, copy=False)).to(device)
-        sid = torch.from_numpy(data["sub_id"][idx].astype(np.int64, copy=False)).to(device)
-        cf = torch.from_numpy(data["cand_feat"][idx].astype(np.float32, copy=False)).to(device)
-        cv = torch.from_numpy(data["cand_verb"][idx].astype(np.int64, copy=False)).to(device)
-        cp = torch.from_numpy(data["cand_ptr"][idx].astype(np.int64, copy=False)).to(device)
-        cr = torch.from_numpy(data["cand_rel_qr"][idx].astype(np.int64, copy=False)).to(device)
-        cm = torch.from_numpy(data["cand_mask"][idx].astype(np.bool_, copy=False)).to(device)
-        H_w, _, _ = net.encode_world(wf, wt, wm, wqr, wrel, mp, map_w=map_w, plan_probs_override=pp, use_sdpa=use_bf16)
-        return net.score_actions(H_w, wm, wqr, af, aqr, sid, cf, cv, cp, cr, cm, map_w=map_w, use_sdpa=use_bf16)
-
-    def _eval_split(net: Any, data: Dict[str, np.ndarray], *, measure_sub3_hold: bool = False) -> Dict[str, Any]:
+    def _eval_split(net: Any, bank: _DistillTensorBank, data: Dict[str, np.ndarray], *, measure_sub3_hold: bool = False) -> Dict[str, Any]:
+        was_training = bool(net.training)
         net.eval()
         rng_e = np.random.default_rng(0)
         tot_n, tot_ok, tot_nll = 0, 0, 0.0
@@ -693,11 +833,12 @@ def run_train_l4(args: argparse.Namespace) -> None:
         with torch.no_grad():
             for L, mw, idx in _bucket_indices(data, 512, rng_e):
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                    logits = _forward_logits(net, data, idx, L, mw).float()
-                cm = torch.from_numpy(data["cand_mask"][idx].astype(np.bool_, copy=False)).to(device)
+                    logits = bank.forward_logits(net, idx, L, mw, use_sdpa=use_bf16).float()
+                idx_s = torch.as_tensor(idx, dtype=torch.long, device=bank.store_device)
+                cm = bank.cand_mask[idx_s].to(device, non_blocking=(device.type == "cuda"))
                 logits = logits.masked_fill(~cm, -1e9)
-                ch = torch.from_numpy(data["chosen_idx"][idx].astype(np.int64, copy=False)).to(device)
-                sid = data["sub_id"][idx]
+                ch = bank.chosen_idx[idx_s].to(device, non_blocking=(device.type == "cuda"))
+                sid = bank.sub_id_np[idx]
                 lp = F.log_softmax(logits, dim=-1)
                 nll = -lp.gather(1, ch.unsqueeze(1)).squeeze(1)
                 ok = (logits.argmax(dim=-1) == ch).cpu().numpy()
@@ -714,6 +855,8 @@ def run_train_l4(args: argparse.Namespace) -> None:
                     if bool(np.any(m3)):
                         probs = F.softmax(logits[m3], dim=-1)
                         sub3_hold_probs.extend(probs[:, 0].cpu().numpy().tolist())
+        if was_training:
+            net.train()
         out: Dict[str, Any] = {
             "n": tot_n,
             "all_top1": round(tot_ok / max(tot_n, 1), 4),
@@ -727,20 +870,27 @@ def run_train_l4(args: argparse.Namespace) -> None:
             out["sub3_mean_p_hold"] = round(float(np.mean(sub3_hold_probs)), 4)
         return out
 
-    ov_tr0 = _eval_split(model, ov_tr, measure_sub3_hold=True)
-    ov_va0 = _eval_split(model, ov_va, measure_sub3_hold=True)
-    df_va0 = _eval_split(model, df_va, measure_sub3_hold=True)
+    ov_tr0 = _eval_split(model, ov_tr_bank, ov_tr, measure_sub3_hold=True)
+    ov_va0 = _eval_split(model, ov_va_bank, ov_va, measure_sub3_hold=True)
+    df_va0 = _eval_split(model, df_va_bank, df_va, measure_sub3_hold=True)
     print(
         f"[train-l4] BEFORE: ov_tr={100*ov_tr0['all_top1']:.1f}% ov_va={100*ov_va0['all_top1']:.1f}% "
         f"df_va={100*df_va0['all_top1']:.1f}% sub3_defer_pHOLD={df_va0.get('sub3_mean_p_hold')}",
         flush=True,
     )
 
-    opt = torch.optim.AdamW(model.parameters(), lr=float(args.lr), weight_decay=float(args.weight_decay))
+    try:
+        opt = torch.optim.AdamW(
+            model.parameters(),
+            lr=float(args.lr),
+            weight_decay=float(args.weight_decay),
+            fused=(device.type == "cuda"),
+        )
+    except TypeError:
+        opt = torch.optim.AdamW(model.parameters(), lr=float(args.lr), weight_decay=float(args.weight_decay))
     rng = np.random.default_rng(int(args.seed))
     max_steps = int(args.max_steps)
     warmup_steps = max(0, int(args.warmup_steps))
-    preserve_coef = float(args.preserve_coef)
     unit_margin_coef = float(getattr(args, "unit_margin_coef", 0.0))
     if not math.isfinite(unit_margin_coef) or unit_margin_coef < 0 or (
         unit_margin_coef and (preserve_coef <= 0 or not len(df_tr["sub_id"]))
@@ -754,17 +904,23 @@ def run_train_l4(args: argparse.Namespace) -> None:
     df_batches: List[Tuple[int, int, np.ndarray]] = []
     df_ptr = 0
     last_kl = 0.0
+    final_va_metrics: Optional[Tuple[Dict[str, Any], Dict[str, Any]]] = None
 
     override_draws = defer_draws = 0
     if matched:
         ov_batches = _matched_batches(ov_tr, args.batch_size, max_steps, rng)
         if preserve_coef > 0:
             df_batches = _matched_batches(df_tr, args.batch_size, max_steps, rng)
+    non_blocking = device.type == "cuda"
     while global_step < max_steps:
         model.train()
         if not matched:
             ov_batches = _bucket_indices(ov_tr, int(args.batch_size), rng)
-        sum_ce, sum_kl, n_st = 0.0, 0.0, 0
+        sum_ce_t = torch.zeros((), dtype=torch.float32, device=device)
+        sum_kl_t = torch.zeros((), dtype=torch.float32, device=device)
+        last_kl_t = torch.zeros((), dtype=torch.float32, device=device)
+        bad_loss_t = torch.zeros((), dtype=torch.int64, device=device)
+        n_st = 0
         for L, mw, idx in ov_batches:
             if global_step >= max_steps:
                 break
@@ -778,32 +934,31 @@ def run_train_l4(args: argparse.Namespace) -> None:
                 pg["lr"] = lr_now
 
             opt.zero_grad(set_to_none=True)
+            idx_s = torch.as_tensor(idx, dtype=torch.long, device=ov_tr_bank.store_device)
             with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                logits = _forward_logits(model, ov_tr, idx, L, mw).float()
-                with torch.no_grad():
-                    logits_ref_e = _forward_logits(ref_model, ov_tr, idx, L, mw).float()
-            cm = torch.from_numpy(ov_tr["cand_mask"][idx].astype(np.bool_, copy=False)).to(device)
-            ch = torch.from_numpy(ov_tr["chosen_idx"][idx].astype(np.int64, copy=False)).to(device)
-            sid = torch.from_numpy(ov_tr["sub_id"][idx].astype(np.int64, copy=False)).to(device)
+                logits = ov_tr_bank.forward_logits(model, idx, L, mw, use_sdpa=use_bf16).float()
+            logits_ref_e = ref_logits_ov[idx_s].to(device, non_blocking=non_blocking)
+            cm = ov_tr_bank.cand_mask[idx_s].to(device, non_blocking=non_blocking)
+            ch = ov_tr_bank.chosen_idx[idx_s].to(device, non_blocking=non_blocking)
+            sid = ov_tr_bank.sub_id[idx_s].to(device, dtype=torch.long, non_blocking=non_blocking)
             ce_row, _ = ei.compute_disagree_only_distill_loss(logits, logits_ref_e, ch, cm, agree_kl_coef=1.0)
             w_row = w_lookup[sid.clamp(0, 15)]
             loss_ce = (ce_row * w_row).sum() / w_row.sum().clamp(min=1.0)
             loss = loss_ce
 
-            kl_val = 0.0
-            if preserve_coef > 0.0 and len(df_tr["sub_id"]) > 0:
+            if preserve_coef > 0.0 and ref_logits_df is not None and df_tr_bank.n > 0:
                 if df_ptr >= len(df_batches):
                     df_batches = _bucket_indices(df_tr, int(args.batch_size), rng)
                     df_ptr = 0
                 Lp, mwp, idx_p = df_batches[df_ptr]
                 df_ptr += 1
                 defer_draws += len(idx_p)
+                idx_ps = torch.as_tensor(idx_p, dtype=torch.long, device=df_tr_bank.store_device)
                 with torch.amp.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
-                    logits_p = _forward_logits(model, df_tr, idx_p, Lp, mwp).float()
-                    with torch.no_grad():
-                        logits_ref_p = _forward_logits(ref_model, df_tr, idx_p, Lp, mwp).float()
-                cm_p = torch.from_numpy(df_tr["cand_mask"][idx_p].astype(np.bool_, copy=False)).to(device)
-                sid_p = torch.from_numpy(df_tr["sub_id"][idx_p].astype(np.int64, copy=False)).to(device)
+                    logits_p = df_tr_bank.forward_logits(model, idx_p, Lp, mwp, use_sdpa=use_bf16).float()
+                logits_ref_p = ref_logits_df[idx_ps].to(device, non_blocking=non_blocking)
+                cm_p = df_tr_bank.cand_mask[idx_ps].to(device, non_blocking=non_blocking)
+                sid_p = df_tr_bank.sub_id[idx_ps].to(device, dtype=torch.long, non_blocking=non_blocking)
                 kl_row = ei.compute_masked_forward_kl(logits_p, logits_ref_p, cm_p)
                 w_p = torch.ones_like(kl_row)
                 w_p = torch.where(sid_p == 12, torch.full_like(w_p, sub12_kl_w), w_p)
@@ -812,25 +967,32 @@ def run_train_l4(args: argparse.Namespace) -> None:
                 loss = loss + preserve_coef * loss_kl
                 if unit_margin_coef:
                     loss = loss + unit_margin_coef * unit_order_margin_loss(logits_p, logits_ref_p, cm_p, sid_p)
-                kl_val = float(loss_kl.item())
-                last_kl = kl_val
+                sum_kl_t = sum_kl_t + loss_kl.detach()
+                last_kl_t = loss_kl.detach()
 
-            if not torch.isfinite(loss):
-                raise RuntimeError(f"Non-finite loss at step {global_step}: ce={loss_ce.item()} kl={kl_val}")
+            bad_loss_t = bad_loss_t + (~torch.isfinite(loss.detach())).to(torch.int64)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             opt.step()
-            sum_ce += float(loss_ce.item())
-            sum_kl += kl_val
+            sum_ce_t = sum_ce_t + loss_ce.detach()
             n_st += 1
             override_draws += len(idx)
             global_step += 1
 
-            if global_step in (max_steps // 4, max_steps // 2, (3 * max_steps) // 4, max_steps):
-                m_va = _eval_split(model, ov_va, measure_sub3_hold=True)
-                m_df = _eval_split(model, df_va, measure_sub3_hold=True)
+            # Sync finiteness check every 50 steps (and on eval/final steps) — eliminates ~7,000 CPU/GPU stalls
+            is_eval_step = global_step in (max_steps // 4, max_steps // 2, (3 * max_steps) // 4, max_steps)
+            if (global_step % 50 == 0) or is_eval_step:
+                if int(bad_loss_t.item()) > 0:
+                    raise RuntimeError(f"Non-finite loss detected by step {global_step}")
+            if is_eval_step:
+                last_kl = float(last_kl_t.item())
+                m_va = _eval_split(model, ov_va_bank, ov_va, measure_sub3_hold=True)
+                m_df = _eval_split(model, df_va_bank, df_va, measure_sub3_hold=True)
+                if global_step == max_steps:
+                    final_va_metrics = (m_va, m_df)
                 print(
-                    f"[train-l4] step={global_step}/{max_steps} ce={sum_ce/max(1,n_st):.4f} kl={sum_kl/max(1,n_st):.4f} "
+                    f"[train-l4] step={global_step}/{max_steps} ce={float(sum_ce_t.item())/max(1,n_st):.4f} "
+                    f"kl={float(sum_kl_t.item())/max(1,n_st):.4f} "
                     f"ov_va={100*m_va['all_top1']:.1f}% df_va={100*m_df['all_top1']:.1f}% "
                     f"sub3_buy_va={m_va['by_sub_top1'].get('3',{}).get('top1')} "
                     f"sub3_hold_p={m_df.get('sub3_mean_p_hold')}",
@@ -843,11 +1005,13 @@ def run_train_l4(args: argparse.Namespace) -> None:
             raise RuntimeError("Matched training row budget violated")
     out_path = Path(args.out_cvfc)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    ov_tr_f = _eval_split(model, ov_tr_bank, ov_tr, measure_sub3_hold=True)
+    if final_va_metrics is not None:
+        ov_va_f, df_va_f = final_va_metrics
+    else:
+        ov_va_f = _eval_split(model, ov_va_bank, ov_va, measure_sub3_hold=True)
+        df_va_f = _eval_split(model, df_va_bank, df_va, measure_sub3_hold=True)
     export_cvfc_binary(model.eval().cpu(), out_path)
-    model.to(device)
-    ov_tr_f = _eval_split(model, ov_tr, measure_sub3_hold=True)
-    ov_va_f = _eval_split(model, ov_va, measure_sub3_hold=True)
-    df_va_f = _eval_split(model, df_va, measure_sub3_hold=True)
     summary = {
         "init_cvfc": str(args.init_cvfc),
         "out_cvfc": str(out_path),
@@ -946,7 +1110,8 @@ def run_orchestrate_collect(args: argparse.Namespace) -> None:
                 fleet._scp_to([ckpt_path], ip, f"{rr}/weights")
                 cores_r = subprocess.run([*fleet._ssh_base(ip), "nproc"], capture_output=True, text=True, timeout=30)
                 vcpus = int((cores_r.stdout or "32").strip())
-                workers = max(4, min(vcpus // 2, 48))
+                phys = fleet.physical_cores_for_machine(info.get("machine_type"), vm_name=info.get("name"), vcpus=vcpus)
+                workers = max(4, int(phys) if phys else max(4, vcpus // 2))
                 cmd = (
                     f"cd {rr} && PYTHONPATH={rr}/scripts:{rr}/src python3 -u "
                     f"scripts/fc_dagger_bootstrap.py --mode collect-worker "

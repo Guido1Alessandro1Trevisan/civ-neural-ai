@@ -104,6 +104,117 @@ def _load_json(path: Path) -> Dict[str, Any]:
     return {}
 
 
+def dispatch_ready_queue_jobs(
+    runs_dir: Path,
+    repo_dir: Path,
+    budget_state: Mapping[str, Any],
+    *,
+    budget_halt_lock_path: Path,
+    reserve_guard_usd: float = 285.0,
+    now_ts: Optional[float] = None,
+    spawner: Optional[Callable[[str, Path, Path], int]] = None,
+) -> List[Dict[str, Any]]:
+    """Deterministically launch ready preregistered jobs from `runs/exp_queue.jsonl` without waiting on LLM turns.
+
+    Fail-closed on BUDGET_HALT.lock, locked scaling reserve (`reserve_guard_usd=285.0`), missing `pred_id`,
+    or unmet `depends_on` artifact/rc files. Uses an independent flock (`runs/exp_queue.lock`) so queued jobs
+    dispatch in <100ms even while a 30-min Director turn holds `director_supervisor.lock`.
+    """
+    queue_path = runs_dir / "exp_queue.jsonl"
+    if not queue_path.is_file():
+        return []
+    if budget_halt_lock_path.is_file() or bool(budget_state.get("budget_halted")):
+        return []
+    now = time.time() if now_ts is None else float(now_ts)
+    rem_raw = budget_state.get("remaining_budget_usd")
+    rem_usd = float(rem_raw) if rem_raw is not None else 0.0
+
+    lock_path = runs_dir / "exp_queue.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    launched: List[Dict[str, Any]] = []
+    with lock_path.open("a+", encoding="utf-8") as lfh:
+        try:
+            fcntl.flock(lfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return []
+        try:
+            raw_lines = [ln for ln in queue_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            jobs: List[Dict[str, Any]] = []
+            for ln in raw_lines:
+                try:
+                    obj = json.loads(ln)
+                    if isinstance(obj, dict):
+                        jobs.append(obj)
+                except json.JSONDecodeError:
+                    continue
+            changed = False
+            for job in jobs:
+                if str(job.get("status") or "queued").lower() != "queued":
+                    continue
+                jid = str(job.get("id") or "").strip()
+                pred_id = str(job.get("pred_id") or "").strip()
+                cmd = str(job.get("cmd") or "").strip()
+                if not (jid and pred_id and cmd):
+                    continue
+                min_b = max(float(reserve_guard_usd), float(job.get("min_budget_usd") or 0.0))
+                if rem_usd < min_b:
+                    continue
+                deps = [str(d).strip() for d in (job.get("depends_on") or []) if str(d).strip()]
+                deps_ok = True
+                for dep in deps:
+                    dp = Path(dep) if Path(dep).is_absolute() else (repo_dir / dep)
+                    if not dp.exists():
+                        deps_ok = False
+                        break
+                    if dp.suffix == ".rc":
+                        try:
+                            if dp.read_text(encoding="utf-8").strip() != "0":
+                                job["status"] = "blocked_dep_nonzero"
+                                job["blocked_dep"] = dep
+                                changed = True
+                                deps_ok = False
+                                break
+                        except OSError:
+                            deps_ok = False
+                            break
+                if not deps_ok:
+                    continue
+
+                log_rel = str(job.get("log_path") or f"runs/queue_logs/{jid}.log")
+                log_p = Path(log_rel) if Path(log_rel).is_absolute() else (repo_dir / log_rel)
+                log_p.parent.mkdir(parents=True, exist_ok=True)
+                if spawner is not None:
+                    pid = int(spawner(cmd, repo_dir, log_p))
+                else:
+                    with log_p.open("a", encoding="utf-8") as out_fh:
+                        proc = subprocess.Popen(
+                            ["bash", "-lc", cmd],
+                            cwd=str(repo_dir),
+                            stdin=subprocess.DEVNULL,
+                            stdout=out_fh,
+                            stderr=subprocess.STDOUT,
+                            start_new_session=True,
+                        )
+                        pid = int(proc.pid)
+                job["status"] = "launched"
+                job["pid"] = pid
+                job["launched_ts"] = round(now, 3)
+                job["launched_ts_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+                changed = True
+                launched.append({"id": jid, "pred_id": pred_id, "pid": pid, "log_path": str(log_p)})
+
+            if changed:
+                tmp = queue_path.with_suffix(".jsonl.tmp")
+                tmp.write_text("\n".join(json.dumps(j, sort_keys=True) for j in jobs) + "\n", encoding="utf-8")
+                tmp.replace(queue_path)
+        finally:
+            try:
+                fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+    return launched
+
+
 def scan_online_rl_waves(
     runs_dir: Path,
     *,
@@ -346,7 +457,9 @@ def build_director_prompt(
             "Keep the $262 scaling reserve locked until convincing empirical evidence proves reproducible, compounding playing-strength lift on unseen maps/civs "
             "(short Spot A100 bursts + parallel GPUs `--gpu-tier auto --parallel-gpus 4` for ~2-min supervised distillation and `--keep-warm-sec 240` warm CPU handoff between back-to-back steps ARE authorized for velocity!). "
             "HIGH-VELOCITY PARALLEL THROUGHPUT (Owner Directive 2026-12-12): Do NOT leave our 44 Spot CPU VMs (4,224 vCPUs) & 2 Spot A100s sitting idle for 20-30 min running one tiny serial audit at a time! "
-            "Actively use the full diagnostic headroom above the locked $262 reserve by running 2-4 INDEPENDENT high-IG tracks concurrently via `runs/claims/` + `setsid nohup` (e.g., Track A: frozen-combat-head clean BC/DAgger `H48` on 2 parallel Spot A100s to close `10.1% -> 16-20%`; Track B: post-breakthrough online RL/CISPO starting from the 10.1% `arm_bc` checkpoint now that King win signal is dense & purchase paralysis is broken; Track C: multi-horizon counterfactual Expert Iteration on `MACRO=3` losses; Track D: FoW-safe inference-time planning on Benchmark #1 to break 25-30%+ King)! !!!",
+            "Actively use the full diagnostic headroom above the locked $262 reserve by running 2-4 INDEPENDENT high-IG tracks concurrently via `runs/claims/` + `setsid nohup` "
+            "(or enqueue multi-step preregistered follow-ups in `runs/exp_queue.jsonl` with `id`, `pred_id`, `cmd`, `depends_on`, `status: queued` — auto-dispatched every minute without waiting on LLM turns!) "
+            "(e.g., Track A: frozen-combat-head clean BC/DAgger `H48` on 2 parallel Spot A100s to close `10.1% -> 16-20%`; Track B: post-breakthrough online RL/CISPO starting from the 10.1% `arm_bc` checkpoint now that King win signal is dense & purchase paralysis is broken; Track C: multi-horizon counterfactual Expert Iteration on `MACRO=3` losses; Track D: FoW-safe inference-time planning on Benchmark #1 to break 25-30%+ King)! !!!",
             "",
         ])
     lines.extend([
@@ -631,6 +744,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--cooldown-sec", type=float, default=120.0)
     ap.add_argument("--skip-councils", action="store_true")
     ap.add_argument("--skip-specialists", action="store_true")
+    ap.add_argument("--dispatch-queue-only", action="store_true", help="Deterministically dispatch ready runs/exp_queue.jsonl jobs without running LLM councils/director")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--seed-existing", action="store_true", help="Mark currently finished waves/bugs handled without dispatching")
     a = ap.parse_args(argv)
@@ -645,6 +759,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         enable_councils=not a.skip_councils,
         enable_specialists=not a.skip_specialists,
     )
+    if a.dispatch_queue_only:
+        assert cfg.runs_dir and cfg.budget_state_path and cfg.budget_halt_lock_path
+        bstate = _load_json(cfg.budget_state_path)
+        launched = dispatch_ready_queue_jobs(
+            cfg.runs_dir,
+            cfg.repo_dir,
+            bstate,
+            budget_halt_lock_path=cfg.budget_halt_lock_path,
+        )
+        if launched:
+            print(f"[exp-queue] {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} launched={json.dumps(launched)}", flush=True)
+        return 0
     if a.seed_existing:
         now = time.time()
         assert cfg.runs_dir and cfg.state_path and cfg.registry_db

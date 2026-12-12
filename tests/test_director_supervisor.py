@@ -586,6 +586,40 @@ def test_fast_dispatch_throttles_redundant_scientific_council_and_runs_councils_
     assert r3["councils"] == ["scientific_research"]
 
 
+def test_exp_queue_deterministic_dispatch_and_reserve_guard(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    halt = runs / "BUDGET_HALT.lock"
+    dep_rc = runs / "prev.rc"
+    qpath = runs / "exp_queue.jsonl"
+    jobs = [
+        {"id": "j1", "pred_id": "pred_0099", "cmd": "echo hi", "depends_on": ["runs/prev.rc"], "status": "queued"},
+        {"id": "j_bad", "pred_id": "", "cmd": "echo no_pred", "status": "queued"},
+    ]
+    qpath.write_text("\n".join(json.dumps(j) for j in jobs) + "\n", encoding="utf-8")
+    spawned: List[str] = []
+
+    def fake_spawn(cmd: str, _cwd: Path, _log: Path) -> int:
+        spawned.append(cmd)
+        return 4242
+
+    # Unmet dependency -> nothing launched
+    assert sup.dispatch_ready_queue_jobs(runs, tmp_path, {"remaining_budget_usd": 330.0}, budget_halt_lock_path=halt, spawner=fake_spawn) == []
+
+    # Dependency finished rc=0, but budget below locked $285 guard -> refused!
+    dep_rc.write_text("0\n", encoding="utf-8")
+    assert sup.dispatch_ready_queue_jobs(runs, tmp_path, {"remaining_budget_usd": 280.0}, budget_halt_lock_path=halt, spawner=fake_spawn) == []
+
+    # Budget safe & dependency rc=0 -> launched once, j_bad skipped (no pred_id)
+    out = sup.dispatch_ready_queue_jobs(runs, tmp_path, {"remaining_budget_usd": 330.0}, budget_halt_lock_path=halt, spawner=fake_spawn)
+    assert len(out) == 1 and out[0]["id"] == "j1" and out[0]["pid"] == 4242
+    assert spawned == ["echo hi"]
+
+    # Second tick -> never double-launches!
+    assert sup.dispatch_ready_queue_jobs(runs, tmp_path, {"remaining_budget_usd": 330.0}, budget_halt_lock_path=halt, spawner=fake_spawn) == []
+
+
+
 
 
 
