@@ -1089,10 +1089,15 @@ inline bool HasOtherFriendlyWorkerOnPlot(const CvPlot* pPlot,
 // Returns true if any visible enemy combat unit can plausibly capture pPlot on its counterturn:
 //   - dist == 1: any visible enemy combat unit (same domain or land-capturing)
 //   - dist == 2: any visible enemy combat unit with >= 2 base moves (e.g., Barbarian Brute/Warrior/Horseman)
+// A remembered route does not certify a city or escort at the next stop.
+inline bool HasVisibleShelter(const CvPlot* plot, PlayerTypes player, TeamTypes team) {
+    return IsPlotVisible(plot, team) && (plot->isCity() || plot->getNumDefenders(player) > 0);
+}
+
 inline bool HasVisibleCaptureThreat(const CvPlot* pPlot,
                                     PlayerTypes ePlayer,
                                     TeamTypes eTeam) {
-    if (pPlot == NULL) return false;
+    if (!IsPlotRevealed(pPlot, eTeam)) return false;
     const CvTeam& kTeam = GET_TEAM(eTeam);
     const int px = pPlot->getX();
     const int py = pPlot->getY();
@@ -1164,7 +1169,7 @@ inline bool SafeStepToward(CvUnit* pUnit,
         if (pCand == NULL) return true;
         if (pForbiddenPlot != NULL && pCand == pForbiddenPlot) return false;
         if (!bUnescortedCivilian) return true;
-        if (pCand->isCity() || pCand->getNumDefenders(ePlayer) > 0) return true;
+        if (pCand->isVisible(eTeam) && (pCand->isCity() || pCand->getNumDefenders(ePlayer) > 0)) return true;
         return !HasVisibleCaptureThreat(pCand, ePlayer, eTeam);
     };
 
@@ -1326,9 +1331,9 @@ inline void UnblockCapitalForSpaceshipParts(CvPlayer& kPlayer) {
         int bestScore = -999999;
         for (int d = 0; d < static_cast<int>(NUM_DIRECTION_TYPES); ++d) {
             CvPlot* pOut = plotDirection(pCapPlot->getX(), pCapPlot->getY(), static_cast<DirectionTypes>(d));
-            if (pOut == NULL || pOut->isWater() || !pOut->isRevealed(eTeam)) continue;
+            if (pOut == NULL || !pOut->isVisible(eTeam) || pOut->isWater()) continue;
             if (!pBlocker->canMoveInto(*pOut, CvUnit::MOVEFLAG_DESTINATION)) continue;
-            const bool safeEscort = pOut->isCity() || (pOut->getNumDefenders(ePlayer) > 0);
+            const bool safeEscort = HasVisibleShelter(pOut, ePlayer, eTeam);
             if (!safeEscort && HasVisibleCaptureThreat(pOut, ePlayer, eTeam)) continue;
             int sc = 0;
             if (pOut->getOwner() == ePlayer) sc += 20;
@@ -3123,7 +3128,7 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                 const CvPlot* pFirstStep = pUnit->GetPathEndFirstTurnPlot();
                 if (pFirstStep == NULL || pFirstStep == pCurPlot) pFirstStep = pUnit->GetPathFirstPlot();
                 if (!bNeedCapital && !bEscorted && pFirstStep != NULL &&
-                    !pFirstStep->isCity() && pFirstStep->getNumDefenders(ePlayer) == 0 &&
+                    !UnitsDetail::HasVisibleShelter(pFirstStep, ePlayer, eTeam) &&
                     UnitsDetail::HasVisibleCaptureThreat(pFirstStep, ePlayer, eTeam)) {
                     continue; // Do not offer a site step that walks unescorted straight into Barbarian/enemy capture!
                 }
@@ -3194,7 +3199,7 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                             (pCapPlotForSS != NULL && pFirstStep == pCapPlotForSS)) {
                             frontReachableSafe = false;
                         } else if (!bNeedCapital && !bEscorted &&
-                                   !pFirstStep->isCity() && pFirstStep->getNumDefenders(ePlayer) == 0 &&
+                                   !UnitsDetail::HasVisibleShelter(pFirstStep, ePlayer, eTeam) &&
                                    UnitsDetail::HasVisibleCaptureThreat(pFirstStep, ePlayer, eTeam)) {
                             frontReachableSafe = false;
                         }
@@ -3531,8 +3536,7 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                     if (v26SpaceConv && !bSeaWorker) {
                         const CvPlot* pFirstStep = pUnit->GetPathEndFirstTurnPlot();
                         if (pFirstStep == NULL || pFirstStep == pCurPlot) pFirstStep = pUnit->GetPathFirstPlot();
-                        if (pFirstStep != NULL && !pFirstStep->isCity() &&
-                            pFirstStep->getNumDefenders(ePlayer) == 0 &&
+                        if (pFirstStep != NULL && !UnitsDetail::HasVisibleShelter(pFirstStep, ePlayer, eTeam) &&
                             UnitsDetail::HasVisibleCaptureThreat(pFirstStep, ePlayer, eTeam)) {
                             continue;
                         }
@@ -3683,7 +3687,7 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                             (pCapPlotForSS != NULL && pFirstStep == pCapPlotForSS)) {
                             continue;
                         }
-                        if (!pFirstStep->isCity() && pFirstStep->getNumDefenders(ePlayer) == 0 &&
+                        if (!UnitsDetail::HasVisibleShelter(pFirstStep, ePlayer, eTeam) &&
                             UnitsDetail::HasVisibleCaptureThreat(pFirstStep, ePlayer, eTeam)) {
                             continue;
                         }
@@ -4146,7 +4150,7 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                             if (pBlocker->isTrade() || pBlocker->getMoves() <= 0) continue;
                             for (int d = 0; d < static_cast<int>(NUM_DIRECTION_TYPES); ++d) {
                                 CvPlot* pOut = plotDirection(pCapPlot->getX(), pCapPlot->getY(), static_cast<DirectionTypes>(d));
-                                if (pOut == NULL || pOut == pCurPlot || pOut->isWater() || !pOut->isRevealed(eTeam)) continue;
+                                if (pOut == NULL || pOut == pCurPlot || !pOut->isVisible(eTeam) || pOut->isWater()) continue;
                                 if (pBlocker->canMoveInto(*pOut, CvUnit::MOVEFLAG_DESTINATION) &&
                                     !UnitsDetail::HasVisibleCaptureThreat(pOut, ePlayer, eTeam)) {
                                     NeuralOrderScope scope(ePlayer, SUB_GREAT_PEOPLE);
@@ -4221,7 +4225,7 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                     }
                 }
 
-                // 2) Otherwise nearest revealed non-hostile foreign/CS city without our majority
+                // 2) Otherwise nearest visible non-hostile foreign/CS city without our majority
                 if (pGoal == NULL && kInfo.IsSpreadReligion()) {
                     for (int iOther = 0; iOther < MAX_CIV_PLAYERS; ++iOther) {
                         const PlayerTypes eOther = static_cast<PlayerTypes>(iOther);
@@ -4234,10 +4238,8 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                         for (const CvCity* pCity = kOther.firstCity(&ocIter);
                              pCity != NULL;
                              pCity = kOther.nextCity(&ocIter)) {
-                            if (!UnitsDetail::IsPlotRevealed(pCity->plot(), eTeam)) continue;
-                            // Unknown majority must not affect a revealed destination.
-                            if (UnitsDetail::IsPlotVisible(pCity->plot(), eTeam) &&
-                                eMyRel != NO_RELIGION && pCity->GetCityReligions() != NULL &&
+                            if (!UnitsDetail::IsPlotVisible(pCity->plot(), eTeam)) continue;
+                            if (eMyRel != NO_RELIGION && pCity->GetCityReligions() != NULL &&
                                 pCity->GetCityReligions()->GetReligiousMajority() == eMyRel) {
                                 continue;
                             }
@@ -4261,7 +4263,7 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                     for (int dx = -3; dx <= 3; ++dx) {
                         for (int dy = -3; dy <= 3; ++dy) {
                             CvPlot* pLoop = plotXYWithRangeCheck(curX, curY, dx, dy, 3);
-                            if (pLoop == NULL || pLoop == pCurPlot || pLoop->isCity() || pLoop->isWater()) continue;
+                            if (!UnitsDetail::IsPlotVisible(pLoop, eTeam) || pLoop == pCurPlot || pLoop->isCity() || pLoop->isWater()) continue;
                             if (pLoop->getOwner() != ePlayer || pLoop->getResourceType(eTeam) != NO_RESOURCE) continue;
                             if (!pUnit->canMoveInto(*pLoop, CvUnit::MOVEFLAG_DESTINATION)) continue;
                             if (UnitsDetail::HasVisibleCaptureThreat(pLoop, ePlayer, eTeam)) continue;
@@ -4292,7 +4294,7 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                     }
                 }
             } else if (kInfo.GetBaseGold() > 0 || kInfo.GetBaseGoldTurnsToCount() > 0) {
-                // Great Merchant: move toward nearest revealed met peaceful City-State
+                // Great Merchant: move toward nearest visible met peaceful City-State
                 int bestDist = 999999;
                 for (int iOther = MAX_MAJOR_CIVS; iOther < MAX_CIV_PLAYERS; ++iOther) {
                     const PlayerTypes eOther = static_cast<PlayerTypes>(iOther);
@@ -4303,7 +4305,7 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                         continue;
                     }
                     const CvCity* pCap = kCS.getCapitalCity();
-                    if (pCap == NULL || !UnitsDetail::IsPlotRevealed(pCap->plot(), eTeam)) continue;
+                    if (pCap == NULL || !UnitsDetail::IsPlotVisible(pCap->plot(), eTeam)) continue;
                     const int d = plotDistance(curX, curY, pCap->getX(), pCap->getY());
                     if (d > 1 && d < bestDist && d <= 20) {
                         bestDist = d;
@@ -4323,7 +4325,7 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                                           GET_TEAM(eTeam).isAtWar(kOther.getTeam());
                     if (!canEnter) continue;
                     const CvCity* pOCap = kOther.getCapitalCity();
-                    if (pOCap == NULL || !UnitsDetail::IsPlotRevealed(pOCap->plot(), eTeam)) continue;
+                    if (pOCap == NULL || !UnitsDetail::IsPlotVisible(pOCap->plot(), eTeam)) continue;
                     const int d = plotDistance(curX, curY, pOCap->getX(), pOCap->getY());
                     if (d < bestDist) {
                         bestDist = d;
@@ -4386,7 +4388,7 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                     for (int dx = -3; dx <= 3; ++dx) {
                         for (int dy = -3; dy <= 3; ++dy) {
                             CvPlot* pLoop = plotXYWithRangeCheck(curX, curY, dx, dy, 3);
-                            if (pLoop == NULL || pLoop == pCurPlot || pLoop->isCity() || pLoop->isWater()) continue;
+                            if (!UnitsDetail::IsPlotVisible(pLoop, eTeam) || pLoop == pCurPlot || pLoop->isCity() || pLoop->isWater()) continue;
                             if (pLoop->getOwner() != ePlayer || pLoop->getResourceType(eTeam) != NO_RESOURCE) continue;
                             if (!pUnit->canMoveInto(*pLoop, CvUnit::MOVEFLAG_DESTINATION)) continue;
                             if (UnitsDetail::HasVisibleCaptureThreat(pLoop, ePlayer, eTeam)) continue;
@@ -4426,7 +4428,7 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                 for (int dx = -3; dx <= 3; ++dx) {
                     for (int dy = -3; dy <= 3; ++dy) {
                         CvPlot* pLoop = plotXYWithRangeCheck(curX, curY, dx, dy, 3);
-                        if (pLoop == NULL || pLoop == pCurPlot || pLoop->isCity() || pLoop->isWater()) continue;
+                        if (!UnitsDetail::IsPlotVisible(pLoop, eTeam) || pLoop == pCurPlot || pLoop->isCity() || pLoop->isWater()) continue;
                         if (pLoop->getOwner() != ePlayer || pLoop->getResourceType(eTeam) != NO_RESOURCE) continue;
                         if (!pUnit->canMoveInto(*pLoop, CvUnit::MOVEFLAG_DESTINATION)) continue;
                         if (UnitsDetail::HasVisibleCaptureThreat(pLoop, ePlayer, eTeam)) continue;
@@ -4476,7 +4478,7 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                     if (pFirstStep == NULL || pFirstStep == pCurPlot || !pFirstStep->isRevealed(eTeam) ||
                         (!isSSPart && pCapPlotForSS != NULL && pFirstStep == pCapPlotForSS)) {
                         goalReachable = false;
-                    } else if (isSSPart && !pFirstStep->isCity() && pFirstStep->getNumDefenders(ePlayer) == 0 &&
+                    } else if (isSSPart && !UnitsDetail::HasVisibleShelter(pFirstStep, ePlayer, eTeam) &&
                                UnitsDetail::HasVisibleCaptureThreat(pFirstStep, ePlayer, eTeam)) {
                         goalReachable = false;
                     }
@@ -4876,7 +4878,7 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                 for (int dx = -nukeRange; dx <= nukeRange; ++dx) {
                     for (int dy = -nukeRange; dy <= nukeRange; ++dy) {
                         CvPlot* pTarg = plotXYWithRangeCheck(curX, curY, dx, dy, nukeRange);
-                        if (pTarg == NULL || !pTarg->isRevealed(eTeam)) continue;
+                        if (pTarg == NULL || !pTarg->isVisible(eTeam)) continue;
                         const int tx = pTarg->getX();
                         const int ty = pTarg->getY();
                         const bool isEnemyCity = pTarg->isEnemyCity(*pUnit);
@@ -5414,7 +5416,7 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                 for (int dx = -dropRange; dx <= dropRange; ++dx) {
                     for (int dy = -dropRange; dy <= dropRange; ++dy) {
                         CvPlot* pDrop = plotXYWithRangeCheck(curX, curY, dx, dy, dropRange);
-                        if (pDrop == NULL || pDrop == pCurPlot || !pDrop->isRevealed(eTeam)) continue;
+                        if (pDrop == NULL || pDrop == pCurPlot || !pDrop->isVisible(eTeam)) continue;
                         if (pDrop->isWater() || pDrop->isCity()) continue;
                         if (!pUnit->canParadropAt(pCurPlot, pDrop->getX(), pDrop->getY(), false)) continue;
 
@@ -5575,9 +5577,10 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
 
                 auto addUniqueMovePlot = [&](CvPlot* pHex) {
                     if (pHex == NULL || pHex == pCurPlot) return;
-                    if (!pHex->isRevealed(eTeam)) return;
+                    // The AI seat's DLL legality check sees live occupants even in fog.
+                    if (!pHex->isVisible(eTeam)) return;
                     if (pHex->isEnemyCity(*pUnit)) return;
-                    if (pHex->isVisible(eTeam) && pHex->isVisibleEnemyUnit(ePlayer)) return;
+                    if (pHex->isVisibleEnemyUnit(ePlayer)) return;
                     if (!pUnit->canMoveInto(*pHex, CvUnit::MOVEFLAG_DESTINATION)) return;
                     for (size_t k = 0; k < movePlots.size(); ++k) {
                         if (movePlots[k] == pHex) return;
@@ -5628,7 +5631,7 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                                          opPlan.op_type == OP_ASSEMBLE_TARGET)
                             ? 0
                             : CvUnit::MOVEFLAG_NO_ENEMY_TERRITORY;
-                        if (pGoal->isCity() && pGoal->getOwner() == ePlayer) {
+                        if (pGoal->isVisible(eTeam) && pGoal->isCity() && pGoal->getOwner() == ePlayer) {
                             pathFlags |= CvUnit::MOVEFLAG_IGNORE_STACKING_SELF;
                         }
                         if (bDefendBesiegerGoal) {
@@ -5689,7 +5692,7 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                         int bestRem = -1;
                         for (int md = 0; md < static_cast<int>(NUM_DIRECTION_TYPES); ++md) {
                             const CvPlot* pMid = plotDirection(curX, curY, static_cast<DirectionTypes>(md));
-                            if (pMid == NULL || !pMid->isRevealed(eTeam)) continue;
+                            if (pMid == NULL || !pMid->isVisible(eTeam)) continue;
                             if (plotDistance(pMid->getX(), pMid->getY(), hx, hy) != 1) continue;
                             if (!pUnit->canMoveInto(*pMid, 0)) continue;
                             const int c1 = pMid->movementCost(pUnit, pCurPlot, curMoves);
@@ -5738,7 +5741,7 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                             if (bestTargetRem >= 0 && remHere <= bestTargetRem) continue;
                             for (int md = 0; md < static_cast<int>(NUM_DIRECTION_TYPES); ++md) {
                                 const CvPlot* pNext = plotDirection(pFrom->getX(), pFrom->getY(), static_cast<DirectionTypes>(md));
-                                if (pNext == NULL || !pNext->isRevealed(eTeam)) continue;
+                                if (pNext == NULL || !pNext->isVisible(eTeam)) continue;
                                 if (plotDistance(curX, curY, pNext->getX(), pNext->getY()) > maxRad) continue;
                                 if (plotDistance(pNext->getX(), pNext->getY(), hx, hy) > stepDist + 1) continue;
                                 const bool isDest = (pNext == pHex);

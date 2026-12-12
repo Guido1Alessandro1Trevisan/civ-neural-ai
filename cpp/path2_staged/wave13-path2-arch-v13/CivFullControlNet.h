@@ -4451,6 +4451,17 @@ public:
             cache.mem_commit_pending = false;
             cache.mem_committed_turn = ctx.turn;
         }
+        // Capture every scored logit losslessly in paired local FoW replays.
+        // The recorder can otherwise hide changes to unselected candidates.
+        static const bool traceScores = std::getenv("CIV5_FC_TEST_TRACE_SCORES") != NULL;
+        if (traceScores) {
+            std::fprintf(stderr, "[fc_scores] %d %d %d %d %d", ctx.turn, ctx.seat,
+                         static_cast<int>(ctx.sub), ctx.actor_id, num_cands);
+            for (int i = 0; i < num_cands; ++i) {
+                std::fprintf(stderr, " %a", static_cast<double>(out_logits[i]));
+            }
+            std::fputc('\n', stderr);
+        }
         ++cache.total_action_scores;
         return true;
     }

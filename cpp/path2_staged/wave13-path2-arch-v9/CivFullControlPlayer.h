@@ -485,6 +485,28 @@ inline void MaybeRunHiddenStateFoWMutationTest(CvPlayer& kPlayer, int iTurn) {
             }
         }
     }
+    // Local mutation tests only. Require the explicit mutation turn above as
+    // well as a separate city probe. Never use these games for learning or eval.
+    const char* cityProbe = std::getenv("CIV5_FC_TEST_CITY_PROBE");
+    if (cityProbe && (std::strcmp(cityProbe, "hidden") == 0 ||
+                      std::strcmp(cityProbe, "visible") == 0)) {
+        const bool visible = std::strcmp(cityProbe, "visible") == 0;
+        int changed = 0, atWar = 0;
+        for (int pid = 0; pid < MAX_MAJOR_CIVS; ++pid) {
+            CvPlayer& other = GET_PLAYER(static_cast<PlayerTypes>(pid));
+            if (other.getTeam() == eTeam || !other.isAlive()) continue;
+            int iter = 0;
+            for (CvCity* c = other.firstCity(&iter); c; c = other.nextCity(&iter)) {
+                if (!c->plot() || c->plot()->isVisible(eTeam) != visible) continue;
+                const int before = c->getDamage();
+                c->setDamage(before ? 0 : c->GetMaxHitPoints()/2, true);
+                if (c->getDamage() == before) continue;
+                ++changed;
+                if (GET_TEAM(eTeam).isAtWar(other.getTeam())) ++atWar;
+            }
+        }
+        std::fprintf(stderr, "[fc_city_probe] %s %d %d\n", cityProbe, changed, atWar);
+    }
     std::fprintf(stderr, "[path2_fow_test] seat=%d turn=%d mutated_hidden_plots=%d mutated_hidden_units=%d\n",
                  static_cast<int>(ePlayer), iTurn, mutPlots, mutUnits);
 }

@@ -11,8 +11,8 @@ def probe(tmp_path, version):
     units = (headers / "CivFullControlUnits.h").read_text()
     spy = empire.split("// 2. Revealed foreign major civ cities", 1)[1]
     spy = spy[spy.index("if (pCity->plot()"):spy.index("const bool isCap")]
-    goal = units.split("// 2) Otherwise nearest revealed non-hostile", 1)[1]
-    goal = goal[goal.index("if (!UnitsDetail::IsPlotRevealed"):goal.index("const int d =")]
+    goal = units.split("// 2) Otherwise nearest", 1)[1]
+    goal = goal[goal.index("if (!UnitsDetail::IsPlot"):goal.index("const int d =")]
     tile = empire.split("const int goldNow =", 1)[1].split("HOLD_TILE_BUY")[0]
     tile = tile[tile.index("if (goldNow"):].split("{", 1)[0]
     refresh = empire.split("// Refresh local empire counts if", 1)[1]

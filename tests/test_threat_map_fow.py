@@ -178,3 +178,93 @@ int main() {
     rows = subprocess.check_output([exe], text=True).splitlines()
     assert rows[:6] == ["0 0"] * 3 + ["1 0", "0 0", "0 0"]
     assert rows[6:] == ["0 0"] * 3 + ["1 0", "1 0", "0 0"]
+
+
+@pytest.mark.parametrize("policy", ["policy", "path2_staged/wave13-path2-arch-v13"])
+def test_civilian_steps_and_foreign_goals_require_live_sight(tmp_path, policy):
+    """Hold exploration and visible danger fixed while a remote city appears."""
+    header = (CPP / policy / "CivFullControlUnits.h").read_text()
+    step = header.split("auto isSafeStepForCiv =", 1)[1].split("};", 1)[0]
+    missionary = header.split("// 2) Otherwise nearest", 1)[1].split("const int d =", 1)[0]
+    missionary = missionary[missionary.index("if (!UnitsDetail::IsPlot"):]
+    merchant = header.split("const CvCity* pCap = kCS.getCapitalCity();", 1)[1].split("const int d =", 1)[0]
+    musician = header.split("const CvCity* pOCap = kOther.getCapitalCity();", 1)[1].split("const int d =", 1)[0]
+    source = r"""
+#include <cstdio>
+struct CvPlot {
+    bool visible, city;
+    bool isCity() const { return city; }
+    bool isVisible(int) const { return visible; }
+    int getNumDefenders(int) const { return 0; }
+    CvPlot* plot() { return this; }
+    CvPlot* GetCityReligions() { return this; }
+    int GetReligiousMajority() { return 0; }
+};
+namespace UnitsDetail {
+    bool IsPlotRevealed(CvPlot*, int) { return true; }
+    bool IsPlotVisible(CvPlot* p, int t) { return p->isVisible(t); }
+}
+bool HasVisibleCaptureThreat(const CvPlot*, int, int) { return true; }
+int main() {
+    const int ePlayer=0, eTeam=0, eMyRel=1, NO_RELIGION=-1;
+    const bool bUnescortedCivilian=true;
+    const CvPlot* pForbiddenPlot=nullptr;
+    auto safe = """ + step + """};
+    for (int i=0; i<4; ++i) {
+        CvPlot tile{bool(i&2),bool(i&1)};
+        CvPlot *pCity=&tile, *pCap=&tile, *pOCap=&tile;
+        int goals=0;
+        if (tile.city) {
+            do { """ + missionary + """ ++goals; } while(false);
+            do { """ + merchant + """ ++goals; } while(false);
+            do { """ + musician + """ ++goals; } while(false);
+        }
+        printf("%d %d\\n",safe(&tile),goals);
+    }
+}
+"""
+    exe = tmp_path / "civilian"
+    subprocess.run(["c++", "-std=c++11", "-x", "c++", "-", "-o", exe],
+                   input=source, text=True, check=True)
+    assert subprocess.check_output([exe], text=True).splitlines() == ["0 0"] * 3 + ["1 3"]
+    assert "!pFirstStep->isCity()" not in header
+
+
+@pytest.mark.parametrize("policy", ["policy", "path2_staged/wave13-path2-arch-v13"])
+def test_move_menu_ignores_hidden_cities_and_occupants(tmp_path, policy):
+    """An explored ring-3 hex can be outside current sight. DLL legality reads live occupants."""
+    header = (CPP / policy / "CivFullControlUnits.h").read_text()
+    add = header.split("auto addUniqueMovePlot =", 1)[1].split("};", 1)[0]
+    source = r"""
+#include <cstdio>
+#include <vector>
+struct CvUnit;
+struct CvPlot {
+    bool visible, city, occupied;
+    bool isRevealed(int) const { return true; }
+    bool isVisible(int) const { return visible; }
+    bool isEnemyCity(const CvUnit&) const { return city; }
+    bool isVisibleEnemyUnit(int) const { return occupied && visible; }
+};
+struct CvUnit {
+    enum { MOVEFLAG_DESTINATION = 1 };
+    bool canMoveInto(const CvPlot& p, int) const { return !p.occupied; }
+};
+int main() {
+    CvUnit unit, *pUnit=&unit;
+    CvPlot *pCurPlot=nullptr;
+    const int eTeam=0,ePlayer=0;
+    std::vector<CvPlot*> movePlots;
+    auto add = """ + add + """};
+    for (auto tile : std::vector<CvPlot>{{false,false,false},{false,true,false},
+                  {false,false,true},{true,false,false},{true,true,false},{true,false,true}}) {
+        movePlots.clear();
+        add(&tile);
+        printf("%zu ",movePlots.size());
+    }
+}
+"""
+    exe = tmp_path / "hex"
+    subprocess.run(["c++", "-std=c++11", "-x", "c++", "-", "-o", exe],
+                   input=source, text=True, check=True)
+    assert subprocess.check_output([exe], text=True).split() == list("000100")
