@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Evaluate Track B (pred_0101_highbatch_rl_causal_1007) real vs permuted RL students on disjoint held-out shards."""
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import sys
+from pathlib import Path
+import numpy as np
+import torch
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+for p in (str(REPO_ROOT / "scripts"), str(REPO_ROOT / "src")):
+    if p not in sys.path:
+        sys.path.insert(0, p)
+
+from civ_ai.civ5.models.pure_civformer import load_cvfc_binary
+from fc_tactical_ei_diagnostic import unpack_distill_world_rel
+from fc_gpu_shard_merge import official_labels
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--out-dir", default="runs/arb1007_hbrl")
+    ap.add_argument("--base-checkpoint", default="runs/arb990/train/bc.cvfc")
+    args = ap.parse_args()
+    torch.set_num_threads(min(4, torch.get_num_threads()))
+    root = Path(args.out_dir)
+    split = json.loads((root / "split.json").read_text())
+    holdout_shards = [Path(p) for p in split["holdout_shards"]]
+
+    train_seeds = set()
+    for sp in split["train_shards"]:
+        with np.load(sp, allow_pickle=False) as z:
+            train_seeds.update(map(int, np.unique(z["seed"])))
+    seen = set()
+    nets = [
+        load_cvfc_binary(args.base_checkpoint).eval(),
+        load_cvfc_binary(str(root / "gpu_real" / "student_real.cvfc")).eval(),
+        load_cvfc_binary(str(root / "gpu_perm" / "student_perm.cvfc")).eval(),
+    ]
+    names = ["bc", "real", "perm"]
+
+    # Collect up to 48 nontrivial SUB 1/3/11 decisions per held-out episode (turn < 180)
+    per_ep_diffs = {}
+    ep_meta = {}
+    kl_vals = {n: [] for n in names}
+    flips_vs_bc = {n: [] for n in names}
+    flips_real_vs_perm = []
+    total_rows = 0
+
+    for sp in holdout_shards:
+        with np.load(str(sp), allow_pickle=False) as z:
+            ep = z["episode_id"]
+            t = z["turn"]
+            sub = z["sub_id"]
+            cm = z["cand_mask"]
+            multi = cm.sum(axis=1) >= 2
+            seeds = z["seed"]
+            wins = official_labels(z)
+            if (not np.all(z["diff_id"] == 1) or set(seeds) & (train_seeds | seen)):
+                raise ValueError("off-difficulty, duplicate or overlapping holdout openings")
+            seen.update(map(int, np.unique(seeds)))
+            uniq_eps = np.unique(ep)
+            chosen_indices = []
+            for e in uniq_eps:
+                e_mask = (ep == e)
+                idx0 = int(np.flatnonzero(e_mask)[0])
+                ep_key = (sp.name, int(e))
+                if not (np.all(seeds[e_mask] == seeds[idx0]) and np.all(wins[e_mask] == wins[idx0])):
+                    raise ValueError("inconsistent episode labels")
+                ep_meta[ep_key] = {"seed": int(seeds[idx0]), "win": bool(wins[idx0])}
+                for h in (1, 3, 11):
+                    sel = np.flatnonzero(e_mask & (t < 180) & (sub == h) & multi)[:16]
+                    if len(sel):
+                        chosen_indices.append(sel)
+            if not chosen_indices:
+                continue
+            idx = np.sort(np.concatenate(chosen_indices))
+            total_rows += len(idx)
+
+            d = {k: z[k][idx] for k in (
+                "world_feat", "world_mask", "world_type", "world_hex_qr", "world_rel_packed",
+                "world_len", "map_w", "mem_prev", "plan_probs",
+                "act_feat", "act_qr", "sub_id", "cand_feat", "cand_verb", "cand_ptr", "cand_rel_qr", "cand_mask",
+                "chosen_idx", "episode_id",
+            )}
+
+        ch = d["chosen_idx"].astype(np.int64)
+        lp = np.full((len(idx), 3), np.nan)
+        am = np.full((len(idx), 3), -1)
+        kl = np.full((len(idx), 3), np.nan)
+        acts = ["act_feat", "act_qr", "sub_id", "cand_feat", "cand_verb", "cand_ptr", "cand_rel_qr", "cand_mask"]
+
+        with torch.inference_mode():
+            for width in np.unique(d["map_w"]):
+                for L in (64, 96, 128, 192):
+                    inds = np.where((d["world_len"] == L) & (d["map_w"] == width))[0]
+                    for st in range(0, len(inds), 32):
+                        jj = inds[st:st + 32]
+                        val = lambda k: torch.from_numpy(d[k][jj])
+                        wf, wm, wt, wq = [val(k)[:, :L] for k in ("world_feat", "world_mask", "world_type", "world_hex_qr")]
+                        wr = unpack_distill_world_rel(val("world_rel_packed"), l_stored=d["world_feat"].shape[1], l_trim=L)
+                        mask = val("cand_mask").bool()
+                        base_l = None
+                        for m_i, net in enumerate(nets):
+                            H, _, _ = net.encode_world(
+                                wf.float(), wt.long(), wm.bool(), wq.long(), wr, val("mem_prev").float(),
+                                map_w=int(width), plan_probs_override=val("plan_probs").float(), use_sdpa=False,
+                            )
+                            kw = {k: val(k).float() if "feat" in k else val(k).bool() if "mask" in k else val(k).long() for k in acts}
+                            sc = net.score_actions(H, wm.bool(), wq.long(), **kw, map_w=int(width), use_sdpa=False).double()
+                            l = torch.log_softmax(sc.masked_fill(~mask, -1e30), dim=1)
+                            if m_i == 0:
+                                base_l = l
+                            lp[jj, m_i] = l.gather(1, torch.from_numpy(ch[jj])[:, None])[:, 0].numpy()
+                            am[jj, m_i] = l.argmax(dim=1).numpy()
+                            kl[jj, m_i] = (base_l.exp() * (base_l - l).masked_fill(~mask, 0)).sum(dim=1).numpy()
+
+        if not np.isfinite(lp).all() or not np.isfinite(kl).all():
+            raise ValueError("incomplete inference on holdout")
+        for m_i, n in enumerate(names):
+            kl_vals[n].extend(kl[:, m_i].tolist())
+            flips_vs_bc[n].extend((am[:, m_i] != am[:, 0]).tolist())
+        flips_real_vs_perm.extend((am[:, 1] != am[:, 2]).tolist())
+
+        E_ = d["episode_id"]
+        for e in np.unique(E_):
+            m_e = (E_ == e)
+            per_ep_diffs[(sp.name, int(e))] = np.mean(lp[m_e, 1:] - lp[m_e, :1], axis=0)
+
+    groups = collections.defaultdict(lambda: [[], []])
+    for ek, diff_val in per_ep_diffs.items():
+        meta = ep_meta[ek]
+        groups[meta["seed"]][int(meta["win"])].append(diff_val)
+
+    if len(per_ep_diffs) != len(ep_meta) or not groups or any(
+        len(v[0]) + len(v[1]) != 4 for v in groups.values()
+    ):
+        raise ValueError("missing holdout episode or incomplete K=4 opening")
+    margins = {s: np.mean(v[1], axis=0) - np.mean(v[0], axis=0)
+               for s, v in groups.items() if v[0] and v[1]}
+    D = {s: float(v[0] - v[1]) for s, v in margins.items()}
+    d_arr = np.array(list(D.values()), dtype=np.float64)
+    ci90 = [None, None]
+    if len(d_arr) >= 2:
+        rng = np.random.default_rng(1007)
+        boots = [float(np.mean(d_arr[rng.integers(0, len(d_arr), size=len(d_arr))])) for _ in range(4000)]
+        ci90 = [round(float(np.percentile(boots, 5)), 6), round(float(np.percentile(boots, 95)), 6)]
+
+    out = {
+        "n_rows": int(total_rows),
+        "n_episodes": len(per_ep_diffs),
+        "n_openings_total": len(groups),
+        "n_mixed_openings": len(D),
+        "sufficient_mixed_openings": len(D) >= 20,
+        "mean_winner_margin_vs_bc": dict(zip(names[1:], np.mean(list(margins.values()), axis=0).tolist())) if D else {},
+        "pass_causal_screen": bool(len(D) >= 20 and np.mean(d_arr > 0) >= 0.65
+                                   and ci90[0] > 0 and np.mean(flips_vs_bc["real"]) >= 0.04),
+        "frac_pos": round(float(np.mean(d_arr > 0)), 4) if len(d_arr) else None,
+        "mean_D": round(float(np.mean(d_arr)), 6) if len(d_arr) else None,
+        "mean_D_ci90": ci90,
+        "kl_bc_to": {n: round(float(np.mean(kl_vals[n])), 6) for n in names},
+        "greedy_flip_vs_bc": {n: round(float(np.mean(flips_vs_bc[n])), 4) for n in names},
+        "greedy_real_vs_perm": round(float(np.mean(flips_real_vs_perm)), 4),
+    }
+    (root / "causal_eval.json").write_text(json.dumps(out, indent=2) + "\n")
+    print(json.dumps(out, indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -643,3 +643,25 @@ def test_exp_queue_deterministic_dispatch_and_reserve_guard(tmp_path: Path) -> N
 
 
 
+
+def test_queue_observes_early_exit_without_relaunch(tmp_path):
+    import os
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    q = runs / "exp_queue.jsonl"
+    jobs = [{"id": "gate", "pred_id": "p", "cmd": "set -e; false; echo 0 > runs/gate.rc"},
+            {"id": "eval", "pred_id": "p", "cmd": "true", "depends_on": ["runs/gate.rc"]}]
+    q.write_text("".join(json.dumps(j) + "\n" for j in jobs))
+
+    def tick():
+        return sup.dispatch_ready_queue_jobs(runs, tmp_path, {"remaining_budget_usd": 399},
+                                             budget_halt_lock_path=runs / "halt")
+
+    started, = tick()
+    os.waitpid(started["pid"], 0)
+    assert tick() == []
+    failed, dependent = map(json.loads, q.read_text().splitlines())
+    assert failed["status"] == "failed" and failed["exit_code"] == "1"
+    assert not (runs / "gate.rc").exists()
+    assert dependent.get("status", "queued") == "queued"
+    assert tick() == []

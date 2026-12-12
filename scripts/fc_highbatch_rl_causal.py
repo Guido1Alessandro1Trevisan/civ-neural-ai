@@ -35,6 +35,17 @@ import fc_eval_fleet  # noqa: E402
 import fc_online_rl  # noqa: E402
 
 
+KING_MIX = {"difficulty_weights": {"king": 1.0}, "peaceful_anchor": {"share": 0.0},
+            "map_weights": {"Pangaea": 1/3, "Continents": 1/3, "Archipelago": 1/3}}
+
+
+def validate_actor_telemetry(meta: Dict[str, Any], games: int) -> None:
+    if meta.get("cp_leak") != 0:
+        raise RuntimeError(f"missing or nonzero actor cp_leak: {meta.get('cp_leak')}")
+    if any(meta.get(k) != games for k in ("games_attempted", "games_completed", "king_n")):
+        raise RuntimeError("incomplete or off-difficulty actor shard")
+
+
 def _collect_shard_on_vm(
     vm: Dict[str, Any],
     *,
@@ -65,7 +76,7 @@ def _collect_shard_on_vm(
         f"{rr}/scripts",
     )
     remote_out = f"{rr}/rl_shard_{vm_idx:02d}"
-    mix_spec = json.dumps({"king": 1.0})
+    mix_spec = json.dumps(KING_MIX)
     cmd = (
         f"set -euo pipefail && unset CIV5_STOP_ON_SEAT0_DEAD && mkdir -p {remote_out} && "
         f"PYTHONPATH={rr}/src:{rr}/scripts "
@@ -85,7 +96,7 @@ def _collect_shard_on_vm(
         f"--group-k {int(args.group_k)} "
         f"--seed-base {int(args.seed_base)} "
         f"--iteration 1 --vm-index {vm_idx} "
-        f"--turns {int(args.turns)} --temp {float(args.temp)} "
+        f"--turns {int(args.turns)} --temp {float(args.temp)} --temp-schedule {float(args.temp)} "
         f"--unit-keep-prob 1.0 --micro-keep-prob 1.0 "
         f"--engine-profile v26_space_conv_r6"
     )
@@ -101,8 +112,7 @@ def _collect_shard_on_vm(
 
     local_npz = shards_dir / f"shard_{vm_idx:02d}.npz"
     local_meta = shards_dir / f"shard_{vm_idx:02d}.json"
-    fc_eval_fleet._scp_from(ip, f"{remote_out}/shard.npz", local_npz)
-    fc_eval_fleet._scp_from(ip, f"{remote_out}/shard_meta.json", local_meta)
+    fc_eval_fleet._scp_from(ip, f"{remote_out}/telemetry.json", local_meta)
     dt = time.time() - t0
     meta = json.loads(local_meta.read_text(encoding="utf-8"))
     print(
@@ -110,8 +120,8 @@ def _collect_shard_on_vm(
         f"{meta.get('decisions')} rows, cp_leak={meta.get('cp_leak')}) done in {dt:.1f}s",
         flush=True,
     )
-    if int(meta.get("cp_leak") or 0) != 0:
-        raise RuntimeError(f"STRICT ZERO-LEAK VIOLATION in shard {vm_idx}: cp_leak={meta.get('cp_leak')}")
+    validate_actor_telemetry(meta, int(args.games_per_vm))
+    fc_eval_fleet._scp_from(ip, f"{remote_out}/batch.npz", local_npz)
     return local_npz
 
 
@@ -172,13 +182,9 @@ def collect_shards(args: argparse.Namespace, shards_dir: Path) -> List[Path]:
                             if not queue:
                                 return
                             idx = queue.pop(0)
-                        try:
-                            p = _collect_shard_on_vm(vm, vm_idx=idx, args=args, shards_dir=shards_dir)
-                            with qlock:
-                                out_paths[idx] = p
-                        except Exception as exc:
-                            print(f"[hb-rl] WARN shard {idx} on {vm['name']} failed: {exc}", flush=True)
-                            return
+                        p = _collect_shard_on_vm(vm, vm_idx=idx, args=args, shards_dir=shards_dir)
+                        with qlock:
+                            out_paths[idx] = p
 
                 with concurrent.futures.ThreadPoolExecutor(max_workers=len(ready_vms)) as ex:
                     for fut in concurrent.futures.as_completed([ex.submit(_w, vm) for vm in ready_vms]):
@@ -231,24 +237,26 @@ def train_arm_on_gpu(
     )
     lineage = fc_online_rl.OnlineRLLineage(cfg)
     student_out = arm_dir / f"student_{arm}.cvfc"
+    remote_dir = None
     try:
         lineage.fleet.acquire_and_start_gpu(fc_online_rl.parse_gpu_vm_spec(gpu_vm_name), note=f"hb-rl:{arm}")
         gpu_info = lineage.fleet.active_gpu_vm
         ip = gpu_info["ip"]
         lineage._sync_gpu_code_once(ip, gpu_vm_name)
-        remote_dir = f"/tmp/fc_hbrl_{args.tag}_{arm}"
+        remote_dir = f"/tmp/fc_hbrl/{arm}_{time.time_ns()}"
         subprocess.run(
             [*fc_eval_fleet._ssh_base(ip, connect_timeout=20), f"mkdir -p {remote_dir}/shards"],
             check=True,
         )
         # Upload compressed per-VM shards + merger script directly to 85 GB A100 VM
-        fc_eval_fleet._scp_to(list(train_shards), ip, f"{remote_dir}/shards", timeout=300.0)
-        fc_eval_fleet._scp_to([REPO_ROOT / "scripts" / "fc_gpu_shard_merge.py"], ip, f"{cfg.remote_repo_dir}/scripts")
+        fc_eval_fleet._scp_to([f for p in train_shards for f in (p, p.with_suffix(".json"))], ip, f"{remote_dir}/shards", timeout=300.0)
+        fc_eval_fleet._scp_to([REPO_ROOT / "scripts" / "fc_gpu_shard_merge.py", REPO_ROOT / "scripts" / "fc_online_rl.py", REPO_ROOT / "scripts" / "fc_lab_coord.py"], ip, f"{cfg.remote_repo_dir}/scripts")
 
         # Merge ON THE 85 GB A100 VM (zero 15 GB controller RAM usage!)
+        gpu_python = lineage._resolve_gpu_python_once(ip, gpu_vm_name)
         merge_cmd = (
             f"cd {shlex.quote(cfg.remote_repo_dir)} && "
-            f"PYTHONPATH=src:scripts python3 scripts/fc_gpu_shard_merge.py "
+            f"PYTHONPATH=src:scripts {shlex.quote(gpu_python)} scripts/fc_gpu_shard_merge.py "
             f"--shards-dir {remote_dir}/shards "
             f"--out-real {remote_dir}/real.npz "
             + (f"--out-perm {remote_dir}/perm.npz --perm-seed 20261212" if arm == "perm" else "")
@@ -270,11 +278,17 @@ def train_arm_on_gpu(
             games_completed=len(train_shards) * int(args.games_per_vm),
             extra={"rl_batch": batch_remote},
         )
-        ok, metrics = lineage._run_gpu_train_step_once(1, base_ckpt, base_ckpt, student_out, tel, cfg)
-        (arm_dir / "train_metrics.json").write_text(json.dumps({"ok": ok, "metrics": metrics}, indent=2, default=str))
-        print(f"[hb-rl:{arm}] GPU train complete ok={ok} -> {student_out}", flush=True)
+        student, metrics = lineage._run_gpu_train_step_once(1, base_ckpt, base_ckpt, student_out, tel, cfg)
+        if student != student_out or not student_out.is_file():
+            raise RuntimeError("missing student output")
+        (arm_dir / "train_metrics.json").write_text(json.dumps({"ok": True, "metrics": vars(metrics)}, indent=2, default=str))
+        print(f"[hb-rl:{arm}] GPU train complete -> {student_out}", flush=True)
     finally:
-        lineage.fleet.stop_and_release_all()
+        try:
+            if remote_dir:
+                fc_online_rl.cleanup_remote_path(ip, remote_dir)
+        finally:
+            lineage.fleet.stop_and_release_all()
     return student_out
 
 
@@ -299,13 +313,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--collect-only", action="store_true")
     args = ap.parse_args(argv)
 
+    if args.group_k != 4 or args.games_per_vm % 4 or not 0 < args.holdout_shards < args.n_shards:
+        ap.error("require complete K=4 groups and disjoint training/holdout shards")
     out_dir = Path(args.out_dir).resolve()
     shards_dir = out_dir / "shards"
     shards = collect_shards(args, shards_dir)
     print(f"[hb-rl] Collected {len(shards)} zero-leak shards into {shards_dir}", flush=True)
+    seen = set()
+    for path in shards:
+        with np.load(path, allow_pickle=False) as z:
+            ids, first = np.unique(z["episode_id"], return_index=True)
+            seeds, counts = np.unique(z["seed"][first], return_counts=True)
+            if (len(ids) != args.games_per_vm or not np.all(counts == args.group_k)
+                    or not np.all(z["diff_id"] == 1) or seen.intersection(seeds)
+                    or "cf_score" not in z.files or "official_outcome" not in z.files):
+                raise RuntimeError(f"incomplete, overlapping or off-difficulty shard {path}")
+            seen.update(seeds)
     if args.collect_only:
         return 0
-    if len(shards) <= int(args.holdout_shards) + 2:
+    if len(shards) != args.n_shards or args.holdout_shards < 1 or len(shards) <= args.holdout_shards + 2:
         raise RuntimeError(f"Insufficient shards collected: {len(shards)}")
 
     train_shards = shards[:-int(args.holdout_shards)]

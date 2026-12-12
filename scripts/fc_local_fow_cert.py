@@ -152,41 +152,52 @@ def _run_local_game(
 def _classify_mid_turn_reveal(f0: Path, f1: Path, turn: int) -> Dict[str, Any]:
     s0 = read_cpp_fct1_stream(str(f0), allow_truncated=False)
     s1 = read_cpp_fct1_stream(str(f1), allow_truncated=False)
-    w0 = [w for w in s0.worlds if w.seat == 0 and w.turn == turn]
-    w1 = [w for w in s1.worlds if w.seat == 0 and w.turn == turn]
-    d0 = [d for d in s0.decisions if d.seat == 0 and d.turn == turn]
-    d1 = [d for d in s1.decisions if d.seat == 0 and d.turn == turn]
-    first_w = None
-    for i, (a, b) in enumerate(zip(w0, w1)):
-        if not (np.array_equal(a.feat, b.feat) and np.array_equal(a.type_id, b.type_id) and np.array_equal(a.mask, b.mask) and np.array_equal(a.hex_qr, b.hex_qr)):
-            first_w = (i, a, b)
+    worlds = [[w for w in s.worlds if w.seat == 0 and w.turn <= turn] for s in (s0, s1)]
+    for i, (a, b) in enumerate(zip(*worlds)):
+        if not _equal_objs([a], [b]):
             break
-    if first_w is None:
+    else:
         return {"verdict": "NON_WORLD_DIFF"}
-    idx, wa, wb = first_w
-    ep = wa.world_epoch_id
-    # All decisions BEFORE epoch ep must be byte-identical!
-    pre0 = [d for d in d0 if d.world_epoch_id < ep]
-    pre1 = [d for d in d1 if d.world_epoch_id < ep]
-    if not pre0 or not _equal_objs(pre0, pre1):
-        return {"verdict": "PREFIX_DIFF", "identical_turn_frames_before": idx, "n_pre": len(pre0)}
-    # Check differing tokens in wa vs wb: only newly sighted enemy unit/city tokens (types 4, 8)
-    diff_rows = [
-        r for r in range(len(wa.mask))
-        if (wa.mask[r] != wb.mask[r] or wa.type_id[r] != wb.type_id[r]
-            or not np.array_equal(wa.feat[r], wb.feat[r]) or not np.array_equal(wa.hex_qr[r], wb.hex_qr[r]))
-    ]
-    diff_types = {int(t) for r in diff_rows for t in (wa.type_id[r], wb.type_id[r]) if wa.mask[r] or wb.mask[r]}
-    # Enemy city=4, enemy unit=8, summary/special=0..2 if threat updated on sighting
-    if idx >= 1 and diff_types and diff_types.issubset({0, 1, 2, 4, 8}):
-        return {
-            "verdict": "LEGIT_REVEAL",
-            "epoch": int(ep),
-            "identical_turn_frames_before": int(idx),
-            "identical_turn_decisions_before": int(len(pre0)),
-            "diff_types": sorted(diff_types),
-        }
-    return {"verdict": "UNEXPLAINED_WORLD_DIFF", "identical_turn_frames_before": idx, "diff_types": sorted(diff_types)}
+    prefix = [w for w in worlds[0][:i] if w.turn == turn]
+    ep = a.world_epoch_id
+    pre = [[d for d in s.decisions if d.seat == 0 and d.world_epoch_id < ep and d.turn <= turn]
+           for s in (s0, s1)]
+    if (not prefix or a.turn != turn or b.turn != turn or b.world_epoch_id != ep
+            or not any(d.turn == turn for d in pre[0]) or not _equal_objs(*pre)):
+        return {"verdict": "PREFIX_DIFF"}
+    # The city intervention changes HP only. Feature 8 means visible now,
+    # feature 9 identifies minor civs. Enemy units are emitted only in sight.
+    # Fail closed on reordered tokens, different metadata and previously visible hexes.
+    reject = {"verdict": "UNEXPLAINED_WORLD_DIFF", "epoch": int(ep)}
+    if any(not np.array_equal(v, getattr(b, k)) for k, v in vars(a).items()
+           if k not in ("feat", "hex_qr")):
+        return reject
+    seen = {tuple(w.hex_qr[r]) for w in prefix for r in np.flatnonzero(w.mask)
+            if w.type_id[r] == 8 or (w.type_id[r] == 4 and w.feat[r, 8] == 1)}
+    changed = np.flatnonzero(np.any(a.feat != b.feat, axis=1) |
+                              np.any(a.hex_qr != b.hex_qr, axis=1))
+    if not len(changed):
+        return reject
+    for r in changed:
+        x, y = tuple(a.hex_qr[r]), tuple(b.hex_qr[r])
+        cols = set(np.flatnonzero(a.feat[r] != b.feat[r]))
+        if not a.mask[r] or x in seen or y in seen:
+            return reject
+        if a.type_id[r] == 4:
+            if x != y or cols != {2} or a.feat[r, 8] != 1 or a.feat[r, 9] != 0:
+                return reject
+        elif a.type_id[r] == 8:
+            # The unit probe moves to one neighbouring hex. Distance to
+            # our territory may change, combat properties must stay fixed.
+            dq, dr = (int(u) - int(v) for u, v in zip(x, y))
+            if max(abs(dq), abs(dr), abs(dq + dr)) != 1 or cols - {7}:
+                return reject
+        else:
+            return reject
+    return {"verdict": "LEGIT_REVEAL", "epoch": int(ep),
+            "identical_turn_frames_before": len(prefix),
+            "identical_turn_decisions_before": sum(d.turn == turn for d in pre[0]),
+            "diff_types": sorted(set(map(int, a.type_id[changed])))}
 
 
 def run_probe(
@@ -252,7 +263,7 @@ def run_probe(
         ]
         if mutate == 0:
             has_vis_city = sum(
-                int(np.count_nonzero((fr.type_id == 4) & (fr.mask > 0) & (fr.feat[:, 9] == 0)))
+                int(np.count_nonzero((fr.type_id == 4) & (fr.mask > 0) & (fr.feat[:, 8] == 1) & (fr.feat[:, 9] == 0)))
                 for fr in w if fr.turn == turn
             )
             if keep_fct1_out is not None:
@@ -265,7 +276,7 @@ def run_probe(
             else:
                 for f1, f2 in zip(data[0][1], w):
                     if f1.turn == f2.turn == turn and np.array_equal(f1.hex_qr, f2.hex_qr) and np.array_equal(f1.type_id, f2.type_id):
-                        vis = (f1.type_id == 4) & (f1.feat[:, 9] == 0) & (f1.mask > 0)
+                        vis = (f1.type_id == 4) & (f1.feat[:, 8] == 1) & (f1.feat[:, 9] == 0) & (f1.mask > 0)
                         if np.any(f1.feat[vis, 2] != f2.feat[vis, 2]):
                             pos = True
                 break

@@ -2086,3 +2086,20 @@ def test_plan_training_statistics_exclude_validation():
         )
         assert mask.tolist() == [True, False, True, False]
         assert adv.tolist() == pytest.approx([-1., 0., 1., 0.], abs=1e-5)
+
+@pytest.mark.parametrize("mutation", ["identity", "difficulty", "leak", "labels"])
+def test_highbatch_gate_detects_broken_control(monkeypatch, mutation):
+    import shutil
+    import fc_gpu_shard_merge as merge
+    import fc_highbatch_rl_causal as hb
+
+    assert gate.check_highbatch_control()["ok"]
+    if mutation == "identity":
+        monkeypatch.setattr(merge, "permute_crn_scores_within_openings", shutil.copyfile)
+    elif mutation == "difficulty":
+        monkeypatch.setattr(hb, "KING_MIX", {"king": 1.0})
+    elif mutation == "leak":
+        monkeypatch.setattr(hb, "validate_actor_telemetry", lambda *_: None)
+    else:
+        monkeypatch.setattr(merge, "official_labels", lambda z: z["reward"] > 0)
+    assert not gate.check_highbatch_control()["ok"]

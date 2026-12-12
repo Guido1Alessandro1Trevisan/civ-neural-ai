@@ -2068,6 +2068,43 @@ def check_online_partitions() -> Dict[str, Any]:
     return {"ok": not reasons, "reasons": reasons, "metrics": {"episodes": len(seen)}}
 
 
+def check_highbatch_control() -> Dict[str, Any]:
+    """Exercise the production CRN signal and verify strict collection before any spend."""
+    import fc_gpu_shard_merge as merge
+    import fc_highbatch_rl_causal as hb
+
+    reasons = []
+    jobs = worker.build_jobs_from_mix_spec(hb.KING_MIX, total_games=48, group_k=4,
+                                           seed_start=2100001, map_shard=0)
+    if len(jobs) != 48 or any(j["opp_handicap"] != "HANDICAP_KING" for j in jobs):
+        reasons.append("unexpected actor difficulty")
+    for leak in (1, None):
+        try:
+            hb.validate_actor_telemetry(dict(cp_leak=leak, games_attempted=48, games_completed=48, king_n=48), 48)
+        except RuntimeError:
+            continue
+        reasons.append("actor leak accepted")
+    ids = np.repeat(np.arange(8), np.arange(2, 10))
+    scores = ids.astype(np.float32)
+    with tempfile.TemporaryDirectory() as td:
+        src, dst = Path(td) / "actor.npz", Path(td) / "control.npz"
+        np.savez(src, episode_id=ids, seed=ids // 4, diff_id=np.ones_like(ids),
+                 official_outcome=np.where(ids % 4 == 0, 1., -1.), cf_score=scores)
+        try:
+            merge.permute_crn_scores_within_openings(src, dst)
+            with np.load(dst) as z:
+                alt = z["cf_score"]
+                if np.array_equal(alt, scores) or not np.array_equal(merge.official_labels(z), ids % 4 == 0):
+                    reasons.append("identity shuffle or incorrect official labels")
+                for start in (0, 4):
+                    group = [np.unique(alt[ids == i]).tolist() for i in range(start, start + 4)]
+                    if sorted(group) != [[i] for i in range(start, start + 4)]:
+                        reasons.append("score crossed opening or episode")
+        except (OSError, KeyError, ValueError) as exc:
+            reasons.append(str(exc))
+    return {"ok": not reasons, "reasons": reasons, "metrics": {"games": len(jobs)}}
+
+
 def run_gate(
     *,
     engine_profile: str = "v26_space_conv_r6",
@@ -2078,6 +2115,7 @@ def run_gate(
     t0 = time.monotonic()
     checks: Dict[str, Dict[str, Any]] = {
         "online_partitions": check_online_partitions(),
+        "highbatch_control": check_highbatch_control(),
         "sparse_reward_events": check_sparse_reward_events(),
         "dagger_row_budgets": check_dagger_row_budgets(),
         "dagger_capital_loss": check_dagger_capital_loss(),

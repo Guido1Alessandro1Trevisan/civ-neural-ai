@@ -15,6 +15,8 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import shutil
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
@@ -28,106 +30,95 @@ for p in (str(REPO_ROOT / "scripts"), str(REPO_ROOT / "src")):
 import fc_online_rl  # noqa: E402
 
 
+def official_labels(batch):
+    outcomes = batch["official_outcome"]
+    if outcomes.ndim != 1 or not np.isfinite(outcomes).all():
+        raise ValueError("invalid official_outcome")
+    return outcomes > 0
+
+
 def permute_crn_scores_within_openings(
     src_npz: Path,
     dst_npz: Path,
     *,
     seed: int = 20261212,
 ) -> Dict[str, Any]:
-    """Create an exact within-opening permuted-score copy of a merged RL batch `.npz`.
+    """Shuffle complete episode scores within difficulty and opening.
 
-    Permutes episode-level outcome/reward arrays (`reward`, `ep_win`, `ep_score`,
-    `crn_grpo_adv`, `ep_return`, `adv`) across complete episodes that share the same
-    `(opening_seed)` (using a derangement whenever a group has >=2 episodes), while
-    keeping all observations, actions, masks, and episode boundaries byte-identical.
+    Production AWR consumes cf_score. Preserve observed outcomes and returns for
+    audits. Use an unrestricted permutation including fixed points, since forcing
+    a derangement at K=4 gives an expected centred correlation of -1/3.
+    Keep the legacy terminal-reward derangement for older batches only.
     """
-    rng = np.random.default_rng(int(seed))
-    with np.load(str(src_npz), allow_pickle=False) as z:
-        data = {k: np.array(z[k], copy=True) for k in z.files}
-
-    if "episode_id" not in data:
-        raise ValueError(f"{src_npz} missing required key 'episode_id'")
-    ep_ids = data["episode_id"]
-    uniq_eps = np.unique(ep_ids)
-
-    # Identify opening seed per episode (supporting common schema keys)
-    seed_key = None
-    for cand in ("game_seed", "opening_seed", "seed"):
-        if cand in data:
-            seed_key = cand
-            break
-
-    groups: Dict[int, List[int]] = {}
-    for eid in uniq_eps:
-        mask = (ep_ids == eid)
-        idx0 = int(np.flatnonzero(mask)[0])
-        gkey = int(data[seed_key][idx0]) if seed_key is not None else 0
-        groups.setdefault(gkey, []).append(int(eid))
-
-    # Build episode -> permuted episode mapping (derangement within each multi-ep group)
-    ep_perm: Dict[int, int] = {}
+    if src_npz.resolve() == dst_npz.resolve():
+        raise ValueError("permutation requires a separate destination")
+    rng = np.random.default_rng(seed)
+    with np.load(src_npz, allow_pickle=False) as z:
+        seed_key = next((k for k in ("game_seed", "opening_seed", "seed") if k in z.files), None)
+        if seed_key is None or "episode_id" not in z.files:
+            raise ValueError("missing opening seed or episode_id")
+        ids = z["episode_id"]
+        seeds = z[seed_key]
+        diffs = z["diff_id"] if "diff_id" in z.files else np.zeros_like(ids)
+        keys = ["cf_score"] if "cf_score" in z.files else [
+            k for k in ("ep_win", "official_win", "ep_score", "ep_return", "ep_terminal_return",
+                        "crn_grpo_score", "crn_grpo_adv", "ep_cap_lost", "reward") if k in z.files]
+        data = {k: z[k] for k in keys}
+    if not keys or not ids.size or ids.ndim != 1:
+        raise ValueError("missing episode scores or rows")
+    if any(x.shape != ids.shape or not np.isfinite(x).all()
+           for x in (ids, seeds, diffs, *data.values())):
+        raise ValueError("invalid episode metadata or scores")
+    uniq, first, inv = np.unique(ids, return_index=True, return_inverse=True)
+    inv = inv.ravel()
+    for arr in (seeds, diffs, *(v for k, v in data.items() if k != "reward")):
+        if not np.array_equal(arr, arr[first][inv]):
+            raise ValueError("inconsistent metadata or score within episode")
+    groups = {}
+    for i, row in enumerate(first):
+        groups.setdefault((int(diffs[row]), int(seeds[row])), []).append(i)
+    order = np.arange(len(uniq))
     n_mixed_groups = 0
-    for _gk, eids in sorted(groups.items()):
-        if len(eids) <= 1:
-            ep_perm[eids[0]] = eids[0]
+    for group in groups.values():
+        if len(group) < 2:
             continue
         n_mixed_groups += 1
-        perm = list(eids)
-        for _ in range(128):
-            cand_p = [int(eids[i]) for i in rng.permutation(len(eids))]
-            if all(a != b for a, b in zip(eids, cand_p)):
-                perm = cand_p
-                break
+        order[group] = rng.permutation(group)
+        if "cf_score" not in data:
+            while np.any(order[group] == group):
+                order[group] = rng.permutation(group)
+    changed = 0
+    for k, values in data.items():
+        if k == "reward":
+            last = np.zeros_like(first)
+            np.maximum.at(last, inv, np.arange(len(ids)))
+            changed += int(np.count_nonzero(values[last] != values[last[order]]))
+            values[last] = values[last[order]]
         else:
-            perm = eids[1:] + eids[:1]
-        for orig_e, src_e in zip(eids, perm):
-            ep_perm[orig_e] = src_e
-
-    # Episode-level scalar keys to swap cleanly across matched-opening episodes
-    ep_scalar_keys = [
-        k for k in (
-            "ep_win", "official_win", "ep_score", "ep_return", "ep_terminal_return",
-            "crn_grpo_score", "crn_grpo_adv", "ep_cap_lost",
-        )
-        if k in data and data[k].ndim == 1 and len(data[k]) == len(ep_ids)
-    ]
-    # Compute per-episode scalar value from source
-    orig_scalars: Dict[str, Dict[int, Any]] = {}
-    for k in ep_scalar_keys:
-        orig_scalars[k] = {}
-        for eid in uniq_eps:
-            idx0 = int(np.flatnonzero(ep_ids == eid)[0])
-            orig_scalars[k][int(eid)] = data[k][idx0]
-
-    for eid in uniq_eps:
-        src_e = ep_perm[int(eid)]
-        if src_e == int(eid):
-            continue
-        mask = (ep_ids == eid)
-        for k in ep_scalar_keys:
-            data[k][mask] = orig_scalars[k][src_e]
-
-    # Also permute terminal-step reward (last row of each episode) so step-reward GAE/AWR flips too
-    if "reward" in data and data["reward"].ndim == 1 and len(data["reward"]) == len(ep_ids):
-        orig_term_r: Dict[int, float] = {}
-        last_idx_map: Dict[int, int] = {}
-        for eid in uniq_eps:
-            idxs = np.flatnonzero(ep_ids == eid)
-            li = int(idxs[-1])
-            last_idx_map[int(eid)] = li
-            orig_term_r[int(eid)] = float(data["reward"][li])
-        for eid in uniq_eps:
-            src_e = ep_perm[int(eid)]
-            if src_e != int(eid):
-                data["reward"][last_idx_map[int(eid)]] = orig_term_r[src_e]
-
+            changed += int(np.count_nonzero(values[first] != values[first[order]]))
+            data[k] = values[first[order]][inv]
+    if not changed:
+        raise ValueError("control changed no episode scores")
     dst_npz.parent.mkdir(parents=True, exist_ok=True)
-    np.savez_compressed(str(dst_npz), **data)
+    # One 72-game production shard expands to ~9 GB. Never materialize
+    # all feature tensors for a 720-game batch at once.
+    with zipfile.ZipFile(src_npz) as src, zipfile.ZipFile(
+        dst_npz, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
+    ) as dst:
+        for name in src.namelist():
+            key = name.removesuffix(".npy")
+            with dst.open(name, "w", force_zip64=True) as out:
+                if key in data:
+                    np.lib.format.write_array(out, data[key], allow_pickle=False)
+                else:
+                    with src.open(name) as inp:
+                        shutil.copyfileobj(inp, out, length=2**20)
     return {
-        "n_episodes": int(len(uniq_eps)),
+        "n_episodes": int(len(uniq)),
         "n_groups": int(len(groups)),
         "n_multi_ep_groups": int(n_mixed_groups),
-        "permuted_keys": ep_scalar_keys + (["reward_terminal"] if "reward" in data else []),
+        "permuted_keys": ["reward_terminal" if k == "reward" else k for k in keys],
+        "changed_scores": changed,
         "out_path": str(dst_npz),
     }
 
@@ -145,11 +136,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not shards:
         raise SystemExit(f"No .npz shards found in {args.shards_dir}")
 
+    # Every actor must supply its own telemetry. Never synthesize zero leakage.
+    telemetry = [json.loads(p.with_suffix(".json").read_text()) for p in shards]
+    if any(t.get("cp_leak") != 0 for t in telemetry):
+        raise ValueError("missing or nonzero actor leak count")
     out_real = Path(args.out_real)
     merge_meta = fc_online_rl.merge_and_validate_npz_shards(
         shards,
         out_real,
-        observed_cp_leak=0,
+        observed_cp_leak=sum(t["cp_leak"] for t in telemetry),
         max_decisions=int(args.max_decisions),
     )
     res: Dict[str, Any] = {"merge_meta": merge_meta, "n_shards": len(shards)}

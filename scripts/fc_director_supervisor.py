@@ -149,6 +149,24 @@ def dispatch_ready_queue_jobs(
                     continue
             changed = False
             for job in jobs:
+                # A cert can exit under set -e before the wave writes its own
+                # sentinel. Record the shell result independently. Never retry
+                # a vanished process or release a dependent on that basis.
+                if job.get("status") == "launched" and job.get("pid"):
+                    result = job.get("queue_rc")
+                    if result and Path(result).is_file():
+                        rc = Path(result).read_text().strip()
+                        job.update(status="completed" if rc == "0" else "failed", exit_code=rc)
+                        changed = True
+                    else:
+                        try:
+                            os.kill(int(job["pid"]), 0)
+                        except ProcessLookupError:
+                            job.update(status="exited_unknown")
+                            changed = True
+                        except (PermissionError, ValueError):
+                            pass
+                    continue
                 if str(job.get("status") or "queued").lower() != "queued":
                     continue
                 jid = str(job.get("id") or "").strip()
@@ -186,9 +204,12 @@ def dispatch_ready_queue_jobs(
                 if spawner is not None:
                     pid = int(spawner(cmd, repo_dir, log_p))
                 else:
+                    result = (log_p.parent / f".queue-{time.time_ns()}.rc").resolve()
+                    job["queue_rc"] = str(result)
                     with log_p.open("a", encoding="utf-8") as out_fh:
                         proc = subprocess.Popen(
-                            ["bash", "-lc", cmd],
+                            ["bash", "-c", 'bash -lc "$1"; rc=$?; echo "$rc" > "$2.tmp"; '
+                             'mv "$2.tmp" "$2"; exit "$rc"', "queue", cmd, str(result)],
                             cwd=str(repo_dir),
                             stdin=subprocess.DEVNULL,
                             stdout=out_fh,
