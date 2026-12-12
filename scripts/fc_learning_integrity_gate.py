@@ -1960,10 +1960,18 @@ def check_sparse_reward_events() -> Dict[str, Any]:
         [0., 1.], [0., 0.], turns, [False, True], gamma=gamma, lam=1., normalize=False)
     if not np.allclose([mc[0], ret[0]], gamma ** 154, rtol=0, atol=1e-6):
         reasons.append("sparse turn discount compressed")
-    for retained in ([10, 20, 180], [20], [174], [10, 174, 180]):
+    for retained, expect_hit in (
+        ([10, 20, 180], False),
+        ([20], False),
+        ([174], True),
+        ([10, 174, 180], True),
+        ([10, 20, 173], True),
+        ([10, 20, 172], False),
+        ([10, 173, 180], False),
+    ):
         diag = {}
         _call_turn_rewards_compat(retained, -0.36, cap_loss_turn=174, reward_v6_event=True, diag_out=diag)
-        if diag.get("cap_loss_on_capture_turn") != (174 in retained):
+        if diag.get("cap_loss_on_capture_turn") != expect_hit:
             reasons.append(f"false capture timing for {retained}")
     snap = fc_eval._row_to_snapshot({"turn": "100", "cities": "3", "improved_plots": "34"})
     gain = worker.compute_r6_milestone_at_turn(100, snap) - worker.compute_r6_milestone_at_turn(

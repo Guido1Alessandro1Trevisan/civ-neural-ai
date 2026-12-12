@@ -1460,10 +1460,12 @@ def compute_causal_deity_v4_turn_rewards(
         if cap_t_int is None:
             diag_out.update({"cap_loss_pen_turn": None, "cap_loss_on_capture_turn": None})
         elif r6_event:
+            _pen_t = int(cap_pen_turn) if cap_pen_turn is not None else int(uniq_t[-1])
+            _elim_next_turn = (_pen_t == int(uniq_t[-1])) and (cap_t_int == int(uniq_t[-1]) + 1)
             diag_out.update(
                 {
-                    "cap_loss_pen_turn": int(cap_pen_turn) if cap_pen_turn is not None else int(uniq_t[-1]),
-                    "cap_loss_on_capture_turn": cap_pen_turn == cap_t_int,
+                    "cap_loss_pen_turn": _pen_t,
+                    "cap_loss_on_capture_turn": bool((_pen_t == cap_t_int) or _elim_next_turn),
                 }
             )
         else:

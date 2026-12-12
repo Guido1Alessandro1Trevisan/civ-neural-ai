@@ -1979,3 +1979,19 @@ def test_sparse_event_mutations_rejected(monkeypatch, fault):
         monkeypatch.setattr(worker, "compute_deity_v4_monotone_episode_reward",
                             lambda g: orig(g) - (0.08 if g["cap_loss_turn"] > 150 else 0.))
     assert not gate.check_sparse_reward_events()["ok"]
+
+
+def test_bug101_elimination_next_turn_cap_loss_timing():
+    """Bug #101: AI elimination on cap_loss_turn = last_decision_turn + 1 is exact; larger/mid-game gaps fail."""
+    cases = [
+        ([10, 20, 173], 174, True),
+        ([10, 20, 172], 174, False),
+        ([10, 173, 180], 174, False),
+        ([10, 174, 180], 174, True),
+    ]
+    for turns, cap_t, expected in cases:
+        diag = {}
+        worker.compute_causal_deity_v4_turn_rewards(
+            turns, -0.36, cap_loss_turn=cap_t, reward_v6_event=True, diag_out=diag
+        )
+        assert diag["cap_loss_on_capture_turn"] is expected, (turns, cap_t, diag)
