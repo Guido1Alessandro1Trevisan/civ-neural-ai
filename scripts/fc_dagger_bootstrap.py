@@ -575,6 +575,24 @@ def _matched_batches(data, batch_size, steps, rng):
     return result
 
 
+def unit_order_margin_loss(logits, reference, mask, sub_ids):
+    """Preserve the parent's legal unit-order winner on deferred states.
+
+    KL can stay small when two nearly tied legal orders swap ranks. Protect at
+    most 0.25 logits of the original gap, without sharpening the parent.
+    """
+    import torch
+
+    ref = reference.detach().masked_fill(~mask, -torch.inf)
+    top, indices = ref.topk(2, dim=1)
+    winner = indices[:, :1]
+    eligible = (sub_ids == 11) & (mask.sum(1) >= 2)
+    gap = torch.where(eligible, top[:, 0] - top[:, 1], 0.0).clamp(max=0.25)
+    rival = logits.masked_fill(~mask, -torch.inf).scatter(1, winner, -torch.inf).amax(1)
+    margin = logits.gather(1, winner).squeeze(1) - rival
+    return torch.where(eligible, (gap - margin).relu(), 0.0).sum() / eligible.sum().clamp_min(1)
+
+
 def run_train_l4(args: argparse.Namespace) -> None:
     """Train composite BC / DAgger student on GPU (Spot L4 `civ5-rl-gpu-v2`) with balanced macro CE + deferral KL."""
     import torch
@@ -723,6 +741,11 @@ def run_train_l4(args: argparse.Namespace) -> None:
     max_steps = int(args.max_steps)
     warmup_steps = max(0, int(args.warmup_steps))
     preserve_coef = float(args.preserve_coef)
+    unit_margin_coef = float(getattr(args, "unit_margin_coef", 0.0))
+    if not math.isfinite(unit_margin_coef) or unit_margin_coef < 0 or (
+        unit_margin_coef and (preserve_coef <= 0 or not len(df_tr["sub_id"]))
+    ):
+        raise ValueError("Unit margin requires a nonnegative coefficient and active deferral training")
     sub3_df_w = float(args.sub3_defer_kl_coef)
     sub12_kl_w = float(args.sub12_kl_coef)
 
@@ -787,6 +810,8 @@ def run_train_l4(args: argparse.Namespace) -> None:
                 w_p = torch.where(sid_p == 3, torch.full_like(w_p, sub3_df_w), w_p)
                 loss_kl = (kl_row * w_p).sum() / w_p.sum().clamp(min=1.0)
                 loss = loss + preserve_coef * loss_kl
+                if unit_margin_coef:
+                    loss = loss + unit_margin_coef * unit_order_margin_loss(logits_p, logits_ref_p, cm_p, sid_p)
                 kl_val = float(loss_kl.item())
                 last_kl = kl_val
 
@@ -842,6 +867,7 @@ def run_train_l4(args: argparse.Namespace) -> None:
         "steps": global_step,
         "lr": float(args.lr),
         "preserve_coef": preserve_coef,
+        "unit_margin_coef": unit_margin_coef,
         "sub3_defer_kl_coef": sub3_df_w,
         "sub12_kl_coef": sub12_kl_w,
         "last_preserve_kl": round(last_kl, 5),
@@ -1215,6 +1241,7 @@ def run_orchestrate_train(args: argparse.Namespace) -> None:
                         f"--out-cvfc {out_rem} --max-steps {int(j['max_steps'])} --batch-size {int(j.get('batch_size', 256))} "
                         f"--lr {float(j.get('lr', 3e-5)):g} --warmup-steps {int(j.get('warmup_steps', 100))} "
                         f"--preserve-coef {float(j.get('preserve_coef', 0.5)):g} "
+                        f"--unit-margin-coef {float(j.get('unit_margin_coef', 0.0)):g} "
                         f"--sub3-defer-kl-coef {float(j.get('sub3_defer_kl_coef', 3.0)):g} "
                         f"--sub12-kl-coef {float(j.get('sub12_kl_coef', 2.0)):g} "
                         f"--sub-balance-max-weight {float(j.get('sub_balance_max_weight', 8.0)):g} "
@@ -1292,6 +1319,8 @@ def main() -> int:
     ap.add_argument("--warmup-steps", type=int, default=100)
     ap.add_argument("--preserve-coef", type=float, default=0.50)
     ap.add_argument("--sub3-defer-kl-coef", type=float, default=3.0)
+    ap.add_argument("--unit-margin-coef", type=float, default=0.0,
+                    help="Additional margin penalty on deferred legal unit orders")
     ap.add_argument("--sub12-kl-coef", type=float, default=2.0)
     ap.add_argument("--sub-balance-max-weight", type=float, default=8.0)
     ap.add_argument("--matched-train-rows", action="store_true",

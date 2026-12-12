@@ -236,3 +236,21 @@ def test_matched_training_excludes_validation_and_carries_rare_bucket_tails():
     train["world_len"][0] = 72
     with pytest.raises(ValueError, match="Unsupported"):
         dag._matched_batches(train, 4, 8, np.random.default_rng(42))
+
+
+def test_unit_margin_uses_only_legal_deferred_unit_orders():
+    import torch
+
+    # First two rows have gaps 0.125 and 1. Ignore an illegal high logit,
+    # a diplomacy reversal and a singleton. A different rival can overtake.
+    ref = torch.tensor([[0.125, 0, 9], [0, 1, -1], [1, 0, 0], [1, 0, 0]], requires_grad=True)
+    mask = torch.tensor([[1, 1, 0], [1, 1, 1], [1, 1, 1], [1, 0, 0]], dtype=torch.bool)
+    sid = torch.tensor([11, 11, 12, 11])
+    scores = torch.tensor([[0., 1, 99], [0, 1, 2], [0, 9, 0], [1, 2, 3]], requires_grad=True)
+    loss = dag.unit_order_margin_loss(scores, ref, mask, sid)
+    assert loss.item() == pytest.approx((1.125 + 1.25) / 2)
+    loss.backward()
+    assert ref.grad is None
+    assert scores.grad.tolist() == [[-0.5, 0.5, 0], [0, -0.5, 0.5], [0]*3, [0]*3]
+    assert dag.unit_order_margin_loss(ref, ref, mask, sid).item() == 0
+    assert dag.unit_order_margin_loss(scores, ref, mask, sid * 0).item() == 0
