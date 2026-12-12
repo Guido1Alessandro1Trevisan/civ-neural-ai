@@ -28,6 +28,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -243,12 +244,10 @@ def scan_online_rl_waves(
     stale_sec: float = 2700.0,
     max_finished_age_hours: float = 24.0,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Return `(active_waves, finished_waves)` from `runs/online_rl/*/manifest.json`."""
+    """Report manifest waves and live fleet owners, including detached experiments."""
     active: List[Dict[str, Any]] = []
     finished: List[Dict[str, Any]] = []
     rl_root = runs_dir / "online_rl"
-    if not rl_root.is_dir():
-        return active, finished
     claims = list_active_claims(runs_dir / "claims", now_ts=now_ts, purge_expired=False)
     active_claim_text = " ".join(
         f"{c.get('owner', '')} {c.get('note', '')}" for c in claims.values() if isinstance(c, Mapping)
@@ -288,6 +287,13 @@ def scan_online_rl_waves(
             or (status == "running" and not has_claim and (now_ts - mtime) > stale_sec)
         ) and (now_ts - mtime) <= (max_finished_age_hours * 3600.0):
             finished.append(rec)
+    # ES, fleet evaluations and standalone learners can hold many VM leases
+    # without ever writing a manifest. Expiry alone says nothing about success.
+    represented = {name for w in active for name in (w["lineage_id"], f"online_rl:{w['lineage_id']}")}
+    owners = Counter(str(c.get("owner") or resource) for resource, c in claims.items())
+    for owner, count in sorted(owners.items()):
+        if owner not in represented:
+            active.append({"lineage_id": owner, "status": "claimed", "claim_count": count})
     return active, finished
 
 

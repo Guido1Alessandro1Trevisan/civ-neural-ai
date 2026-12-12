@@ -25,6 +25,35 @@ def _make_cfg(tmp_path: Path, **kw) -> sup.DirectorConfig:
     return sup.DirectorConfig(repo_dir=tmp_path, runs_dir=runs, **kw)
 
 
+def test_detached_fleet_claims_prevent_false_idle_dispatch(tmp_path: Path) -> None:
+    import os
+    from fc_lab_coord import claim_resource
+
+    cfg = _make_cfg(tmp_path)
+    now = 1_765_600_000.0
+    cfg.state_path.write_text(json.dumps({"last_audit_ts": now}))
+    claims = cfg.runs_dir / "claims"
+    es = f"fc_es_policy_opt:arb1018_g03:{os.getpid()}"
+    for name, owner in (("cpu1", es), ("cpu2", es), ("gpu", "online_rl:hbrl_real")):
+        assert claim_resource(claims, name, owner, pid=os.getpid(), now_ts=now, ttl_sec=90,
+                              budget_halt_path=cfg.budget_halt_lock_path)
+    active, done = sup.scan_online_rl_waves(cfg.runs_dir, now_ts=now)
+    assert {a["lineage_id"]: a["claim_count"] for a in active} == {es: 2, "online_rl:hbrl_real": 1}
+    assert not done
+    result = sup.run_cycle(cfg, now_ts=now, provider_runner=lambda *_: (True, "unexpected"))
+    assert not result["dispatched"] and not result["reasons"]
+
+    # The GPU lineage now has a manifest. Count it once and still report ES.
+    mp = cfg.runs_dir / "online_rl" / "hbrl_real" / "manifest.json"
+    mp.parent.mkdir(parents=True)
+    mp.write_text(json.dumps({"status": "running"}))
+    active, _ = sup.scan_online_rl_waves(cfg.runs_dir, now_ts=now)
+    assert sorted(w["lineage_id"] for w in active) == [es, "hbrl_real"]
+    mp.unlink()
+    assert sup.scan_online_rl_waves(cfg.runs_dir, now_ts=now + 91) == ([], [])
+    assert len(list(claims.glob("*.json"))) == 3  # Read-only, including expired leases.
+
+
 def test_exclusive_lock_prevents_duplicate_directors(tmp_path: Path) -> None:
     cfg = _make_cfg(tmp_path)
     assert cfg.lock_path is not None
