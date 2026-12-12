@@ -48,6 +48,7 @@ verify: zero-torch-check hypotheses-check
 		tests/test_run_manifest.py \
 		tests/test_eval_speedups.py \
 		tests/test_fc_online_rl.py \
+		tests/test_fc_arbitration.py \
 		tests/test_async_streaming_actors.py \
 		tests/test_arch_factorial_2x2.py \
 		tests/test_fc_subsystem_invariants.py \

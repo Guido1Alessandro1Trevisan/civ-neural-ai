@@ -283,6 +283,14 @@ def check_varlen_fct1_space_signal() -> Dict[str, Any]:
         tmp = Path(tmpdir)
         for l_world in ACTIVE_WORLD_BUCKETS:
             payload, expected_high_ptrs = build_golden_space_funnel_fct1_bytes(l_world, is_varlen=True)
+            # Losing even one frame must not promote the surviving prefix to a terminal episode.
+            damaged = tmp / "damaged.fct1"
+            for cut in (1, bm._OUTCOME.size + 4, bm._OUTCOME.size + 5):
+                damaged.write_bytes(payload[:-cut])
+                if worker.parse_fct1_with_returns(
+                    damaged, {290: 1.0}, seed=1, rng=np.random.default_rng(0), require_outcome=True
+                ):
+                    reasons.append(f"L{l_world}: accepted truncated FCT1 (-{cut} bytes)")
             raw_path = tmp / f"golden_L{l_world}.fct1"
             gz_path = tmp / f"golden_L{l_world}.fct1.gz"
             raw_path.write_bytes(payload)

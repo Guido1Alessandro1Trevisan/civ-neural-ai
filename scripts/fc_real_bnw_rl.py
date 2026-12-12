@@ -349,6 +349,20 @@ def normalize_training_advantages(train_idx: Any, raw_adv: Any, ret: Any, diff_i
     return raw_adv.new_zeros(raw_adv.shape).index_copy_(0, train_idx, train_adv), stats
 
 
+def normalize_training_plan_advantages(raw, revisions, train_idx):
+    """Keep held-out PLAN revisions out of the training mean, scale and loss."""
+    import torch
+
+    mask = torch.zeros_like(revisions, dtype=torch.bool)
+    mask[train_idx] = revisions[train_idx].bool()
+    out = torch.zeros_like(raw)
+    values = raw[mask]
+    if values.numel() >= 2:
+        values = (values - values.mean()) / (values.std(unbiased=False) + 1e-6)
+    out[mask] = values.clamp(-4.0, 4.0)
+    return out, mask
+
+
 def compute_normalized_advantages(
     raw_adv: Any,
     ret: Any,
@@ -370,7 +384,7 @@ def compute_normalized_advantages(
     - Weights `diff_adv` mean & std by `1.0 / decisions_in_turn` (per `(episode_id, turn)`)
       when turn metadata or `turn_weights_t` is provided so 25-unit war turns do not dominate
       1-decision founding/tech turns.
-    - Single-episode and partial-replicate (`n_eps_g < min_group_episodes`, default `3`)
+    - Single-episode and partial-replicate (`n_eps_g < min_group_episodes`, default `4`)
       `(diff_id, seed)` groups fall back cleanly to per-difficulty `diff_adv` to avoid
       streaming partial-group bias.
     - Complete CRN groups (`n_eps_g >= min_group_episodes` and `cnt_g >= min_group_decisions`)
@@ -2105,6 +2119,7 @@ def parse_fct1_with_returns(
     unit_order_keep_prob: float = 0.25,
     micro_keep_prob: float = 0.10,
     rng: np.random.Generator,
+    require_outcome: bool = False,
     turn_rewards: Optional[Mapping[int, float]] = None,
     episode_id: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
@@ -2132,12 +2147,13 @@ def parse_fct1_with_returns(
     worlds: Dict[int, Dict[str, Any]] = {}
     records: List[Dict[str, Any]] = []
 
+    outcome_end = None
     while pos + 4 <= n_bytes:
         (ftype,) = bm._FTYPE.unpack_from(mv, pos)
         pos += 4
         if ftype == bm.FCT1_FRAME_WORLD:
             if pos + bm._WMETA.size > n_bytes:
-                break
+                return []  # Reject the whole episode on an incomplete or unknown frame.
             w_epoch, turn, seat, map_w, map_h, wrap_x, _na, has_mp, l_world_byte = bm._WMETA.unpack_from(mv, pos)
             pos += bm._WMETA.size
             l_w = int(l_world_byte) if (is_varlen and int(l_world_byte) in VALID_WORLD_BUCKETS) else bm.L_WORLD
@@ -2145,13 +2161,13 @@ def parse_fct1_with_returns(
             rel_packed_bytes = (l_w * l_w + 3) // 4
             world_fixed_tail = l_w + l_w + hex_qr_bytes + rel_packed_bytes
             if pos + world_fixed_tail > n_bytes:
-                break
+                return []  # Reject the whole episode on an incomplete or unknown frame.
             mask_u8 = np.frombuffer(mv, dtype=np.uint8, count=l_w, offset=pos + l_w)
             n_active = int(np.count_nonzero(mask_u8))
             feat_bytes = n_active * bm.D_WORLD_IN * f_sz
             extra = mem_plan_bytes if has_mp != 0 else 0
             if pos + world_fixed_tail + feat_bytes + extra > n_bytes:
-                break
+                return []  # Reject the whole episode on an incomplete or unknown frame.
             if int(seat) != 0:
                 pos += world_fixed_tail + feat_bytes + extra
                 continue
@@ -2194,7 +2210,7 @@ def parse_fct1_with_returns(
             worlds[int(w_epoch)] = w_entry
         elif ftype == bm.FCT1_FRAME_DECISION:
             if pos + bm._DMETA.size + act_feat_bytes > n_bytes:
-                break
+                return []  # Reject the whole episode on an incomplete or unknown frame.
             (
                 turn, seat, sub_id, _is_t, _orig, num_cands, w_epoch,
                 act_q, act_r, chosen_idx, _res, log_prob, _ve,
@@ -2203,7 +2219,7 @@ def parse_fct1_with_returns(
             k = int(num_cands)
             cands_bytes = k * (1 + ptr_sz + 4 + bm.D_CAND_IN * f_sz)
             if pos + act_feat_bytes + cands_bytes > n_bytes:
-                break
+                return []  # Reject the whole episode on an incomplete or unknown frame.
             if int(seat) != 0 or k < 2 or k > bm.MAX_CANDS or chosen_idx < 0 or chosen_idx >= k:
                 pos += act_feat_bytes + cands_bytes
                 continue
@@ -2263,8 +2279,11 @@ def parse_fct1_with_returns(
             )
         elif ftype == bm.FCT1_FRAME_OUTCOME:
             pos += bm._OUTCOME.size
+            outcome_end = pos
         else:
-            break
+            return []  # Reject the whole episode on an incomplete or unknown frame.
+    if pos != n_bytes or (require_outcome and outcome_end != n_bytes):
+        return []
     if turn_rewards is not None and records:
         assign_turn_rewards_to_decisions(
             records,
@@ -2655,7 +2674,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
         did = DIFF_TO_ID.get(diff, 0)
         ep_id = (did * 100_000_000 + s_num) * 1000 + rep_num
         recs = parse_fct1_with_returns(
-            f, G_by_turn, seed=s_num,
+            f, G_by_turn, seed=s_num, require_outcome=True,
             unit_order_keep_prob=args.unit_keep_prob,
             micro_keep_prob=args.micro_keep_prob,
             rng=rng,
@@ -5774,16 +5793,10 @@ def cmd_train(args: argparse.Namespace) -> int:
                 gamma=gamma_turn_eff,
                 lam_opt=plan_smdp_lambda,
             )
-            plan_rev_mask = rev_m.to(device=dev, dtype=torch.bool)
+            plan_opt_adv, plan_rev_mask = normalize_training_plan_advantages(
+                raw_opt_adv, rev_m.to(device=dev), train_idx_t,
+            )
             n_rev = int(plan_rev_mask.sum().item())
-            plan_opt_adv = torch.zeros_like(raw_opt_adv)
-            if n_rev >= 2:
-                a_rev = raw_opt_adv[plan_rev_mask]
-                plan_opt_adv[plan_rev_mask] = (
-                    (a_rev - a_rev.mean()) / (a_rev.std(unbiased=False) + 1e-6)
-                ).clamp(-4.0, 4.0)
-            elif n_rev == 1:
-                plan_opt_adv[plan_rev_mask] = raw_opt_adv[plan_rev_mask].clamp(-4.0, 4.0)
             plan_smdp_stats = {
                 "n_revisions": n_rev,
                 "rev_frac": round(float(n_rev) / float(max(1, N)), 5),

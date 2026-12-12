@@ -1684,6 +1684,7 @@ def parse_fct1_with_returns(
     unit_order_keep_prob: float = 0.25,
     micro_keep_prob: float = 0.10,
     rng: np.random.Generator,
+    require_outcome: bool = False,
     siege_keep_all: Optional[bool] = None,
     retention_stats: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
@@ -1758,12 +1759,13 @@ def parse_fct1_with_returns(
     records: List[Dict[str, Any]] = []
     seen_turn_anchors: set[int] = set()
 
+    outcome_end = None
     while pos + 4 <= n_bytes:
         (ftype,) = bm._FTYPE.unpack_from(mv, pos)
         pos += 4
         if ftype == bm.FCT1_FRAME_WORLD:
             if pos + bm._WMETA.size > n_bytes:
-                break
+                return []  # Reject the whole episode on an incomplete or unknown frame.
             w_epoch, turn, seat, map_w, map_h, wrap_x, _na, has_mp, l_world_byte = bm._WMETA.unpack_from(mv, pos)
             pos += bm._WMETA.size
             l_w = int(l_world_byte) if (is_varlen and int(l_world_byte) in VALID_WORLD_BUCKETS) else bm.L_WORLD
@@ -1771,13 +1773,13 @@ def parse_fct1_with_returns(
             rel_packed_bytes = (l_w * l_w + 3) // 4
             world_fixed_tail = l_w + l_w + hex_qr_bytes + rel_packed_bytes
             if pos + world_fixed_tail > n_bytes:
-                break
+                return []  # Reject the whole episode on an incomplete or unknown frame.
             mask_u8 = np.frombuffer(mv, dtype=np.uint8, count=l_w, offset=pos + l_w)
             n_active = int(np.count_nonzero(mask_u8))
             feat_bytes = n_active * bm.D_WORLD_IN * f_sz
             extra = mem_plan_bytes if has_mp != 0 else 0
             if pos + world_fixed_tail + feat_bytes + extra > n_bytes:
-                break
+                return []  # Reject the whole episode on an incomplete or unknown frame.
             if int(seat) != 0:
                 pos += world_fixed_tail + feat_bytes + extra
                 continue
@@ -1820,7 +1822,7 @@ def parse_fct1_with_returns(
             worlds[int(w_epoch)] = w_entry
         elif ftype == bm.FCT1_FRAME_DECISION:
             if pos + bm._DMETA.size + act_feat_bytes > n_bytes:
-                break
+                return []  # Reject the whole episode on an incomplete or unknown frame.
             (
                 turn, seat, sub_id, _is_t, _orig, num_cands, w_epoch,
                 act_q, act_r, chosen_idx, _res, log_prob, _ve,
@@ -1829,7 +1831,7 @@ def parse_fct1_with_returns(
             k = int(num_cands)
             cands_bytes = k * (1 + ptr_sz + 4 + bm.D_CAND_IN * f_sz)
             if pos + act_feat_bytes + cands_bytes > n_bytes:
-                break
+                return []  # Reject the whole episode on an incomplete or unknown frame.
             if int(seat) != 0 or k < 2 or k > bm.MAX_CANDS or chosen_idx < 0 or chosen_idx >= k:
                 pos += act_feat_bytes + cands_bytes
                 continue
@@ -1904,8 +1906,11 @@ def parse_fct1_with_returns(
             )
         elif ftype == bm.FCT1_FRAME_OUTCOME:
             pos += bm._OUTCOME.size
+            outcome_end = pos
         else:
-            break
+            return []  # Reject the whole episode on an incomplete or unknown frame.
+    if pos != n_bytes or (require_outcome and outcome_end != n_bytes):
+        return []
     _emit_retention_stats()
     return records
 
@@ -2792,6 +2797,7 @@ def run_one_game_job(
                 rng=rng,
                 siege_keep_all=eff_siege_keep,
                 retention_stats=retention_stats,
+                require_outcome=True,
             )
             if recs:
                 rec_turns = [int(r["turn"]) for r in recs]
@@ -3717,7 +3723,8 @@ def run_streaming_actor(
 
         pack_meta: Dict[str, Any] = {"n_samples": 0, "size_mb": 0.0, "max_world_len": bm.L_WORLD}
         npz_path_str = ""
-        if b_recs:
+        # A contaminated bucket is evidence only. Never let NPZ packing delay its marker.
+        if b_recs and not b_cp_leak:
             # Atomic commit step 1: write .npz via tmp + os.replace BEFORE .json marker
             try:
                 pack_meta = pack_31key_batch_npz(b_recs, npz_path, max_cands=64)
@@ -3868,6 +3875,8 @@ def run_streaming_actor(
         try:
             _write_json_atomic(json_path, chunk_meta)
         except OSError as exc:
+            if b_cp_leak:
+                raise RuntimeError(f"FATAL_CP_LEAK_DETECTED: cp_leak={b_cp_leak} marker={json_path}") from exc
             flush_os_errors += 1
             print(
                 f"[fc_online_actor_worker] WARN: OSError writing {json_path.name} "
@@ -4043,6 +4052,8 @@ def run_streaming_actor(
                     b["recs"].extend(recs)
                     b["decisions"] += len(recs)
                     completed_games += 1
+                    if int(res.get("cp_leak", 0) or 0) > 0:
+                        _flush_bucket(p_iter)
 
                 now_after = time.monotonic()
                 to_flush = [
@@ -4279,7 +4290,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             for job in jobs
         ]
         for fut in concurrent.futures.as_completed(futs):
-            results.append(fut.result())
+            result = fut.result()
+            if int(result.get("cp_leak", 0) or 0) > 0:
+                print(json.dumps({"cp_leak": int(result["cp_leak"]), "seed": result.get("seed")}), flush=True)
+                return 2
+            results.append(result)
 
     all_recs: List[Dict[str, Any]] = []
     sample_saved = ""

@@ -794,6 +794,13 @@ def _scp_from(
     subprocess.run(cmd, check=True, timeout=timeout)
 
 
+def _remote_weight_names(checkpoint: str, champion: Optional[str]) -> Tuple[str, Optional[str]]:
+    # Preserve basenames used by single-arm collectors and other fleet clients.
+    if checkpoint == champion:
+        return "challenger.cvfc", "champion.cvfc"
+    return checkpoint, champion
+
+
 def _start_and_prepare_vm(
     name: str,
     zone: str,
@@ -983,10 +990,18 @@ def _start_and_prepare_vm(
         timeout=SCP_TIMEOUT_SEC,
     )
 
-    weights = [checkpoint]
-    if champion is not None:
-        weights.append(champion)
-    _scp_to(weights, ip, f"{remote_root}/weights/", timeout=SCP_TIMEOUT_SEC)
+    # Different lineages commonly export the same basename, e.g. pi_0004.cvfc.
+    names = _remote_weight_names(checkpoint.name, champion.name if champion else None)
+    for weight_name, local in zip(names, (checkpoint, champion)):
+        if local is None:
+            continue
+        remote = f"{remote_root}/weights/{weight_name}"
+        _scp_to([local], ip, remote, timeout=SCP_TIMEOUT_SEC)
+        digest = fc_eval.sha256_file(local)
+        subprocess.run(
+            [*_ssh_base(ip), f'test "$(sha256sum {shlex.quote(remote)} | cut -d " " -f1)" = {digest}'],
+            check=True, timeout=SSH_PREP_TIMEOUT_SEC,
+        )
     print(f"[fleet] {name} ({zone}, {ip}, {machine_type or 'unknown'}) ready in {time.monotonic() - t0:.1f}s", flush=True)
     return {
         "name": name,
@@ -1516,6 +1531,7 @@ def _run_shard(
 ) -> Path:
     ip = vm["ip"]
     rr = vm["remote_root"]
+    checkpoint_name, champion_name = _remote_weight_names(checkpoint_name, champion_name)
     eff_binary = vm.get("binary") or args.binary
     eff_workers = compute_vm_workers(
         args.workers_per_vm,

@@ -68,6 +68,7 @@ import tempfile
 import threading
 import time
 import zipfile
+import zlib
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -1595,8 +1596,8 @@ def merge_and_validate_npz_shards(
                 if keep_n > 0:
                     retained_spans.append((p, [(0, keep_n)], keep_n, shard_n, l_s, hdrs))
                     accum_rows += keep_n
-                remaining = 0
-                break
+                remaining -= keep_n
+                # A subsequent shard may have a complete episode small enough to fit.
 
         n_total = sum(item[2] for item in retained_spans)
         target_l = max((item[4] for item in retained_spans), default=0)
@@ -1718,6 +1719,7 @@ def merge_and_validate_npz_shards(
         "path": str(out_p),
         "n_shards": len(shard_paths),
         "n_retained_shards": len(retained_spans),
+        "retained_rows_by_shard": {str(row[0]): row[2] for row in retained_spans},
         "n_samples": n_total,
         "n_keys": len(keys),
         "n_episodes": n_episodes,
@@ -1849,8 +1851,8 @@ def is_valid_npz_file(path: Union[str, Path]) -> bool:
         if not p.is_file() or p.stat().st_size <= 0:
             return False
         with zipfile.ZipFile(p, "r") as zf:
-            return len(zf.namelist()) > 0
-    except (OSError, zipfile.BadZipFile):
+            return bool(zf.namelist()) and zf.testzip() is None
+    except (OSError, EOFError, RuntimeError, zipfile.BadZipFile, zlib.error):
         return False
 
 
@@ -5998,6 +6000,7 @@ class OnlineRLLineage:
         self._last_push_errors: Dict[str, str] = {}
         self._known_policy_shas: set[str] = set()
         self._batch_accum: Dict[int, Dict[str, Any]] = {}
+        self._short_stream_merge: Optional[Tuple[int, int]] = None
         self.consumed_chunks_path: Path = self.work_dir / "consumed_chunks.json"
         self._consumed_chunks: Dict[str, Dict[str, Any]] = self._load_consumed_chunks()
 
@@ -8107,6 +8110,8 @@ class OnlineRLLineage:
         )
 
         def _staged_ready_for_merge(now_ts: float) -> bool:
+            if self._short_stream_merge == (iteration, accumulated_decisions):
+                return False
             return is_staged_stream_ready_for_merge(
                 now_ts=now_ts,
                 accumulated_decisions=accumulated_decisions,
@@ -8386,12 +8391,16 @@ class OnlineRLLineage:
             entry_scen_fn=_entry_scenario_decisions,
             min_prince_row_share=min_prince_row_share,
         )
+        # On a retry include additional staged chunks so a short complete episode can fit.
+        if self._short_stream_merge and self._short_stream_merge[0] == iteration:
+            selected_entries.extend(excess_entries)
+            excess_entries = []
         selected_decisions = sum(int(e["decisions"]) for e in selected_entries)
 
         selected_chunks = [e["meta"] for e in selected_entries]
         selected_npz_paths = [Path(e["npz_path"]) for e in selected_entries if Path(e["npz_path"]).is_file()]
-        selected_json_paths = [Path(e["json_path"]) for e in selected_entries]
-        selected_chunk_ids = [str(e["chunk_id"]) for e in selected_entries]
+        if len(selected_npz_paths) != len(selected_entries):
+            raise RuntimeError("Selected streaming shard disappeared before merge")
 
         # Fail closed: verify uniform engine_sha256 across all selected chunks
         chunk_shas: Dict[str, str] = {}
@@ -8431,8 +8440,26 @@ class OnlineRLLineage:
                 max_scenario_row_share=max_scenario_row_share,
                 merge_lock_path=self.config.claims_dir / "npz_merge.lock",
             )
-            cleanup_merged_controller_shards(merged_path, selected_npz_paths)
-            for jp in selected_json_paths:
+            total_decisions = int(merge_meta["n_samples"])
+            if total_decisions < poll_target_decisions:
+                self._short_stream_merge = (iteration, accumulated_decisions)
+                return OnlineTelemetry(
+                    decisions=total_decisions, games_completed=0,
+                    extra={"actor_mode": "stream", "chunks_buffered": len(staged_entries),
+                           "merge_meta": merge_meta, "staging_backpressure": staging_backpressure_summary},
+                )
+            self._short_stream_merge = None
+            # Entirely unused shards can safely carry over. Never replay a partially used shard.
+            counts = merge_meta["retained_rows_by_shard"]
+            if sum(counts.values()) != total_decisions:
+                raise RuntimeError("Retained shard counts do not match merged row count")
+            excess_entries.extend(e for e in selected_entries if str(e["npz_path"]) not in counts)
+            selected_entries = [e for e in selected_entries if str(e["npz_path"]) in counts]
+            selected_chunks = [e["meta"] for e in selected_entries]
+            selected_chunk_ids = [str(e["chunk_id"]) for e in selected_entries]
+            cleanup_merged_controller_shards(merged_path, list(counts))
+            for entry in selected_entries:
+                jp = Path(entry["json_path"])
                 try:
                     if jp.exists():
                         jp.unlink()
@@ -8440,8 +8467,6 @@ class OnlineRLLineage:
                     pass
             self._mark_chunks_consumed(selected_chunk_ids, iteration=iteration, reason="merged")
             local_merged_batch = str(merged_path)
-            if merge_meta.get("decisions_capped_from") is not None or total_decisions <= 0:
-                total_decisions = int(merge_meta["n_samples"])
 
         def _weighted_mean(keys_in_order: Sequence[str], default: Optional[float] = None) -> Optional[float]:
             num = 0.0
@@ -8495,20 +8520,25 @@ class OnlineRLLineage:
             return total
 
         total_games = sum(int(c.get("games_completed", c.get("games", 0)) or 0) for c in selected_chunks)
-        policy_iters_seen = sorted({int(c.get("policy_iter", ref_policy_iter) or 0) for c in selected_chunks})
-        max_lag_obs = max(0, ref_policy_iter - min(policy_iters_seen)) if policy_iters_seen else 0
+        retained = (merge_meta or {}).get("retained_rows_by_shard", {})
         policy_iter_hist: Dict[str, int] = {}
         lag_dec_sum = 0.0
         lag_dec_tot = 0
         for entry in selected_entries:
             cm = entry["meta"]
             p_it = int(cm.get("policy_iter", ref_policy_iter) or 0)
-            dec_n = max(0, int(entry.get("decisions", cm.get("decisions", 0)) or 0))
+            dec_n = retained[str(entry["npz_path"])]
+            if not dec_n:
+                continue
             p_key = str(p_it)
             policy_iter_hist[p_key] = policy_iter_hist.get(p_key, 0) + dec_n
             lag_val = max(0, ref_policy_iter - p_it)
             lag_dec_sum += float(lag_val) * float(dec_n)
             lag_dec_tot += dec_n
+        if lag_dec_tot != total_decisions:
+            raise RuntimeError("Policy iteration histogram does not match merged row count")
+        policy_iters_seen = sorted(map(int, policy_iter_hist))
+        max_lag_obs = max(0, ref_policy_iter - min(policy_iters_seen)) if policy_iters_seen else 0
         mean_policy_lag = (lag_dec_sum / float(lag_dec_tot)) if lag_dec_tot > 0 else 0.0
         stream_freshness = {
             "ref_policy_iter": int(ref_policy_iter),
@@ -8698,6 +8728,19 @@ class OnlineRLLineage:
         vgs_pull_lock = threading.Lock()
         vgs_pulled = {"path": str(accum.get("vgs_sample") or "")}
 
+        def _actor_report(output: Union[str, bytes, None], vm_name: str) -> Dict[str, Any]:
+            # TimeoutExpired can carry flushed actor telemetry as bytes even with text=True.
+            if isinstance(output, bytes):
+                output = output.decode(errors="replace")
+            report = _parse_last_json_object(output or "")
+            leak = int(report.get("cp_leak", 0) or 0)
+            if leak > 0:
+                self._raise_fatal_cp_leak(
+                    cp_leak=leak, source="batch_worker", iteration=iteration,
+                    chunk_meta=report, vm_name=vm_name,
+                )
+            return report
+
         def _collect_one_vm(vm_idx: int, vm_name: str, info: Mapping[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[Path], Optional[str]]:
             ip = str(info.get("ip", "")).strip()
             worker_cap = int(info.get("worker_cap", 48))
@@ -8741,14 +8784,15 @@ class OnlineRLLineage:
                     text=True,
                     timeout=SSH_COLLECT_TIMEOUT_SEC,
                 )
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as exc:
+                _actor_report(exc.stdout, vm_name)
                 return None, None, f"{vm_name}:ssh_collect_timeout({SSH_COLLECT_TIMEOUT_SEC:.0f}s)"
             except Exception as exc:
                 return None, None, f"{vm_name}:{type(exc).__name__}:{exc}"
+            parsed = _actor_report(proc.stdout, vm_name)
             if proc.returncode != 0:
                 err_tail = (proc.stderr or proc.stdout or "").strip()[:200]
                 return None, None, f"{vm_name}:rc={proc.returncode}:{err_tail}"
-            parsed = _parse_last_json_object(proc.stdout)
             if not parsed:
                 return None, None, f"{vm_name}:empty_or_non_json_telemetry"
             parsed.setdefault("vm_name", vm_name)
@@ -8936,10 +8980,17 @@ class OnlineRLLineage:
                 total += int(val or 0)
             return total
 
+        def _batch_wr(group: str) -> Optional[float]:
+            n = _pool_batch_count((f"{group}_n",))
+            wins = _pool_batch_count((f"{group}_wins",))
+            if n is not None and wins is not None:
+                return wins / n if n else None
+            return _weighted_mean(f"{group}_wr")
+
         dow_mean = _weighted_mean("dow_rate", 0.0)
         val_kl_mean = _weighted_mean("val_max_sub_kl", 0.0)
         batch_prince_arch_n = _pool_batch_count(("prince_archipelago_n",))
-        batch_prince_arch_wr = _weighted_mean("prince_archipelago_wr") if (batch_prince_arch_n or 0) > 0 else None
+        batch_prince_arch_wr = _batch_wr("prince_archipelago") if (batch_prince_arch_n or 0) > 0 else None
         batch_target_prince_share = float((mix.difficulty_weights or {}).get("prince", 0.0) or 0.0)
         batch_require_prince_arch = bool(
             (batch_prince_arch_n is not None)
@@ -8949,7 +9000,7 @@ class OnlineRLLineage:
             prince_arch_n=batch_prince_arch_n,
             prince_arch_wr=batch_prince_arch_wr,
             all_arch_n=_pool_batch_count(("archipelago_n", "archipelago_games")),
-            all_arch_wr=_weighted_mean("archipelago_wr"),
+            all_arch_wr=_batch_wr("archipelago"),
             require_prince_only=batch_require_prince_arch,
         )
         batch_signal_health = _pool_signal_health_telemetry(all_vm_records, merge_meta=merge_meta)
@@ -8966,12 +9017,12 @@ class OnlineRLLineage:
             prince_wr_drop_pp=_weighted_mean("prince_wr_drop_pp"),
             archipelago_wr_ratio=_weighted_mean("archipelago_wr_ratio"),
             rolling_t200_sci=_weighted_mean("rolling_t200_sci"),
-            rolling_wr=_weighted_mean("rolling_wr"),
-            prince_wr=_weighted_mean("prince_wr"),
+            rolling_wr=_batch_wr("rolling"),
+            prince_wr=_batch_wr("prince"),
             prince_games=_pool_batch_count(("prince_n", "prince_games")),
-            king_wr=_weighted_mean("king_wr"),
-            emperor_wr=_weighted_mean("emperor_wr"),
-            deity_wr=_weighted_mean("deity_wr"),
+            king_wr=_batch_wr("king"),
+            emperor_wr=_batch_wr("emperor"),
+            deity_wr=_batch_wr("deity"),
             archipelago_wr=batch_arch_wr,
             archipelago_games=batch_arch_n,
             bankrupt_turns=_weighted_mean("bankrupt_turns"),

@@ -296,6 +296,7 @@ def test_mutation_6_outcome_dependent_sampling_leak_rejected(monkeypatch: pytest
         rng: np.random.Generator,
         siege_keep_all: Optional[bool] = None,
         cap_loss_turn: Optional[int] = None,
+        require_outcome: bool = False,
     ) -> List[Dict[str, Any]]:
         # BUG: non-causal leak — raises retention to 100% on peaceful turns if future cap_loss_turn occurs!
         eff_u = 1.0 if cap_loss_turn is not None else float(unit_order_keep_prob)
@@ -307,6 +308,7 @@ def test_mutation_6_outcome_dependent_sampling_leak_rejected(monkeypatch: pytest
             micro_keep_prob=micro_keep_prob,
             rng=rng,
             siege_keep_all=siege_keep_all,
+            require_outcome=require_outcome,
         )
 
     monkeypatch.setattr(worker, "parse_fct1_with_returns", _leaky_parse)
@@ -2049,3 +2051,38 @@ def test_capture_penalty_cannot_be_early_when_capture_turn_present(monkeypatch):
 
     monkeypatch.setattr(gate, "_call_turn_rewards_compat", early)
     assert not gate.check_sparse_reward_events()["ok"]
+
+
+def test_truncated_frame_mutation(monkeypatch):
+    parse = worker.parse_fct1_with_returns
+
+    def prefix(path, *args, **kwargs):
+        if kwargs.get("require_outcome") and path.name == "damaged.fct1":
+            return [{"done": True}]
+        return parse(path, *args, **kwargs)
+
+    monkeypatch.setattr(worker, "parse_fct1_with_returns", prefix)
+    assert not gate.check_varlen_fct1_space_signal()["ok"]
+
+
+def test_terminal_frame_required_for_training(tmp_path):
+    raw, _ = gate.build_golden_space_funnel_fct1_bytes(192)
+    path = tmp_path / "episode.fct1"
+    for parser in (worker, gate.bnw_rl):
+        for cut in (0, 1, gate.bm._OUTCOME.size + 4, gate.bm._OUTCOME.size + 5):
+            path.write_bytes(raw[:len(raw) - cut])
+            rows = parser.parse_fct1_with_returns(
+                path, {290: 1.0}, seed=1, rng=np.random.default_rng(0), require_outcome=True
+            )
+            assert len(rows) == (3 if cut == 0 else 0)
+
+
+def test_plan_training_statistics_exclude_validation():
+    torch = pytest.importorskip("torch")
+    for held_out in (-99., 99.):
+        adv, mask = gate.bnw_rl.normalize_training_plan_advantages(
+            torch.tensor([1., held_out, 2., 10.]), torch.tensor([True, True, True, False]),
+            torch.tensor([0, 2, 3]),
+        )
+        assert mask.tolist() == [True, False, True, False]
+        assert adv.tolist() == pytest.approx([-1., 0., 1., 0.], abs=1e-5)

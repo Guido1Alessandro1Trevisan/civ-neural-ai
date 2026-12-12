@@ -55,6 +55,48 @@ _STANDARD_SPEED_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+def comparable_mutation_traces(clean, mutated, mutation_turn, last_turn, first_diff):
+    """Require both traces through the window and identical inputs/actions through mutation.
+
+    A later visible-world change can legitimately change the number of actions.
+    A candidate or action change before a world change is never sufficient proof.
+    """
+    required = set(range(mutation_turn, last_turn + 1))
+    turns = [[int(d.turn) for d in trace] for trace in (clean, mutated)]
+    if not all(required.issubset(ts) for ts in turns):
+        return False
+    if [t for t in turns[0] if t <= mutation_turn] != [t for t in turns[1] if t <= mutation_turn]:
+        return False
+    if first_diff is None:
+        return turns[0] == turns[1]
+    i = first_diff["idx"]
+    return (first_diff["world_equal"] is False and 0 <= i < min(map(len, turns))
+            and min(ts[i] for ts in turns) > mutation_turn)
+
+
+def validate_matched_panel(arms, expected_seeds, expected_engine):
+    """Validate one audited official King outcome per opening and identical paired context."""
+    expected = sorted(expected_seeds)
+    if not expected or len(arms) < 2 or len(expected) != len(set(expected)):
+        raise ValueError("Incomplete paired panel")
+    keys = ("seed", "map", "engine_hash", "db_hash", "lua_hash", "seat", "major_civs",
+            "major_leaders", "difficulty", "seat_civ", "seat_leader")
+    reference = None
+    for name, rows in arms.items():
+        if [r["seed"] for r in rows] != expected:
+            raise ValueError(f"{name}: duplicate, missing or unexpected seed")
+        for r in rows:
+            if not (r["engine_hash"] == expected_engine and r["difficulty"] == "king"
+                    and r["rc"] == r["cp_leak"] == r["unhandled"] == 0
+                    and r["missing_audit"] is False and r["neural_ownership_pct"] == 100
+                    and r["official_ended"] is True and isinstance(r["official_win"], bool)):
+                raise ValueError(f"{name}: invalid game on {r['seed']}")
+        identities = [tuple(r[k] for k in keys) for r in rows]
+        if reference is not None and identities != reference:
+            raise ValueError(f"{name}: mismatched opening or build")
+        reference = identities
+
+
 def _finding(code: str, severity: str, category: str, message: str, *, hard_violation: bool = False, evidence: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     return {"code": code, "severity": severity, "category": category, "hard_violation": bool(hard_violation), "message": message, "evidence": evidence or {}}
 
