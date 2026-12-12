@@ -1921,6 +1921,20 @@ def test_mutation_bug73_zero_prince_baseline_makes_kill_switch_silently_inert() 
 
 
 
+def test_mutation_dagger_ignores_elimination_without_capture(monkeypatch):
+    import fc_dagger_bootstrap as dag
+
+    original = dag._parse_game_outcome
+
+    def event_only(root):
+        outcome = original(root)
+        outcome["cap_lost"] = dag.fc_eval.parse_events_csv(root / "events.csv")["cap_lost"]
+        return outcome
+
+    monkeypatch.setattr(dag, "_parse_game_outcome", event_only)
+    assert "dagger_capital_loss" in gate.run_gate()["failed_checks"]
+
+
 def test_mutation_dagger_short_long_world_batches(monkeypatch):
     import fc_dagger_bootstrap as dag
 

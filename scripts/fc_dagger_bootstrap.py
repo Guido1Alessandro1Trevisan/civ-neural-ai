@@ -26,6 +26,7 @@ import json
 import math
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -160,6 +161,33 @@ def _annotate_sample(
     return out
 
 
+def _world_leader_flip_turns(rows: Sequence[Dict[str, Any]]) -> Dict[str, List[int]]:
+    """Count distinct turns with v11 immediate alliance flips before row sampling.
+
+    CivFullControlDiplo.h encodes urgency u as feat[5] = 1 + u and
+    feat[2] = 0.8 + 0.9 + 0.6*u for a new alliance. Verb 51 also covers
+    luxury trades and pledges. A flagged gift need not deny enough votes.
+    """
+    offered, taken = set(), set()
+    for row in rows:
+        k = int(row["k"])
+        feat = row["cand_feat"][:k]
+        urgency = feat[:, 5] - 1.0
+        flips = (
+            (row["cand_verb"][:k] == 51)
+            & (feat[:, 9] == 0)
+            & (urgency > 0)
+            & (urgency <= 1)
+            & (np.abs(feat[:, 2] - (1.7 + 0.6 * urgency)) < 0.003)
+        )
+        if flips.any():
+            turn = int(row["turn"])
+            offered.add(turn)
+            if flips[int(row["chosen_idx"])]:
+                taken.add(turn)
+    return {"offered": sorted(offered), "taken": sorted(taken)}
+
+
 def extract_composite_teacher_records(
     fct1_path: Path,
     *,
@@ -244,8 +272,9 @@ def extract_composite_teacher_records(
                 else:
                     defer_other.append(cur)
 
-    # Cap ungoverned defer rows per game to keep shards compact while preserving 100% of sub=3 HOLD & sub=12 diplo
+    # Measure every diplomacy opportunity before the 80-row cap. Keep all purchase deferrals.
     sub12_rows = [r for r in defer_other if int(r["sub_id"]) == 12]
+    flip_turns = _world_leader_flip_turns(sub12_rows)
     non12_rows = [r for r in defer_other if int(r["sub_id"]) != 12]
     if len(sub12_rows) > 80:
         idx12 = np.sort(rng.choice(len(sub12_rows), size=80, replace=False))
@@ -270,6 +299,7 @@ def extract_composite_teacher_records(
         "n_override": len(override_recs),
         "n_defer": len(defer_recs),
         "n_defer_gov": len(defer_must_keep),
+        "world_leader_flip_turns": flip_turns,
         "override_by_sub": dict(sorted(Counter(int(r["sub_id"]) for r in override_recs).items())),
         "defer_by_sub": dict(sorted(Counter(int(r["sub_id"]) for r in defer_recs).items())),
         "disagree_by_sub": disagree_by_sub,
@@ -277,35 +307,26 @@ def extract_composite_teacher_records(
     return override_recs, defer_recs, stats
 
 
-def _parse_game_outcome(gdir: Path) -> Dict[str, Any]:
-    out: Dict[str, Any] = {
-        "cp_leak": -1,
-        "unhandled": -1,
-        "official_win": False,
-        "cap_lost": False,
-        "end_turn": 0,
-        "victory_type": "",
-    }
-    af = gdir / "audit.json"
-    if af.is_file():
-        ad = json.loads(af.read_text())
-        tot = ad.get("totals") if isinstance(ad.get("totals"), dict) else {}
-        out["cp_leak"] = int(tot.get("orders_cp_leak", -1))
-        out["unhandled"] = int(tot.get("unhandled_events", -1))
-        if isinstance(ad.get("shadow_label"), dict):
-            out["shadow_label"] = ad["shadow_label"]
-    ef = gdir / "events.csv"
-    if ef.is_file():
-        ev_parsed = fc_eval.parse_events_csv(ef, seat=0)
-        out["cap_lost"] = bool(ev_parsed.get("cap_lost", False))
-        out["official_win"] = (int(ev_parsed.get("winner", -1)) == 0)
-        out["victory_type"] = str(ev_parsed.get("victory_type", ""))
-        out["end_turn"] = int(ev_parsed.get("victory_turn", 0) or 0)
-        if out["end_turn"] <= 0:
-            for line in ef.read_text().splitlines()[1:]:
-                f = line.split(",")
-                if f and f[0].isdigit():
-                    out["end_turn"] = max(out["end_turn"], int(f[0]))
+def _parse_game_outcome(gdir: Path, output: str = "") -> Dict[str, Any]:
+    audit = gdir / "audit.json"
+    # Require the audit file even if the process printed an ownership summary.
+    out = fc_eval.parse_audit_json(audit, seat=0)
+    if audit.is_file():
+        labels = json.loads(audit.read_text()).get("shadow_label")
+        if isinstance(labels, dict):
+            out["shadow_label"] = labels
+    events = fc_eval.parse_events_csv(gdir / "events.csv", seat=0)
+    summary = fc_eval.parse_summary_csv(gdir / "summary.csv", seat=0)
+    ended, winner, victory, turn = fc_eval.resolve_game_result(summary, events, output)
+    roster = re.findall(r"\[headless\] assigned major leader slot=(\d+)\s+civ=(\S+)\s+leader=(\S+)", output)
+    out.update(
+        major_civs={i: civ for i, civ, _ in roster},
+        major_leaders={i: leader for i, _, leader in roster},
+        summary_valid=summary["summary_valid"],
+        cap_lost=fc_eval.seat_lost_capital(summary, events),
+        official_ended=ended, official_win=ended and winner == 0, winner=winner,
+        victory_type=victory, end_turn=turn,
+    )
     return out
 
 
@@ -363,7 +384,7 @@ def run_collect_worker(args: argparse.Namespace) -> None:
                 "--wars", str(gdir / "wars.csv"),
             ]
             proc = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=600)
-            outcome = _parse_game_outcome(gdir)
+            outcome = _parse_game_outcome(gdir, proc.stdout + "\n" + proc.stderr)
             meta: Dict[str, Any] = {
                 "seed": seed,
                 "map": map_name,
@@ -371,7 +392,9 @@ def run_collect_worker(args: argparse.Namespace) -> None:
                 "wall_s": round(time.monotonic() - t0, 1),
                 **outcome,
             }
-            if proc.returncode != 0 or outcome["cp_leak"] != 0 or not fct1_path.is_file():
+            if (proc.returncode != 0 or outcome["cp_leak"] != 0 or outcome["unhandled"] != 0
+                    or outcome["neural_ownership_pct"] != 100 or not outcome["summary_valid"]
+                    or not fct1_path.is_file()):
                 meta["ok"] = False
                 meta["stderr_tail"] = (proc.stderr or "")[-400:]
                 return meta, [], []

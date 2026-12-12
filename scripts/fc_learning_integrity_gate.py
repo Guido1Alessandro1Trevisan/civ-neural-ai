@@ -1950,6 +1950,23 @@ def check_batch_preflight_health(
 # Top-Level Gate Runner & CLI
 # ============================================================================
 
+def check_dagger_capital_loss() -> Dict[str, Any]:
+    """An untagged elimination must agree with the full-game evaluation."""
+    import fc_dagger_bootstrap as dag
+
+    reasons = []
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "events.csv").write_text("turn,type,a,b,detail\n255,victory,3,-1,victory_id=4\n")
+        for alive in (0, 1):
+            (root / "summary.csv").write_text(
+                f"turn,player,cities,alive\n255,0,{alive},{alive}\n255,3,5,1\n")
+            result = dag._parse_game_outcome(root)
+            if result["cap_lost"] != (alive == 0):
+                reasons.append(f"wrong capital outcome for alive={alive} without tagged capture")
+    return {"ok": not reasons, "reasons": reasons, "metrics": {"cases": 2}}
+
+
 def check_dagger_row_budgets() -> Dict[str, Any]:
     """Reject unequal exposure from held-out rows, long worlds or partial batches."""
     import fc_dagger_bootstrap as dag
@@ -1977,6 +1994,7 @@ def run_gate(
     t0 = time.monotonic()
     checks: Dict[str, Dict[str, Any]] = {
         "dagger_row_budgets": check_dagger_row_budgets(),
+        "dagger_capital_loss": check_dagger_capital_loss(),
         "varlen_fct1_space_signal": check_varlen_fct1_space_signal(),
         "reference_gae_truncation_parity": check_reference_gae_truncation_parity(),
         "reward_dominance_and_credit_assignment": check_reward_dominance_and_credit_assignment(),

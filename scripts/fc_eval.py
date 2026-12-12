@@ -1148,6 +1148,34 @@ def parse_events_csv(events_csv: Path, seat: int = 0) -> Dict[str, Any]:
     return out
 
 
+def resolve_game_result(
+    s_info: Mapping[str, Any], e_info: Mapping[str, Any], out_txt: str,
+) -> Tuple[bool, int, str, int]:
+    """Use the same official result and terminal turn for eval and teacher collection."""
+    official_ended = bool(e_info["official_ended"])
+    winner = int(e_info["winner"])
+    victory_type = str(e_info["victory_type"])
+    end_turn = int(s_info["end_turn"])
+
+    m_go = _GAME_OVER_RE.search(out_txt)
+    if m_go:
+        official_ended = True
+        end_turn = max(end_turn, int(m_go.group(1)))
+        winner = int(m_go.group(2))
+        vid = int(m_go.group(3))
+        victory_type = VICTORY_ID_TO_NAME.get(vid, f"VT_{vid}")
+    elif not official_ended and s_info["summary_winner"] >= 0:
+        official_ended = True
+        winner = int(s_info["summary_winner"])
+        victory_type = "TIME" if end_turn >= 330 else "OFFICIAL"
+    return official_ended, winner, victory_type, end_turn
+
+
+def seat_lost_capital(s_info: Mapping[str, Any], e_info: Mapping[str, Any]) -> bool:
+    """An eliminated seat lost its capital even without a tagged capture event."""
+    return bool(e_info["cap_lost"] or (s_info["summary_valid"] and not s_info["snapshots"]["terminal"]["alive"]))
+
+
 def parse_audit_json(audit_path: Path, stdout_text: str = "", seat: int = 0) -> Dict[str, Any]:
     """Extract strict ownership metrics (`cp_leak`, `unhandled`, `neural_ownership_pct`) and optional telemetry."""
     out: Dict[str, Any] = {
@@ -2866,23 +2894,7 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
         e_info = parse_events_csv(ev_csv, seat=seat)
         a_info = parse_audit_json(audit_path, stdout_text=out_txt, seat=seat)
 
-        official_ended = bool(e_info["official_ended"])
-        winner = int(e_info["winner"])
-        victory_type = str(e_info["victory_type"])
-        end_turn = int(s_info["end_turn"])
-
-        m_go = _GAME_OVER_RE.search(out_txt)
-        if m_go:
-            official_ended = True
-            end_turn = max(end_turn, int(m_go.group(1)))
-            winner = int(m_go.group(2))
-            vid = int(m_go.group(3))
-            victory_type = VICTORY_ID_TO_NAME.get(vid, f"VT_{vid}")
-        elif not official_ended and s_info["summary_winner"] >= 0:
-            official_ended = True
-            winner = int(s_info["summary_winner"])
-            victory_type = "TIME" if end_turn >= 330 else "OFFICIAL"
-
+        official_ended, winner, victory_type, end_turn = resolve_game_result(s_info, e_info, out_txt)
         official_win = official_ended and (winner == seat)
         time_win = official_win and ("TIME" in victory_type.upper())
         non_time_win = official_win and (not time_win)
@@ -2989,7 +3001,7 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "major_combat_losses": int(e_info["xray"].get("major_combat_losses", 0) or 0),
             "cities_lost": int(e_info["cities_lost"]),
             "cities_captured": int(e_info["cities_captured"]),
-            "cap_lost": bool(e_info["cap_lost"] or (bool(s_info["summary_valid"]) and not snaps["terminal"]["alive"])),
+            "cap_lost": seat_lost_capital(s_info, e_info),
         }
         row["loss_cause"] = classify_loss_cause(row)
         row["loss_cause_confidence"] = LOSS_CAUSE_CONFIDENCE_HYPOTHESIS

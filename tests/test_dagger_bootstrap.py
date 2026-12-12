@@ -16,6 +16,35 @@ import fc_dagger_bootstrap as dag  # noqa: E402
 import fc_online_actor_worker as worker_mod  # noqa: E402
 
 
+def test_teacher_collection_matches_eval_after_elimination(tmp_path):
+    (tmp_path / "events.csv").write_text("turn,type,a,b,detail\n254,victory,3,-1,victory_id=4\n")
+    (tmp_path / "summary.csv").write_text("turn,player,cities,alive\n255,0,0,0\n255,3,5,1\n")
+    result = dag._parse_game_outcome(tmp_path, "[headless] assigned major leader slot=0 civ=A leader=B")
+    assert result["summary_valid"] and result["cap_lost"]
+    assert result["official_ended"] and result["winner"] == 3 and not result["official_win"]
+    assert result["end_turn"] == 255 and result["victory_type"] == "DIPLO"
+    assert result["major_civs"] == {"0": "A"} and result["major_leaders"] == {"0": "B"}
+    assert result["cp_leak"] == -1  # Missing audit is still invalid.
+
+
+def test_world_leader_flips_measured_before_diplomacy_sampling(monkeypatch, tmp_path):
+    def decision(turn, *, chosen=0, ally=False, urgency=0.15, bonus=1.7, verb=51):
+        feat = np.zeros((2, 16), dtype=np.float16)
+        feat[1, [2, 5, 9]] = [bonus + 0.6 * urgency, 1 + urgency, ally]
+        return dict(turn=turn, chosen_idx=chosen, sub_id=12, k=2, is_teacher=False,
+                    cand_verb=np.array([48, verb]), cand_feat=feat)
+
+    rows = [decision(t, urgency=0.5, bonus=0.45) for t in range(100)]  # luxury
+    rows += [decision(240, ally=True, bonus=1.5), decision(241, verb=49),
+             decision(242, urgency=0), decision(243), decision(243),
+             decision(244, chosen=1, urgency=1)]
+    monkeypatch.setattr(worker_mod, "parse_fct1_with_returns", lambda *a, **kw: rows)
+    _, deferred, stats = dag.extract_composite_teacher_records(
+        tmp_path / "unused", seed=1, mode="bc", ep_id=1)
+    assert len(deferred) == 80
+    assert stats["world_leader_flip_turns"] == {"offered": [243, 244], "taken": [244]}
+
+
 def test_sub_balance_weights_boosts_rare_macro_heads() -> None:
     subs = np.array([2] * 400 + [1] * 200 + [0] * 100 + [8] * 15 + [6] * 12 + [14] * 9 + [3] * 7, dtype=np.uint8)
     w = dag.compute_sub_balance_weights(subs, max_weight=8.0)
