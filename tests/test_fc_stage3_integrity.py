@@ -106,3 +106,118 @@ def test_control_uses_learner_scores_without_forcing_anti_correlation(tmp_path):
     np.savez(src, seed=seed, episode_id=ids, cf_score=np.ones_like(scores))
     with pytest.raises(ValueError, match="changed no"):
         merge.permute_crn_scores_within_openings(src, dst)
+
+
+def _presence_pair(extra_type, extra_hex, own_hex=(5, 5)):
+    """Two streams identical through one decision, then one extra token in stream a."""
+    def world(epoch, rows):
+        n = len(rows)
+        w = SimpleNamespace(seat=0, turn=55, world_epoch_id=epoch, n_active=n,
+                            mask=np.zeros(8, dtype=np.uint8), type_id=np.zeros(8, dtype=np.uint8),
+                            hex_qr=np.full((8, 2), -1, dtype=np.int16), feat=np.zeros((8, 24), dtype=np.float32),
+                            rel_id=np.zeros((8, 8), dtype=np.uint8), mem=np.zeros(4))
+        for i, (t, h) in enumerate(rows):
+            w.mask[i], w.type_id[i], w.hex_qr[i] = 1, t, h
+            w.feat[i, 0] = 0.1 * (i + 1)
+        return w
+    base = [(0, (-1, -1)), (5, (-1, -1)), (7, own_hex)]
+    extra = base[:2] + [(extra_type, extra_hex)] + base[2:] if extra_type == 5 else base + [(extra_type, extra_hex)]
+    d = SimpleNamespace(seat=0, turn=55, world_epoch_id=1, chosen_idx=1)
+    a = SimpleNamespace(worlds=[world(1, base), world(2, extra)], decisions=[d])
+    b = SimpleNamespace(worlds=[world(1, base), world(2, base)], decisions=[copy.deepcopy(d)])
+    # Per-row marker follows the token, so deleting the extra row realigns both runs.
+    wa, wb = a.worlds[1], b.worlds[1]
+    k = 2 if extra_type == 5 else 3
+    wa.feat[:4, 0] = np.insert(wb.feat[:3, 0], k, 0.9)
+    return a, b
+
+
+@pytest.mark.parametrize("tok,hexq,mut,ok", [
+    (8, (5, 7), None, True),            # unit two hexes from an own unit, in one run only
+    (8, (5, 12), None, False),          # nowhere near anything the seat owns
+    (5, (-1, -1), None, True),          # newly met rival
+    (5, (-1, -1), "emp23", True),       # met-derived empire column may move with contact
+    (5, (-1, -1), "emp3", False),       # any other empire column may not
+    (5, (-1, -1), "other", False),      # nor any other token
+    (8, (5, 7), "other", False),
+    (4, (5, 7), None, False),           # a city can never appear in one run only
+    (8, (5, 7), "mem", False),          # recurrent memory must match
+    (8, (5, 7), "seen", False),         # hex already had a visible enemy this turn
+])
+def test_single_token_presence_is_explained_only_for_sighting_or_contact(monkeypatch, tok, hexq, mut, ok):
+    a, b = _presence_pair(tok, hexq)
+    wa = a.worlds[1]
+    if mut == "emp23":
+        wa.feat[0, 23] = 0.5
+    elif mut == "emp3":
+        wa.feat[0, 3] = 0.5
+    elif mut == "other":
+        wa.feat[1, 4] = 0.5
+    elif mut == "mem":
+        wa.mem = np.ones(4)
+    elif mut == "seen":
+        for s in (a, b):
+            w0 = s.worlds[0]
+            w0.mask[3], w0.type_id[3], w0.hex_qr[3], w0.n_active = 1, 8, hexq, 4
+            s.worlds[1].feat[0, 1] = 0.0
+    monkeypatch.setattr(cert, "read_cpp_fct1_stream", lambda p, **kw: {"a": a, "b": b}[p])
+    for x, y in (("a", "b"), ("b", "a")):
+        got = cert._classify_mid_turn_reveal(x, y, 55)
+        assert (got["verdict"] == "LEGIT_REVEAL") == ok, got
+    if ok:
+        assert cert._classify_mid_turn_reveal("a", "b", 55)["extra_in"] == "unmutated"
+        assert cert._classify_mid_turn_reveal("b", "a", 55)["extra_in"] == "mutated"
+
+
+@pytest.mark.parametrize("sub,tags,alter_prefix,ok", [
+    (12, ("incoming_reject", "incoming_accept"), False, True),   # rival offer after the seat's turn
+    (12, ("cs_war_wait", "cs_make_peace"), False, False),        # same verb ids, seat-initiated
+    (11, ("incoming_reject", "incoming_accept"), False, False),  # a unit order may never differ
+    (12, ("incoming_reject", "incoming_accept"), True, False),   # everything before must be identical
+])
+def test_post_turn_divergence_is_explained_only_by_incoming_requests(monkeypatch, sub, tags, alter_prefix, ok):
+    w = SimpleNamespace(seat=0, turn=55, world_epoch_id=1, mask=np.array([1]), type_id=np.array([7]),
+                        hex_qr=np.array([[1, 2]]), feat=np.zeros((1, 24)))
+    d = SimpleNamespace(seat=0, turn=55, world_epoch_id=1, sub_id=11, num_cands=2,
+                        cand_verb=np.array([1, 2]), chosen_idx=0)
+    req = SimpleNamespace(seat=0, turn=55, world_epoch_id=2, sub_id=sub, num_cands=2,
+                          cand_verb=np.array([48, 49]), chosen_idx=1)
+    w2 = copy.deepcopy(w)
+    w2.world_epoch_id = 2
+    a = SimpleNamespace(worlds=[w], decisions=[d])
+    b = SimpleNamespace(worlds=[copy.deepcopy(w), w2], decisions=[copy.deepcopy(d), req])
+    if alter_prefix:
+        b.worlds[0].feat[0, 3] = 1.0
+        a.worlds.append(copy.deepcopy(w2))
+    streams = {"a": a, "b": b}
+    choice = {"a": [(55, 11, ("x", "y"))], "b": [(55, 11, ("x", "y")), (55, sub, tags)]}
+    monkeypatch.setattr(cert, "read_cpp_fct1_stream", lambda p, **kw: streams[p])
+    monkeypatch.setattr(cert, "_load_choice_tags", lambda p: choice[p])
+    for x, y in (("a", "b"), ("b", "a")):
+        got = cert._classify_mid_turn_reveal(x, y, 55)
+        assert (got["verdict"] == "LEGIT_REVEAL") == ok, got
+    choice["b"] = choice["b"][:1]
+    assert cert._classify_mid_turn_reveal("a", "b", 55)["verdict"] != "LEGIT_REVEAL"
+
+
+def test_stratified_opening_margins_eliminates_late_turn_composition_artifact():
+    import fc_highbatch_eval as hbe
+
+    # Winner survives to turn bin 4 (+0.50 real advantage on late rows only), loser dies at bin 0.
+    # On shared stratum (0, 1), real and perm have identical 0.0 difference -> stratified margin must be 0.0.
+    ep_meta = {
+        ("s", 1): {"seed": 100, "win": True},
+        ("s", 2): {"seed": 100, "win": False},
+        ("s", 3): {"seed": 200, "win": True},
+        ("s", 4): {"seed": 200, "win": False},
+    }
+    per_ep_strata = {
+        ("s", 1): {(0, 1): np.array([0.05, 0.05]), (4, 1): np.array([0.50, 0.00])},
+        ("s", 2): {(0, 1): np.array([0.05, 0.05])},
+        ("s", 3): {(0, 1): np.array([0.20, 0.05])},
+        ("s", 4): {(0, 1): np.array([0.05, 0.05])},
+    }
+    out = hbe.compute_stratified_opening_margins(per_ep_strata, ep_meta)
+    assert np.allclose(out[100], np.array([0.0, 0.0]))
+    assert np.allclose(out[200], np.array([0.15, 0.0]))
+

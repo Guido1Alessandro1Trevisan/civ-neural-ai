@@ -149,6 +149,118 @@ def _run_local_game(
     return {"rc": proc.returncode, "cp_leak": cp_leak, "unhandled": unhandled}
 
 
+_PER_TOKEN = ("type_id", "mask", "hex_qr", "feat", "rel_id", "n_active")
+_TOK_EMP, _TOK_OWN_CITY, _TOK_OPP_CIV, _TOK_OWN_UNIT, _TOK_ENEMY_UNIT = 0, 3, 5, 7, 8
+# Empire-token columns derived from the set of met rivals (capF[21..23]).
+_MET_DERIVED_EMP_COLS = {21, 22, 23}
+
+
+def _classify_token_presence(a: Any, b: Any, prefix: Sequence[Any], seen: set) -> Optional[Dict[str, Any]]:
+    """Explain a first divergence where exactly one world token exists in one run only.
+
+    The hidden-unit probe hops a unit one hex. Two rule-driven consequences are possible
+    once the seat acts: (1) the hop moves the unit into or out of a hex the seat sees,
+    so a visible enemy-unit token exists in one run only, and (2) BNW contact rules flip
+    `isHasMet`, the sole gate for rival-civ tokens. Everything else must be identical.
+    Returns None (fail closed) on anything else.
+    """
+    ra, rb = np.flatnonzero(a.mask), np.flatnonzero(b.mask)
+    if abs(len(ra) - len(rb)) != 1:
+        return None
+    big, small = (a, b) if len(ra) > len(rb) else (b, a)
+    n = max(len(ra), len(rb))
+    if not (np.array_equal(np.flatnonzero(big.mask), np.arange(n))
+            and np.array_equal(np.flatnonzero(small.mask), np.arange(n - 1))):
+        return None
+    for k, v in vars(big).items():
+        if k not in _PER_TOKEN and not np.array_equal(v, getattr(small, k)):
+            return None
+    if hasattr(big, "n_active") and (int(big.n_active) != n or int(small.n_active) != n - 1):
+        return None
+    # Padding rows must match. Masked-out type ids keep stale values and are ignored.
+    for f in ("hex_qr", "feat"):
+        x, y = getattr(big, f), getattr(small, f)
+        if not np.array_equal(x[n:], y[n:]) or (n < len(x) and not np.array_equal(x[n], y[n - 1])):
+            return None
+    rows = [k for k in range(n)
+            if np.array_equal(np.delete(big.type_id[:n], k), small.type_id[:n - 1])
+            and np.array_equal(np.delete(big.hex_qr[:n], k, axis=0), small.hex_qr[:n - 1])]
+    for k in rows:
+        if hasattr(big, "rel_id") and np.ndim(big.rel_id) == 2:
+            rel = np.delete(np.delete(big.rel_id[:n, :n], k, axis=0), k, axis=1)
+            if not np.array_equal(rel, small.rel_id[:n - 1, :n - 1]):
+                continue
+        diff = np.delete(big.feat[:n], k, axis=0) != small.feat[:n - 1]
+        kept_types = np.delete(big.type_id[:n], k)
+        extra = "unmutated" if big is a else "mutated"
+        tok = int(big.type_id[k])
+        if tok == _TOK_ENEMY_UNIT:
+            h = tuple(int(v) for v in big.hex_qr[k])
+            own = [tuple(int(v) for v in big.hex_qr[r]) for r in range(n)
+                   if big.type_id[r] in (_TOK_OWN_CITY, _TOK_OWN_UNIT)]
+            near = any(max(abs(h[0] - o[0]), abs(h[1] - o[1]), abs(h[0] - o[0] + h[1] - o[1])) <= 3
+                       for o in own)
+            if diff.any() or tuple(big.hex_qr[k]) in seen or not near:
+                continue
+            return {"kind": "enemy_unit_presence", "extra_in": extra, "diff_types": [tok]}
+        if tok == _TOK_OPP_CIV:
+            n_met = int(np.sum(small.type_id[:n - 1] == _TOK_OPP_CIV))
+            stable = all(int(np.sum((w.type_id == _TOK_OPP_CIV) & (w.mask > 0))) == n_met for w in prefix)
+            bad_rows = [r for r in np.flatnonzero(diff.any(axis=1))
+                        if kept_types[r] != _TOK_EMP
+                        or not set(np.flatnonzero(diff[r]).tolist()) <= _MET_DERIVED_EMP_COLS]
+            if bad_rows or not stable:
+                continue
+            return {"kind": "rival_contact", "extra_in": extra, "diff_types": [tok]}
+    return None
+
+
+_SUB_DIPLOMACY_PROACTIVE = 12
+_INCOMING_TAGS = ("incoming_reject", "incoming_accept")
+
+
+def _load_choice_tags(fct1_path: Path) -> List[Tuple[int, int, Tuple[str, ...]]]:
+    """Per-decision `(turn, sub_id, candidate tags)` from the probe's recorded choices."""
+    rows = []
+    with (Path(fct1_path).with_suffix("") / "choices.jsonl").open(encoding="utf-8") as f:
+        for line in f:
+            j = json.loads(line)
+            rows.append((int(j["turn"]), int(j["sub_id"]), tuple(c["tag"] for c in j["candidates"])))
+    return rows
+
+
+def _classify_post_turn_incoming(s0: Any, s1: Any, turn: int, f0: Path, f1: Path) -> Dict[str, Any]:
+    """Explain a divergence made only of rival-initiated deal requests after the seat's turn.
+
+    Rivals move after the seat within a turn and may react to the mutated world. Their
+    offers reach the seat as accept/reject decisions carrying the same turn number.
+    Verb ids are shared with seat-initiated diplomacy, so the recorded candidate tags
+    decide. Everything the seat saw and chose before the first request must be identical.
+    """
+    reject = {"verdict": "NON_WORLD_DIFF"}
+    full = [[d for d in s.decisions if d.seat == 0] for s in (s0, s1)]
+    tags = [_load_choice_tags(f) for f in (f0, f1)]
+    for ds_all, tg in zip(full, tags):
+        if len(tg) != len(ds_all) or any((int(d.turn), int(d.sub_id)) != t[:2] for d, t in zip(ds_all, tg)):
+            return reject
+    ds = [[d for d in x if d.turn <= turn] for x in full]
+    n = min(len(ds[0]), len(ds[1]))
+    i = next((j for j in range(n) if not _equal_objs([ds[0][j]], [ds[1][j]])), n)
+    tail = [(d, tags[k][i + j]) for k in (0, 1) for j, d in enumerate(ds[k][i:])]
+    if not tail or not any(d.turn == turn for d in ds[0][:i]):
+        return reject
+    for d, t in tail:
+        if d.turn != turn or int(d.sub_id) != _SUB_DIPLOMACY_PROACTIVE or t[2] != _INCOMING_TAGS:
+            return reject
+    ep = min(int(d.world_epoch_id) for d, _ in tail)
+    ws = [[w for w in s.worlds if w.seat == 0 and w.turn <= turn and int(w.world_epoch_id) < ep] for s in (s0, s1)]
+    if not _equal_objs(*ws):
+        return reject
+    return {"verdict": "LEGIT_REVEAL", "kind": "post_turn_incoming_deal", "epoch": ep,
+            "identical_turn_decisions_before": sum(d.turn == turn for d in ds[0][:i]),
+            "divergent_requests": [len(ds[0]) - i, len(ds[1]) - i]}
+
+
 def _classify_mid_turn_reveal(f0: Path, f1: Path, turn: int) -> Dict[str, Any]:
     s0 = read_cpp_fct1_stream(str(f0), allow_truncated=False)
     s1 = read_cpp_fct1_stream(str(f1), allow_truncated=False)
@@ -157,7 +269,7 @@ def _classify_mid_turn_reveal(f0: Path, f1: Path, turn: int) -> Dict[str, Any]:
         if not _equal_objs([a], [b]):
             break
     else:
-        return {"verdict": "NON_WORLD_DIFF"}
+        return _classify_post_turn_incoming(s0, s1, turn, f0, f1)
     prefix = [w for w in worlds[0][:i] if w.turn == turn]
     ep = a.world_epoch_id
     pre = [[d for d in s.decisions if d.seat == 0 and d.world_epoch_id < ep and d.turn <= turn]
@@ -169,11 +281,16 @@ def _classify_mid_turn_reveal(f0: Path, f1: Path, turn: int) -> Dict[str, Any]:
     # feature 9 identifies minor civs. Enemy units are emitted only in sight.
     # Fail closed on reordered tokens, different metadata and previously visible hexes.
     reject = {"verdict": "UNEXPLAINED_WORLD_DIFF", "epoch": int(ep)}
-    if any(not np.array_equal(v, getattr(b, k)) for k, v in vars(a).items()
-           if k not in ("feat", "hex_qr")):
-        return reject
     seen = {tuple(w.hex_qr[r]) for w in prefix for r in np.flatnonzero(w.mask)
             if w.type_id[r] == 8 or (w.type_id[r] == 4 and w.feat[r, 8] == 1)}
+    if any(not np.array_equal(v, getattr(b, k)) for k, v in vars(a).items()
+           if k not in ("feat", "hex_qr")):
+        kind = _classify_token_presence(a, b, prefix, seen)
+        if kind is None:
+            return reject
+        return {"verdict": "LEGIT_REVEAL", "epoch": int(ep), **kind,
+                "identical_turn_frames_before": len(prefix),
+                "identical_turn_decisions_before": sum(d.turn == turn for d in pre[0])}
     changed = np.flatnonzero(np.any(a.feat != b.feat, axis=1) |
                               np.any(a.hex_qr != b.hex_qr, axis=1))
     if not len(changed):

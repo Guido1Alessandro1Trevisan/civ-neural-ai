@@ -20,6 +20,40 @@ from fc_tactical_ei_diagnostic import unpack_distill_world_rel
 from fc_gpu_shard_merge import official_labels
 
 
+def compute_stratified_opening_margins(
+    per_ep_strata: dict,
+    ep_meta: dict,
+) -> dict:
+    """Compute within-opening winner-vs-loser margin matched on exact (turn_bin, sub_id) strata.
+
+    Eliminates episode-length and late-game composition artifacts by averaging winner minus loser
+    differences ONLY over (turn_bin, sub_id) strata present in both winning and losing episodes
+    of the same opening.
+    """
+    groups = collections.defaultdict(lambda: [[], []])
+    for ek, strata_map in per_ep_strata.items():
+        meta = ep_meta[ek]
+        groups[meta["seed"]][int(meta["win"])].append(strata_map)
+    out = {}
+    for seed, (losers, winners) in groups.items():
+        if not losers or not winners:
+            continue
+        w_by_stratum = collections.defaultdict(list)
+        l_by_stratum = collections.defaultdict(list)
+        for sm in winners:
+            for st_key, vec in sm.items():
+                w_by_stratum[st_key].append(vec)
+        for sm in losers:
+            for st_key, vec in sm.items():
+                l_by_stratum[st_key].append(vec)
+        shared = sorted(set(w_by_stratum) & set(l_by_stratum))
+        if not shared:
+            continue
+        diffs = [np.mean(w_by_stratum[k], axis=0) - np.mean(l_by_stratum[k], axis=0) for k in shared]
+        out[seed] = np.mean(diffs, axis=0)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--out-dir", default="runs/arb1007_hbrl")
@@ -44,6 +78,7 @@ def main():
 
     # Collect up to 48 nontrivial SUB 1/3/11 decisions per held-out episode (turn < 180)
     per_ep_diffs = {}
+    per_ep_strata = {}
     ep_meta = {}
     kl_vals = {n: [] for n in names}
     flips_vs_bc = {n: [] for n in names}
@@ -84,7 +119,7 @@ def main():
                 "world_feat", "world_mask", "world_type", "world_hex_qr", "world_rel_packed",
                 "world_len", "map_w", "mem_prev", "plan_probs",
                 "act_feat", "act_qr", "sub_id", "cand_feat", "cand_verb", "cand_ptr", "cand_rel_qr", "cand_mask",
-                "chosen_idx", "episode_id",
+                "chosen_idx", "episode_id", "turn",
             )}
 
         ch = d["chosen_idx"].astype(np.int64)
@@ -126,9 +161,20 @@ def main():
         flips_real_vs_perm.extend((am[:, 1] != am[:, 2]).tolist())
 
         E_ = d["episode_id"]
+        T_ = d["turn"]
+        S_ = d["sub_id"]
         for e in np.unique(E_):
             m_e = (E_ == e)
-            per_ep_diffs[(sp.name, int(e))] = np.mean(lp[m_e, 1:] - lp[m_e, :1], axis=0)
+            ep_key = (sp.name, int(e))
+            diff_mat = lp[m_e, 1:] - lp[m_e, :1]
+            per_ep_diffs[ep_key] = np.mean(diff_mat, axis=0)
+            tb = (T_[m_e] // 30).astype(np.int64)
+            sb = S_[m_e].astype(np.int64)
+            smap = {}
+            for pair_k in set(zip(tb.tolist(), sb.tolist())):
+                mk = (tb == pair_k[0]) & (sb == pair_k[1])
+                smap[pair_k] = np.mean(diff_mat[mk], axis=0)
+            per_ep_strata[ep_key] = smap
 
     groups = collections.defaultdict(lambda: [[], []])
     for ek, diff_val in per_ep_diffs.items():
@@ -149,18 +195,33 @@ def main():
         boots = [float(np.mean(d_arr[rng.integers(0, len(d_arr), size=len(d_arr))])) for _ in range(4000)]
         ci90 = [round(float(np.percentile(boots, 5)), 6), round(float(np.percentile(boots, 95)), 6)]
 
+    strat_margins = compute_stratified_opening_margins(per_ep_strata, ep_meta)
+    D_strat = {s: float(v[0] - v[1]) for s, v in strat_margins.items()}
+    ds_arr = np.array(list(D_strat.values()), dtype=np.float64)
+    ci90_strat = [None, None]
+    if len(ds_arr) >= 2:
+        rng_s = np.random.default_rng(10071)
+        boots_s = [float(np.mean(ds_arr[rng_s.integers(0, len(ds_arr), size=len(ds_arr))])) for _ in range(4000)]
+        ci90_strat = [round(float(np.percentile(boots_s, 5)), 6), round(float(np.percentile(boots_s, 95)), 6)]
+
     out = {
         "n_rows": int(total_rows),
         "n_episodes": len(per_ep_diffs),
         "n_openings_total": len(groups),
         "n_mixed_openings": len(D),
+        "n_stratified_mixed_openings": len(D_strat),
         "sufficient_mixed_openings": len(D) >= 20,
         "mean_winner_margin_vs_bc": dict(zip(names[1:], np.mean(list(margins.values()), axis=0).tolist())) if D else {},
+        "mean_winner_margin_vs_bc_stratified": dict(zip(names[1:], np.mean(list(strat_margins.values()), axis=0).tolist())) if D_strat else {},
         "pass_causal_screen": bool(len(D) >= 20 and np.mean(d_arr > 0) >= 0.65
-                                   and ci90[0] > 0 and np.mean(flips_vs_bc["real"]) >= 0.04),
+                                   and ci90[0] > 0 and np.mean(flips_vs_bc["real"]) >= 0.04
+                                   and len(D_strat) >= 20 and ci90_strat[0] is not None and ci90_strat[0] > 0),
         "frac_pos": round(float(np.mean(d_arr > 0)), 4) if len(d_arr) else None,
         "mean_D": round(float(np.mean(d_arr)), 6) if len(d_arr) else None,
         "mean_D_ci90": ci90,
+        "frac_pos_stratified": round(float(np.mean(ds_arr > 0)), 4) if len(ds_arr) else None,
+        "mean_D_stratified": round(float(np.mean(ds_arr)), 6) if len(ds_arr) else None,
+        "mean_D_stratified_ci90": ci90_strat,
         "kl_bc_to": {n: round(float(np.mean(kl_vals[n])), 6) for n in names},
         "greedy_flip_vs_bc": {n: round(float(np.mean(flips_vs_bc[n])), 4) for n in names},
         "greedy_real_vs_perm": round(float(np.mean(flips_real_vs_perm)), 4),
