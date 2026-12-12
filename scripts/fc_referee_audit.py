@@ -45,7 +45,7 @@ _ESTIMATE_END_TURN_SCALE_RE = re.compile(r"\b(?:getEstimateEndTurn|estEndTurn|es
 _CATEGORY_C_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     ("strategic_ban_macro", re.compile(r"\b(BAN_|FORBID_|BLOCK_WONDER|SETTLER_BAN|DISABLE_DOW|BLACKLIST_)", re.IGNORECASE)),
     ("strategic_whitelist", re.compile(r"\b(WHITELIST_|FORCE_APOLLO|FORCE_SETTLER|FORCE_TECH|HARDCODE_BUILD_ORDER)", re.IGNORECASE)),
-    ("strategic_cooldown", re.compile(r"\b(DOW_COOLDOWN|SETTLER_COOLDOWN|WAR_COOLDOWN|WONDER_COOLDOWN)\b", re.IGNORECASE)),
+    ("strategic_cooldown", re.compile(r"(?:\b|_)(?:DOW|SETTLER|WAR(?:_DEC(?:LARATION)?)?|WONDER)_COOLDOWN(?:\b|_)", re.IGNORECASE)),
     ("turn_gated_strategic_ban", re.compile(r"if\s*\([^)]*\bturn\s*[<>]=?\s*\d+[^)]*\)\s*(?:return\s+false|continue|.*(?:ban|forbid|skip_dow|block_settler))", re.IGNORECASE)),
 )
 _STANDARD_SPEED_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
@@ -84,13 +84,13 @@ def _extract_num(data: Mapping[str, Any], *keys: str) -> Optional[float]:
 
 
 # --- 1. Vanilla BNW Rules-Parity Check (ZERO comment bypasses) ---
-def audit_cpp_policy_rules_parity(repo_dir: Path, *, diff_text: Optional[str] = None) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+def audit_cpp_policy_rules_parity(repo_dir: Path, *, diff_text: Optional[str] = None, policy_dir: Optional[Path] = None) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     findings: List[Dict[str, Any]] = []
     if diff_text is None:
         diff_text = ""
         if (repo_dir / ".git").exists():
             try:
-                res = subprocess.run(["git", "-C", str(repo_dir), "diff", "HEAD", "--", "cpp/policy/"], capture_output=True, text=True, timeout=15, check=False)
+                res = subprocess.run(["git", "-C", str(repo_dir), "diff", "HEAD", "--", "cpp/policy/", "cpp/path2_staged/"], capture_output=True, text=True, timeout=15, check=False)
                 if res.returncode == 0:
                     diff_text = res.stdout or ""
             except (subprocess.TimeoutExpired, OSError):
@@ -102,6 +102,15 @@ def audit_cpp_policy_rules_parity(repo_dir: Path, *, diff_text: Optional[str] = 
             cur_file = line[6:].strip()
         elif line.startswith("+") and not line.startswith("+++"):
             added_lines.append((cur_file, line[1:]))
+
+    # Diff-only checks miss inherited rules and symlinks in staged builds.
+    directory = policy_dir or repo_dir / "cpp/policy"
+    headers = sorted(directory.glob("CivFullControl*.h"))
+    if policy_dir is not None and not headers:
+        raise ValueError(f"No policy headers in {policy_dir}")
+    n_added = len(added_lines)
+    for header in headers:
+        added_lines.extend((str(header), line) for line in header.read_text().splitlines())
 
     cat_c_hits, std_speed_hits = [], []
     for fname, code_line in added_lines:
@@ -122,10 +131,10 @@ def audit_cpp_policy_rules_parity(repo_dir: Path, *, diff_text: Optional[str] = 
                     break
 
     if cat_c_hits:
-        findings.append(_finding("CATEGORY_C_STRATEGIC_OVERRIDE", "P0", "RULES_PARITY", f"Detected {len(cat_c_hits)} Category-C strategic override(s) in cpp/policy/: {cat_c_hits[0]['file']} ({cat_c_hits[0]['rule']})", hard_violation=True, evidence={"hits": cat_c_hits[:10]}))
+        findings.append(_finding("CATEGORY_C_STRATEGIC_OVERRIDE", "P0", "RULES_PARITY", f"Detected {len(cat_c_hits)} Category-C strategic override(s) in policy headers: {cat_c_hits[0]['file']} ({cat_c_hits[0]['rule']})", hard_violation=True, evidence={"hits": cat_c_hits[:10]}))
     if std_speed_hits:
-        findings.append(_finding("STANDARD_SPEED_CONSTANT_IN_QUICK", "P1", "RULES_PARITY", f"Detected {len(std_speed_hits)} Standard-speed constant(s) in cpp/policy/: {std_speed_hits[0]['file']} ({std_speed_hits[0]['rule']})", hard_violation=False, evidence={"hits": std_speed_hits[:10]}))
-    return findings, {"added_lines_scanned": len(added_lines), "category_c_hits": len(cat_c_hits), "standard_speed_hits": len(std_speed_hits)}
+        findings.append(_finding("STANDARD_SPEED_CONSTANT_IN_QUICK", "P1", "RULES_PARITY", f"Detected {len(std_speed_hits)} Standard-speed constant(s) in policy headers: {std_speed_hits[0]['file']} ({std_speed_hits[0]['rule']})", hard_violation=False, evidence={"hits": std_speed_hits[:10]}))
+    return findings, {"added_lines_scanned": n_added, "header_lines_scanned": len(added_lines) - n_added, "category_c_hits": len(cat_c_hits), "standard_speed_hits": len(std_speed_hits)}
 
 
 # --- 2. Sealed Seed Isolation, cp_leak == 0, & engine_sha256 Match ---
@@ -395,7 +404,7 @@ def audit_training_and_batch_invariants(
 
 
 def run_referee_audit(
-    repo_dir: Path, *, out_md_path: Optional[Path] = None, ledger_path: Optional[Path] = None,
+    repo_dir: Path, *, policy_dir: Optional[Path] = None, out_md_path: Optional[Path] = None, ledger_path: Optional[Path] = None,
     candidates_path: Optional[Path] = None, experiments_path: Optional[Path] = None,
     eval_jsonl_path: Optional[Path] = None, expected_engine_sha: str = "", diff_text: Optional[str] = None,
     metrics_path: Optional[Path] = None, npz_path: Optional[Path] = None,
@@ -405,7 +414,7 @@ def run_referee_audit(
     ts_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts))
     eff_out = out_md_path or (repo_dir / "runs" / "referee_audit_latest.md")
 
-    f_rules, d_rules = audit_cpp_policy_rules_parity(repo_dir, diff_text=diff_text)
+    f_rules, d_rules = audit_cpp_policy_rules_parity(repo_dir, diff_text=diff_text, policy_dir=policy_dir)
     f_eval, d_eval = audit_sealed_seeds_and_eval(repo_dir, ledger_path=ledger_path, candidates_path=candidates_path, experiments_path=experiments_path, eval_jsonl_path=eval_jsonl_path, expected_engine_sha=expected_engine_sha)
     f_inv, ceiling_breaches, d_inv = audit_training_and_batch_invariants(repo_dir, metrics_path=metrics_path, npz_path=npz_path, tactical_stats=tactical_stats, eval_cp_leak_rows=int(d_eval.get("eval_cp_leak_rows", 0) or 0))
 
@@ -435,9 +444,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Synchronous Inline Verifier & 4 Architectural Ceiling Detectors")
     for flag, kw in (("--repo-dir", {"type": Path, "default": REPO_ROOT}), ("--out-md", {"type": Path, "default": None}), ("--ledger", {"type": Path, "default": None}), ("--candidates", {"type": Path, "default": None}), ("--experiments", {"type": Path, "default": None}), ("--eval-jsonl", {"type": Path, "default": None}), ("--expected-engine-sha", {"default": ""}), ("--diff-file", {"type": Path, "default": None}), ("--metrics", {"type": Path, "default": None}), ("--npz", {"type": Path, "default": None}), ("--check-ceilings", {"action": "store_true"}), ("--json", {"dest": "as_json", "action": "store_true"})):
         ap.add_argument(flag, **kw)
+    ap.add_argument("--policy-dir", type=Path, help="Inspect complete staged policy headers, following symlinks")
     a = ap.parse_args(argv)
     diff_txt = a.diff_file.read_text(encoding="utf-8", errors="replace") if (a.diff_file and a.diff_file.is_file()) else None
-    res = run_referee_audit(a.repo_dir, out_md_path=a.out_md, ledger_path=a.ledger, candidates_path=a.candidates, experiments_path=a.experiments, eval_jsonl_path=a.eval_jsonl, expected_engine_sha=a.expected_engine_sha, diff_text=diff_txt, metrics_path=a.metrics, npz_path=a.npz)
+    res = run_referee_audit(a.repo_dir, policy_dir=a.policy_dir, out_md_path=a.out_md, ledger_path=a.ledger, candidates_path=a.candidates, experiments_path=a.experiments, eval_jsonl_path=a.eval_jsonl, expected_engine_sha=a.expected_engine_sha, diff_text=diff_txt, metrics_path=a.metrics, npz_path=a.npz)
     if a.as_json:
         print(json.dumps(res, indent=2))
     elif a.check_ceilings:

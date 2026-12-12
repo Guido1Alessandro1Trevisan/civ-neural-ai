@@ -1965,6 +1965,7 @@ def check_sparse_reward_events() -> Dict[str, Any]:
         ([20], False),
         ([174], True),
         ([10, 174, 180], True),
+        ([10, 173, 174, 180], True),
         ([10, 20, 173], True),
         ([10, 173, 180], True),
         ([10, 20, 172], False),
@@ -1972,7 +1973,8 @@ def check_sparse_reward_events() -> Dict[str, Any]:
     ):
         diag = {}
         _call_turn_rewards_compat(retained, -0.36, cap_loss_turn=174, reward_v6_event=True, diag_out=diag)
-        if diag.get("cap_loss_on_capture_turn") != expect_hit:
+        if (diag.get("cap_loss_on_capture_turn") != expect_hit or
+                (174 in retained and diag.get("cap_loss_pen_turn") != 174)):
             reasons.append(f"false capture timing for {retained}")
     snap = fc_eval._row_to_snapshot({"turn": "100", "cities": "3", "improved_plots": "34"})
     gain = worker.compute_r6_milestone_at_turn(100, snap) - worker.compute_r6_milestone_at_turn(
@@ -2036,6 +2038,28 @@ def check_dagger_row_budgets() -> Dict[str, Any]:
     return {"ok": not reasons, "reasons": reasons, "metrics": {"steps": 5, "batch_size": 8}}
 
 
+def check_online_partitions() -> Dict[str, Any]:
+    """Exercise the 12-worker, K=4 batch configuration with two groups per host."""
+    reasons = []
+    spec = {"difficulty_weights": {"king": 1.0}, "peaceful_archipelago_share": 0.0,
+            "map_weights": {"Archipelago": .34, "Continents": .33, "Pangaea": .33}}
+    seen = set()
+    for iteration in (1, 2):
+        maps = {}
+        for vm in range(12):
+            start = worker.batch_seed_start(1850001, iteration, vm, 8, 4)
+            jobs = worker.build_jobs_from_mix_spec(spec, total_games=8, group_k=4,
+                                                   seed_start=start, map_shard=vm)
+            for job in jobs:
+                maps[job["map"]] = maps.get(job["map"], 0) + 1
+                if job["episode_id"] in seen:
+                    reasons.append("overlapping CRN episode blocks")
+                seen.add(job["episode_id"])
+        if sorted(maps.values()) != [32, 32, 32]:
+            reasons.append(f"map shard bias: {maps}")
+    return {"ok": not reasons, "reasons": reasons, "metrics": {"episodes": len(seen)}}
+
+
 def run_gate(
     *,
     engine_profile: str = "v26_space_conv_r6",
@@ -2045,6 +2069,7 @@ def run_gate(
     """Execute all Learning Integrity & Mutation Gate checks and return structured report."""
     t0 = time.monotonic()
     checks: Dict[str, Dict[str, Any]] = {
+        "online_partitions": check_online_partitions(),
         "sparse_reward_events": check_sparse_reward_events(),
         "dagger_row_budgets": check_dagger_row_budgets(),
         "dagger_capital_loss": check_dagger_capital_loss(),

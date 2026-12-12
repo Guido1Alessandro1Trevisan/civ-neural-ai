@@ -252,3 +252,13 @@ def test_zero_torch_and_zero_fc_taste_across_all_4_slim_harness_modules() -> Non
     proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"Import failed: {proc.stderr}"
     assert "OK_SLIM_4" in proc.stdout
+
+
+def test_referee_reads_inherited_staged_war_cooldown(tmp_path):
+    import fc_referee_audit as referee
+    staged = Path(__file__).resolve().parents[1] / "cpp/path2_staged"
+    for version, expected in [(12, True), (13, False)]:
+        findings, stats = referee.audit_cpp_policy_rules_parity(
+            tmp_path, diff_text="", policy_dir=staged / f"wave13-path2-arch-v{version}")
+        assert stats["header_lines_scanned"] > 10000
+        assert bool([f for f in findings if f["hard_violation"]]) == expected

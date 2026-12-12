@@ -76,7 +76,6 @@ enum CityStateDiploAction {
 };
 
 static const int FC_DIPLO_MIN_WAR_TURNS_FOR_PEACE     = 5;
-static const int FC_DIPLO_WAR_DEC_COOLDOWN_TURNS      = 10;
 static const int FC_DIPLO_PEACE_PROP_COOLDOWN_TURNS   = 3;
 static const int FC_DIPLO_RESOURCE_COOLDOWN_TURNS     = 1;
 static const int FC_DIPLO_OPEN_BORDERS_COOLDOWN_TURNS = 2;
@@ -1710,8 +1709,7 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
         if (!bAtWar &&
             kMyTeam.canDeclareWar(eOtherTeam, eMyPlayer) &&
             !kMyTeam.isForcePeace(eOtherTeam) &&
-            !kMyTeam.IsVassalOfSomeone() &&
-            (iTurn - cd.last_war_dec_turn[iSeat] >= FC_DIPLO_WAR_DEC_COOLDOWN_TURNS)) {
+            !kMyTeam.IsVassalOfSomeone()) {
             const float fAdvantage = diplo_detail::ClampF(fMilRatio - 1.0f, -1.0f, 2.0f);
             const float fRisk = (iMyWars > 0 ? 0.80f : 0.0f) + (bDoF ? 0.90f : 0.0f) +
                                 (iMyHap < 0 ? 0.40f : 0.0f) + (iTurn < 35 ? 0.80f : 0.0f);

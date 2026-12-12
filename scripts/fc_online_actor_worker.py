@@ -1461,7 +1461,9 @@ def compute_causal_deity_v4_turn_rewards(
             diag_out.update({"cap_loss_pen_turn": None, "cap_loss_on_capture_turn": None})
         elif r6_event:
             _pen_t = int(cap_pen_turn) if cap_pen_turn is not None else int(uniq_t[-1])
-            _exact_or_prev = 0 <= (cap_t_int - _pen_t) <= 1
+            _exact_or_prev = _pen_t == cap_t_int or (
+                _pen_t == cap_t_int - 1 and cap_t_int not in uniq_t
+            )
             diag_out.update(
                 {
                     "cap_loss_pen_turn": _pen_t,
@@ -2096,12 +2098,24 @@ def load_scenario_bank_entries(bank_dir: Optional[Union[str, Path]]) -> List[Dic
     return out
 
 
+def batch_seed_start(seed_base: int, iteration: int, vm_index: int, games: int, group_k: int) -> int:
+    """Allocate non-overlapping blocks for equal-size workers in a fixed batch lineage."""
+    groups = max(1, math.ceil(games / max(1, group_k)))
+    # Keep familiar 100-seed spacing for small shards. Reserve an entire
+    # fleet per iteration, including temporarily unavailable worker slots.
+    if not 0 <= vm_index < 100:
+        raise ValueError("batch VM index outside the 100 reserved worker slots")
+    stride = max(100, groups)
+    return validate_online_seed(seed_base + (max(0, iteration - 1) * 100 + vm_index) * stride)
+
+
 def build_jobs_from_mix_spec(
     mix_spec: Mapping[str, Any],
     *,
     total_games: int,
     group_k: int = 4,
     seed_start: int = DEFAULT_ONLINE_SEED_BASE,
+    map_shard: Optional[int] = None,
     turns: int = 360,
     temp: float = 0.25,
     temp_schedule: Optional[Sequence[float]] = None,
@@ -2176,25 +2190,18 @@ def build_jobs_from_mix_spec(
                 continue
             rot = (int(seed_start) + d_idx) % len(m_names)
             rot_pairs = map_pairs[rot:] + map_pairs[:rot]
-            raw_dm = [(m, w * d_cnt) for m, w in rot_pairs]
-            dm_cnts = {m: int(math.floor(c)) for m, c in raw_dm}
-            dm_left = d_cnt - sum(dm_cnts.values())
-            for m, c in sorted(raw_dm, key=lambda item: item[1] - math.floor(item[1]), reverse=True):
-                if dm_left <= 0:
-                    break
-                dm_cnts[m] += 1
-                dm_left -= 1
-            d_maps: List[str] = []
-            rot_names = [m for m, _ in rot_pairs]
-            while len(d_maps) < d_cnt:
-                added = False
-                for m in rot_names:
-                    if dm_cnts.get(m, 0) > 0 and len(d_maps) < d_cnt:
-                        d_maps.append(m)
-                        dm_cnts[m] -= 1
-                        added = True
-                if not added:
-                    break
+            # Each worker takes its own contiguous slice of the same weighted
+            # schedule. Independent rounding of 2 groups at .34/.33/.33
+            # always awarded half of every shard to the .34 map.
+            order = map_pairs if map_shard is not None else rot_pairs
+            first = (map_shard or 0) * d_cnt
+            assigned = {m: 0 for m, _ in order}
+            d_maps = []
+            for step in range(first + d_cnt):
+                name, _ = max(order, key=lambda pair: pair[1] * (step + 1) - assigned[pair[0]])
+                assigned[name] += 1
+                if step >= first:
+                    d_maps.append(name)
             for mp in d_maps:
                 rem_buckets[d].append((d, mp, False))
 
@@ -3660,6 +3667,7 @@ def run_streaming_actor(
             total_games=n_wave_games,
             group_k=eff_group_k,
             seed_start=next_seed,
+            map_shard=int(vm_index),
             turns=int(turns),
             temp=float(temp),
             temp_schedule=temp_schedule,
@@ -4230,14 +4238,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(summary, separators=(",", ":")), flush=True)
         return 0
 
-    seed_start = validate_online_seed(
-        int(args.seed_base) + max(0, int(args.iteration) - 1) * 1000 + max(0, int(args.vm_index)) * 100
-    )
+    seed_start = batch_seed_start(args.seed_base, args.iteration, args.vm_index, args.games, args.group_k)
     jobs = build_jobs_from_mix_spec(
         mix_spec,
         total_games=int(args.games),
         group_k=int(args.group_k),
         seed_start=seed_start,
+        map_shard=args.vm_index,
         turns=int(args.turns),
         temp=float(args.temp),
         temp_schedule=temp_sched,

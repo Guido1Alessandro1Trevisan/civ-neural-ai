@@ -336,6 +336,19 @@ def compute_shrunk_max_sub_kl(
     return round(float(shrunk[max_sid]), 6), int(max_sid), shrunk
 
 
+def normalize_training_advantages(train_idx: Any, raw_adv: Any, ret: Any, diff_id: Any,
+                                  seed_t: Any, episode_id_t: Any, **options: Any) -> Tuple[Any, Dict[str, Any]]:
+    """Compute statistics and CRN groups on the training partition only."""
+    if train_idx.numel() == raw_adv.numel():
+        return compute_normalized_advantages(raw_adv, ret, diff_id, seed_t, episode_id_t, **options)
+    args = (raw_adv, ret, diff_id, seed_t, episode_id_t)
+    subset = [x[train_idx] if x is not None else None for x in args]
+    kwargs = {k: v[train_idx] if k.endswith("_t") and v is not None else v for k, v in options.items()}
+    train_adv, stats = compute_normalized_advantages(*subset, **kwargs)
+    # Minibatches index the original rows. Held-out rows are never optimized.
+    return raw_adv.new_zeros(raw_adv.shape).index_copy_(0, train_idx, train_adv), stats
+
+
 def compute_normalized_advantages(
     raw_adv: Any,
     ret: Any,
@@ -5717,7 +5730,8 @@ def cmd_train(args: argparse.Namespace) -> int:
         if "turn" in data
         else None
     )
-    adv, adv_norm_stats = compute_normalized_advantages(
+    adv, adv_norm_stats = normalize_training_advantages(
+        train_idx_t,
         raw_adv,
         ret,
         diff_id,

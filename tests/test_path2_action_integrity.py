@@ -110,3 +110,68 @@ int main() {
         subprocess.run(["c++", "-x", "c++", "-", "-o", exe], input=source, text=True, check=True)
         assert subprocess.run([exe]).returncode == (3 if version == 11 else 0)
         assert ("GET_PLAYER(pEnemyCity->getOwner()).getNumCities()" in units) == (version == 11)
+
+
+def test_remembered_settlement_inputs(tmp_path):
+    """Compile the actual plot filters and yield reads, with a visible positive control."""
+    for version in (12, 13):
+        root = ROOT / f"wave13-path2-arch-v{version}"
+        net = (root / "CivFullControlNet.h").read_text()
+        sites = net.split("std::vector<engine_detail::ScoredSiteSlot> sites;", 1)[1]
+        eligible = sites[sites.index("if (pPlot == NULL"):sites.index("const int dCap")]
+        yields = sites[sites.index("if (pAdj == NULL"):sites.index("const ResourceTypes")]
+        program = """
+#include <cstddef>
+enum { YIELD_FOOD, YIELD_PRODUCTION, NO_PLAYER=-1 };
+struct Plot {
+    int owner, food;
+    bool visible;
+    bool isVisible(int) {return visible;}
+    bool isRevealed(int) {return true;}
+    int getRevealedOwner(int) {return visible ? owner : NO_PLAYER;}
+    bool isWater() {return false;}
+    bool isMountain() {return false;}
+    bool IsNaturalWonder() {return false;}
+    bool isImpassable(int) {return false;}
+    bool isCity() {return false;}
+    bool isOwned() {return owner != NO_PLAYER;}
+    int getOwner() {return owner;}
+    int getYield(int y) {return y == YIELD_FOOD ? food : 0;}
+};
+int main() {
+    int eTeam=0, ePlayer=0, failures=0;
+    for (bool visible : {false,true}) {
+        for (int i=0; i<3; ++i) {
+            Plot plot{i==1 ? 1 : NO_PLAYER, i==2 ? 4 : 2, visible};
+            Plot *pPlot=&plot, *pAdj=&plot;
+            bool accepted=false;
+            float food=0, prod=0;
+            do { """ + eligible + """ accepted=true; } while(false);
+            do { """ + yields + """ } while(false);
+            failures += accepted != (!visible || i!=1);
+            failures += food != (visible ? plot.food : 0);
+        }
+    }
+    return failures;
+}
+"""
+        exe = tmp_path / f"settle{version}"
+        subprocess.run(["c++", "-std=c++11", "-include", "initializer_list", "-x", "c++", "-", "-o", exe],
+                       input=program, text=True, check=True)
+        assert subprocess.run([exe]).returncode == (4 if version == 12 else 0)
+
+
+def test_staged_queue_trade_and_targets():
+    root = ROOT / "wave13-path2-arch-v13"
+    net, empire, units, diplo = [(root / f"CivFullControl{part}.h").read_text()
+                                for part in ("Net", "Empire", "Units", "Diplo")]
+    for header in (net, empire):
+        assert "GetNumTimesOriginCity(city, false)" in header
+        assert "GetTradeConnectionsForPlayer(ePlayer).size()" not in header
+    for header in (diplo, net):
+        assert "kOther.getNumCities()" not in header
+    assert "if (!pEnemyCity && !pDef && hasVisEnemy)" in units
+    assert "target->isInvisible(eTeam, false) || target->IsCombatUnit()" in units
+    assert "if (pLoop->isVisible(eTeam)) {\n                foodSum +=" in units
+    assert "if (!choseCurrent && (bV26ReevalInterrupt || bEmergencyInterrupt)) {\n" \
+           "            summary = empire_detail::CollectEmpireSummary(kPlayer);" in empire

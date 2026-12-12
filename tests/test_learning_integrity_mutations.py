@@ -1996,3 +1996,56 @@ def test_bug101_elimination_next_turn_cap_loss_timing():
             turns, -0.36, cap_loss_turn=cap_t, reward_v6_event=True, diag_out=diag
         )
         assert diag["cap_loss_on_capture_turn"] is expected, (turns, cap_t, diag)
+
+
+def test_batch_seed_and_shard_mutations(monkeypatch):
+    assert gate.check_online_partitions()["ok"]
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "batch_seed_start",
+                      lambda base, it, vm, games, k: base + (it - 1) * 1000 + vm * 100)
+        assert "overlapping CRN episode blocks" in gate.check_online_partitions()["reasons"]
+    original = worker.build_jobs_from_mix_spec
+
+    def local_rounding(*args, **kwargs):
+        kwargs["map_shard"] = None
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(worker, "build_jobs_from_mix_spec", local_rounding)
+    assert any("map shard bias" in s for s in gate.check_online_partitions()["reasons"])
+
+
+def test_training_ignores_held_out_advantages(monkeypatch):
+    torch = pytest.importorskip("torch")
+    import fc_real_bnw_rl as rl
+
+    train = torch.arange(80)
+    ep = torch.arange(100) // 10
+    seed = ep // 4
+    raw = torch.linspace(-1., 1., 100)
+
+    def invariant():
+        def normalize(x):
+            return rl.normalize_training_advantages(
+                train, x, x, ep * 0, seed, ep, turn_t=torch.arange(100),
+                done_t=torch.arange(100) % 10 == 9, crn_grpo=True)[0][train]
+        mutated = raw.clone()
+        mutated[80:] += 2
+        return torch.equal(normalize(mutated), normalize(raw))
+
+    assert invariant()
+    monkeypatch.setattr(rl, "normalize_training_advantages",
+                        lambda idx, *args, **kwargs: rl.compute_normalized_advantages(*args, **kwargs))
+    assert not invariant()
+
+
+def test_capture_penalty_cannot_be_early_when_capture_turn_present(monkeypatch):
+    original = gate._call_turn_rewards_compat
+
+    def early(turns, *args, **kwargs):
+        result = original(turns, *args, **kwargs)
+        if 173 in turns and 174 in turns:
+            kwargs["diag_out"].update(cap_loss_pen_turn=173, cap_loss_on_capture_turn=True)
+        return result
+
+    monkeypatch.setattr(gate, "_call_turn_rewards_compat", early)
+    assert not gate.check_sparse_reward_events()["ok"]
