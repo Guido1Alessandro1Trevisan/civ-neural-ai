@@ -1327,10 +1327,11 @@ inline float EvaluateCitySiteFoW(const CvPlot* pSite,
     float score = 0.0f;
 
     // City center bonuses
-    if (pSite->isFreshWater()) score += 2.2f;
+    const KnownWater water = RevealedWater(pSite, eTeam);
+    if (water.fresh) score += 2.2f;
     if (pSite->isRiver())      score += 1.5f;
     if (pSite->isHills())      score += 1.4f; // +1 prod & defense
-    if (pSite->isCoastalLand()) score += 0.9f;
+    if (water.coastal) score += 0.9f;
     // Adjacent Mountain unlocks Observatory (+50% City Science) & Machu Picchu / Neuschwanstein!
     bool adjMountain = false;
     for (int md = 0; md < static_cast<int>(NUM_DIRECTION_TYPES); ++md) {
@@ -1536,7 +1537,7 @@ inline float ScoreWorkerBuild(CvPlayer& kPlayer,
         int sciGain  = pkImp->GetYieldChange(static_cast<int>(YIELD_SCIENCE));
         int cultGain = pkImp->GetYieldChange(static_cast<int>(YIELD_CULTURE));
 
-        if (pPlot->isFreshWater()) {
+        if (RevealedWater(pPlot, eTeam).fresh) {
             foodGain += pkImp->GetFreshWaterYieldChange(static_cast<int>(YIELD_FOOD));
             prodGain += pkImp->GetFreshWaterYieldChange(static_cast<int>(YIELD_PRODUCTION));
         }
@@ -3304,7 +3305,7 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                 cFound.feat[1] = (adjEnemies > 0 && !bNeedCapital) ? 2.0f : 0.0f;
                 cFound.feat[2] = urgency;
                 cFound.feat[3] = (adjEnemies == 0 || bEscorted) ? 1.0f : 0.3f;
-                cFound.feat[4] = (pCurPlot->isFreshWater() ? 1.0f : 0.0f) + (pCurPlot->isHills() ? 0.5f : 0.0f);
+                cFound.feat[4] = (RevealedWater(pCurPlot, eTeam).fresh ? 1.0f : 0.0f) + (pCurPlot->isHills() ? 0.5f : 0.0f);
                 cFound.feat[5] = 0.0f;
                 cFound.feat[6] = bNeedCapital ? 1.0f : 0.0f;
                 cFound.feat[7] = static_cast<float>(iTurn) / 100.0f;
@@ -3437,7 +3438,7 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                 cMove.feat[1] = static_cast<float>(std::max(1, pathTurns)) * (bNeedCapital ? 3.0f : 0.7f);
                 cMove.feat[2] = bNeedCapital ? (iTurn == 0 ? 1.5f : 0.0f) : 1.0f;
                 cMove.feat[3] = 1.0f;
-                cMove.feat[4] = (sites[i].plot->isFreshWater() ? 1.0f : 0.0f);
+                cMove.feat[4] = (RevealedWater(sites[i].plot, eTeam).fresh ? 1.0f : 0.0f);
                 cMove.feat[5] = static_cast<float>(sites[i].dist) * 0.35f;
                 cMove.feat[6] = static_cast<float>(pathTurns) / 10.0f;
                 cands.push_back(cMove);

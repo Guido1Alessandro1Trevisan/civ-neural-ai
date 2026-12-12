@@ -312,3 +312,82 @@ int main() {
                    input=source, text=True, check=True)
     rows = subprocess.check_output([exe], text=True).splitlines()
     assert rows == ["-1.2 0 0"] * 4 + ["-1.2 0 1", "5.6 1 1", "5.6 1 1", "-1.2 0 1"]
+
+
+@pytest.mark.parametrize("policy", ["policy", "path2_staged/wave13-path2-arch-v15"])
+def test_settlement_frontier_and_spy_destinations(tmp_path, policy):
+    root = CPP / policy
+    core = (root / "CivFullControlCore.h").read_text()
+    net = (root / "CivFullControlNet.h").read_text()
+    units = (root / "CivFullControlUnits.h").read_text()
+    water = core[core.index("inline bool ChartedLake("):].split("#endif", 1)[0]
+    for text in (net, units):
+        assert "->isFreshWater()" not in text and "->isCoastalLand()" not in text
+        assert "RevealedWater(" in text
+    # Revealed tile count alone missed a new sighting at 960050 T60.
+    cache = net[net.index("SettleSitesSlotCache& scSites"):net.index("scSites.valid               = true;")]
+    assert "p->isVisible(eTeam)" in cache and "scSites.visible_plots == visiblePlots" in cache
+    assert "scSites.visible_plots.swap(visiblePlots)" in cache
+    src = r"""
+#include "CivFullControlNet.h"
+#include <cassert>
+using TeamTypes = int;
+using DirectionTypes = int;
+using FeatureTypes = int;
+constexpr int NUM_DIRECTION_TYPES=6, NO_FEATURE=-1;
+struct Feature { bool isAddsFreshWater() const { return true; } };
+struct Globals { Feature f; Feature* getFeatureInfo(int) { return &f; } } GC;
+struct CvPlot {
+    int x;
+    bool known, water;
+    bool isRevealed(int) const { return known; }
+    int getX() const { return x; }
+    int getY() const { return 0; }
+    bool isWater() const { assert(known); return water; }
+    bool isLake() const { assert(known); return true; }
+    bool isRiver() const { assert(known); return false; }
+    int getFeatureType() const { assert(known); return -1; }
+} plots[] = {{0,true,false}, {1,false,false}, {2,false,false}};
+const CvPlot* plotDirection(int x, int, int d) {
+    int next = x + (d == 0 ? 1 : -1);
+    return next >= 0 && next < 3 ? &plots[next] : nullptr;
+}
+""" + water + r"""
+int main() {
+    for (bool wet : {false, true}) {
+        plots[1].water = wet;
+        auto w = RevealedWater(plots,0);
+        assert(!w.fresh && !w.coastal);
+    }
+    plots[1].known = true;
+    assert(RevealedWater(plots,0).coastal && !RevealedWater(plots,0).fresh);
+    plots[2].known = true;
+    assert(RevealedWater(plots,0).fresh);
+    using namespace CivFCNet;
+    static WorldEncodeCache cache;
+    cache.Reset();
+    auto& s = cache.snapshot;
+    CivFC::Candidate c{};
+    c.x=41; c.y=24;
+    auto sub = CivFC::SUB_ESPIONAGE_CONGRESS;
+    for (int i : {3,4,5}) {
+        s.mask[i]=1;
+        s.type_id[i]=i==3 ? TOK_ENEMY_UNIT : TOK_ENEMY_CITY;
+        s.hex_qr[i][0]=i==5 ? 31 : 29;
+        s.hex_qr[i][1]=24;
+    }
+    std::strcpy(c.tag, "SPY_FOREIGN_INTEL");
+    assert(IsSpatialCandidate(sub,c));
+    assert(ResolveCandidatePointerTyped(cache,sub,c,29,24)==4);
+    assert(ResolveCandidatePointerTyped(cache,sub,c,31,24)==5);
+    assert(ResolveCandidatePointerTyped(cache,sub,c,30,24)==-1);
+    std::strcpy(c.tag, "WC_VOTE");
+    assert(!IsSpatialCandidate(sub,c));
+    assert(ResolveCandidatePointerTyped(cache,sub,c,29,24)==-1);
+}
+"""
+    exe = tmp_path / "obs"
+    subprocess.run(["g++", "-std=c++14", "-msse4.1", "-mno-popcnt", "-ffp-contract=off",
+                    "-I", str(root), "-x", "c++", "-", "-o", str(exe)],
+                   input=src, text=True, check=True)
+    subprocess.run([str(exe)], check=True)

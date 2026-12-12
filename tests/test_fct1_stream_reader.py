@@ -753,7 +753,7 @@ class TestFCT1VarlenReader(unittest.TestCase):
             k = 3
             ptr_high = l_w - 1  # tests >127 int16 cand_ptr for L=192
             buf += struct.pack("<I", FCT1_FRAME_DECISION)
-            buf += struct.pack("<2i4BI4h2f", epoch_id * 10, 0, 11, 0, 0, k, epoch_id, 5, 6, 1, 0, -0.5, 0.25)
+            buf += struct.pack("<2i4BI4h2f", epoch_id * 10, 0, 11, 0, 1, k, epoch_id, 5, 6, 1, 0, -0.5, 0.25)
             buf += np.zeros(16, dtype="<f2").tobytes()
             buf += np.array([60, 61, 63], dtype=np.uint8).tobytes()
             buf += np.array([-1, ptr_high, 2], dtype="<i2").tobytes()
@@ -771,6 +771,23 @@ class TestFCT1VarlenReader(unittest.TestCase):
         self.assertEqual([int(d.cand_ptr[1]) for d in stream.decisions], [63, 95, 127, 191])
         self.assertEqual(len(stream.outcomes), 1)
         self.assertEqual(stream.bytes_read, len(buf))
+
+        from civ_ai.civ5.training.fct1_stream_reader import _unpack_rel_2bit
+        for compact, packed in ((False, False), (True, False), (True, True)):
+            traj = cpp_fct1_to_rl_trajectory(bytes(buf), compact_world=compact, pack_world_rel=packed)
+            table = traj["world_table"] if compact else traj
+            self.assertEqual(table["world_feat"].shape, (4, 192, 24))
+            self.assertEqual(traj["cand_ptr"][:, 1].tolist(), [63, 95, 127, 191])
+            for i, w in enumerate(stream.worlds):
+                n = len(w.type_id)
+                rel = table["world_rel"][i]
+                if packed:
+                    rel = _unpack_rel_2bit(rel, l_world=192)
+                np.testing.assert_array_equal(rel[:n, :n], w.get_rel_id())
+                self.assertTrue(np.all(rel[n:] == 3) and np.all(rel[:, n:] == 3))
+                np.testing.assert_array_equal(table["world_feat"][i, :n], w.feat)
+                self.assertFalse(table["world_mask"][i, n:].any())
+                self.assertTrue(np.all(table["world_hex_qr"][i, n:] == -1))
 
 
 if __name__ == "__main__":

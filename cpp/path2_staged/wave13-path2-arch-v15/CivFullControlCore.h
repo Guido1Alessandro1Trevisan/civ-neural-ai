@@ -47,6 +47,50 @@ typedef int PlayerTypes;
 
 namespace CivFC {
 
+#if defined(CVGAMECOREDLLPCH_H) || defined(CIV5_CORE_AVAILABLE)
+// The engine caches water flags from the whole map. A frontier hex can be
+// revealed while the only tile supplying its coast or fresh water is hidden.
+inline bool ChartedLake(const CvPlot* water, TeamTypes team) {
+    // Only consult lake classification once the whole small body and shore
+    // are known. Stop at the vanilla ten-tile limit even on an open ocean.
+    const CvPlot* pending[10] = { water };
+    int count = 1;
+    for (int i = 0; i < count; ++i) {
+        for (int d = 0; d < NUM_DIRECTION_TYPES; ++d) {
+            const CvPlot* n = plotDirection(pending[i]->getX(), pending[i]->getY(), static_cast<DirectionTypes>(d));
+            if (!n) continue;
+            if (!n->isRevealed(team)) return false;
+            if (!n->isWater()) continue;
+            int j = 0;
+            while (j < count && pending[j] != n) ++j;
+            if (j < count) continue;
+            if (count == 10) return false;
+            pending[count++] = n;
+        }
+    }
+    return water->isLake();
+}
+
+struct KnownWater { bool fresh, coastal; };
+
+inline KnownWater RevealedWater(const CvPlot* site, TeamTypes team) {
+    KnownWater result = { false, false };
+    if (!site || !site->isRevealed(team) || site->isWater()) return result;
+    result.fresh = site->isRiver();
+    for (int d = 0; d < NUM_DIRECTION_TYPES; ++d) {
+        const CvPlot* n = plotDirection(site->getX(), site->getY(), static_cast<DirectionTypes>(d));
+        if (!n || !n->isRevealed(team)) continue;
+        if (n->isWater()) {
+            result.coastal = true;
+            if (!result.fresh && ChartedLake(n, team)) result.fresh = true;
+        }
+        const FeatureTypes feature = n->getFeatureType();
+        if (feature != NO_FEATURE && GC.getFeatureInfo(feature)->isAddsFreshWater()) result.fresh = true;
+    }
+    return result;
+}
+#endif
+
 // ============================================================================
 // Constants & Decision Subsystems
 // ============================================================================

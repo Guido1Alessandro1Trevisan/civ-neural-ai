@@ -280,3 +280,79 @@ def test_greedy_worker_coordination_keeps_nonconflicting_actions(tmp_path):
     subprocess.run(["c++", "-x", "c++", "-std=c++11", "-o", exe, "-"], input=source,
                    text=True, check=True)
     subprocess.run([exe], check=True)
+
+
+@pytest.mark.parametrize("presence", [True, False])
+@pytest.mark.parametrize("wrap,x,ok", [(True, 65, True), (False, 65, False), (True, 61, False)])
+def test_reveal_uses_cylindrical_distance(monkeypatch, presence, wrap, x, ok):
+    a, b = _presence_pair(8, (x, 0), (0, 0))
+    if not presence:
+        b = copy.deepcopy(a)
+        b.worlds[1].hex_qr[3] = (0, 0)
+    for stream in (a, b):
+        for world in stream.worlds:
+            world.map_w, world.wrap_x = 66, wrap
+    monkeypatch.setattr(cert, "read_cpp_fct1_stream", lambda p, **kw: {"a": a, "b": b}[p])
+    assert (cert._classify_mid_turn_reveal("a", "b", 55)["verdict"] == "LEGIT_REVEAL") == ok
+
+
+def test_live_unrevealed_water_invariance(monkeypatch):
+    """Replay the frontier counterexample with the frozen G8 elite on a supplied build."""
+    import os
+    import tempfile
+
+    binary = os.getenv("CIV5_FOW_TEST_BINARY")
+    if not binary:
+        pytest.skip("Set CIV5_FOW_TEST_BINARY and CIV5_FOW_TEST_ELITE for live frontier replay")
+    elite = Path(os.environ["CIV5_FOW_TEST_ELITE"]).resolve()
+    assert cert.sha_file(elite) == "b8ce8dedd2cf7c38560af114dd04d6d817666c20f3d7c34482014c9c921cf60f"
+    lua = """
+GameEvents.PlayerDoTurn.Add(function(pid)
+  local turn = Game.GetElapsedGameTurns()
+  if pid ~= 0 or (turn ~= 10 and turn ~= 11) then return end
+  local team = Players[0]:GetTeam()
+  local site, hidden = Map.GetPlot(55,26), Map.GetPlot(54,25)
+  if turn == 10 then
+    assert(not hidden:IsRevealed(team,false) and not hidden:IsWater())
+    assert(hidden:GetOwner()==-1 and hidden:GetNumUnits()==0 and hidden:GetResourceType(-1)==-1)
+    if MUTATE then hidden:SetPlotType(PlotTypes.PLOT_OCEAN,true,false) end
+  end
+  assert(site:IsRevealed(team,false) and not hidden:IsRevealed(team,false))
+  assert(hidden:IsWater()==MUTATE)
+  print("frontier-verified-" .. turn)
+end)
+"""
+    discover = cert.fc_eval._discover_lua_flags
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as tmp:
+        root = Path(tmp)
+        script = root / "probe.lua"
+        monkeypatch.setattr(cert.fc_eval, "_discover_lua_flags",
+                            lambda p: discover(p) + ["--verbose", "--lua", str(script)])
+        streams = []
+        for mode in ("false", "true"):
+            work = root / mode
+            path = root / (mode + ".fct1")
+            script.write_text(lua.replace("MUTATE", mode))
+            env = dict(cert.BASE_ENV, CIV5_FC_PATH2_WORKERS="0", CIV5_FC_FCT1_PATH=str(path),
+                       CIV5_FC_RECORD_BC_PATH=str(work / "choices.jsonl"))
+            result = cert._run_local_game(work, binary=Path(binary).resolve(), checkpoint=elite,
+                                          seed=960050, map_name="Continents", turns=12, env_map=env)
+            assert result == {"rc": 0, "cp_leak": 0, "unhandled": 0}
+            log = (work / "stderr.log").read_text()
+            assert all(f"frontier-verified-{t}" in log for t in (10, 11))
+            streams.append(cert.read_cpp_fct1_stream(path))
+            # The frontier site must actually reach the tokenizer. Offset
+            # (55, 26) is axial (42, 26) in the recorded small map.
+            assert any(w.turn == 11 and np.any(
+                (w.mask > 0) & (w.type_id == 9) & (w.hex_qr == (42, 26)).all(axis=1)
+            ) for w in streams[-1].worlds)
+        for kind in ("worlds", "decisions"):
+            a, b = [[x for x in getattr(s, kind) if x.turn <= 11] for s in streams]
+            assert any(x.turn == 11 for x in a)
+            assert cert._equal_objs(a, b), kind
+
+        def choices(mode):
+            rows = (root / mode / "choices.jsonl").read_text().splitlines()
+            return [row for row in rows if json.loads(row)["turn"] <= 11]
+
+        assert choices("false") == choices("true")

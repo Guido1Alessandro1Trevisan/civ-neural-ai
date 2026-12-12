@@ -2247,3 +2247,20 @@ def test_cap_risk_sidecar_provenance(tmp_path):
     del raw["training_heads_state_dict"]["cap_risk_20t_head.bias"]
     torch.save(raw, path)
     assert not rl.load_critic_sidecar(model, path)["cap_risk_head_trained"]
+
+
+def test_gate_rejects_int8_rl_trajectory_pointer_overflow(monkeypatch):
+    from civ_ai.civ5.training import fct1_stream_reader as reader
+
+    original = reader.cpp_fct1_to_rl_trajectory
+
+    def narrowed(*args, **kwargs):
+        traj = original(*args, **kwargs)
+        if kwargs.get("compact_world"):
+            traj["cand_ptr"] = traj["cand_ptr"].astype(np.int8)
+        return traj
+
+    monkeypatch.setattr(reader, "cpp_fct1_to_rl_trajectory", narrowed)
+    result = gate.check_varlen_fct1_space_signal()
+    assert not result["ok"]
+    assert any("L192: RL trajectory mismatch compact=True" in r for r in result["reasons"])

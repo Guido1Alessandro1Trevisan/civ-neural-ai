@@ -1380,8 +1380,8 @@ def cpp_fct1_to_rl_trajectory(
 
     When `compact_world=True`, stores unique world frames ONCE in `world_table[U_epochs]`
     (`world_feat` fp16, `world_type` uint8, `world_mask` uint8, `world_hex_qr` int16,
-    `world_rel` packed 2-bit uint8 or `[U,64,64]` uint8, `mem_prev` fp16) + `world_row_idx`
-    (`int32[N_keep]`) alongside compact candidate dtypes (`cand_verb` uint8, `cand_ptr` int8,
+    `world_rel` packed 2-bit uint8 or `[U,L,L]` uint8, `mem_prev` fp16) + `world_row_idx`
+    (`int32[N_keep]`) alongside compact candidate dtypes (`cand_verb` uint8, `cand_ptr` int16 for variable worlds or int8 for legacy,
     `cand_rel_qr` int16, `cand_feat` fp16) — shrinking RAM ~10x–30x!
     """
     seat_filter = [int(seat)] if seat is not None else None
@@ -1622,6 +1622,9 @@ def cpp_fct1_to_rl_trajectory(
     if n_keep == 0:
         return _empty_rl_trajectory(map_w=int(map_w), compact_world=compact_world, pack_world_rel=pack_world_rel)
 
+    # Pad retained frames to their largest bucket. Packed relation matrices
+    # need row padding too: the stride of a 64-token frame differs from 192.
+    width = max(len(ordered_pairs[int(i)][2].type_id) for i in keep_indices)
     k_max = max(ordered_pairs[int(orig_idx)][1].num_cands for orig_idx in keep_indices)
     action_idx = np.zeros((n_keep,), dtype=np.int64)
     old_log_probs = np.zeros((n_keep,), dtype=np.float32)
@@ -1640,7 +1643,7 @@ def cpp_fct1_to_rl_trajectory(
         act_qr = np.full((n_keep, 2), -1, dtype=np.int16)
         cand_feat = np.zeros((n_keep, k_max, D_CAND_IN), dtype=np.float16)
         cand_verb = np.zeros((n_keep, k_max), dtype=np.uint8)
-        cand_ptr = np.full((n_keep, k_max), -1, dtype=np.int8)
+        cand_ptr = np.full((n_keep, k_max), -1, dtype=np.int16 if stream.header.is_varlen else np.int8)
         cand_rel_qr = np.full((n_keep, k_max, 2), NON_SPATIAL_REL_SENTINEL, dtype=np.int16)
         cand_mask = np.zeros((n_keep, k_max), dtype=bool)
 
@@ -1673,29 +1676,31 @@ def cpp_fct1_to_rl_trajectory(
             world_epoch_arr[out_i] = int(dec.world_epoch_id)
 
         u_cnt = len(unique_worlds)
-        wt_feat = np.zeros((u_cnt, L_WORLD, D_WORLD_IN), dtype=np.float16)
-        wt_type = np.zeros((u_cnt, L_WORLD), dtype=np.uint8)
-        wt_mask = np.zeros((u_cnt, L_WORLD), dtype=np.uint8)
-        wt_qr = np.full((u_cnt, L_WORLD, 2), -1, dtype=np.int16)
+        wt_feat = np.zeros((u_cnt, width, D_WORLD_IN), dtype=np.float16)
+        wt_type = np.zeros((u_cnt, width), dtype=np.uint8)
+        wt_mask = np.zeros((u_cnt, width), dtype=np.uint8)
+        wt_qr = np.full((u_cnt, width, 2), -1, dtype=np.int16)
         wt_rel = (
-            np.full((u_cnt, _REL_PACKED_BYTES), 0xFF, dtype=np.uint8)
+            np.full((u_cnt, width * width // 4), 0xFF, dtype=np.uint8)
             if pack_world_rel
-            else np.full((u_cnt, L_WORLD, L_WORLD), 3, dtype=np.uint8)
+            else np.full((u_cnt, width, width), 3, dtype=np.uint8)
         )
         wt_mem = np.zeros((u_cnt, D_MEM), dtype=np.float16)
 
         for u_i, w in enumerate(unique_worlds):
-            wt_feat[u_i] = w.feat.astype(np.float16, copy=False)
-            wt_type[u_i] = w.type_id
-            wt_mask[u_i] = w.mask.astype(np.uint8, copy=False)
-            wt_qr[u_i] = w.hex_qr
-            if pack_world_rel and w.rel_packed is not None:
-                wt_rel[u_i] = w.rel_packed
-            elif pack_world_rel:
-                r_flat = w.get_rel_id().reshape(-1) & 0x03
-                wt_rel[u_i] = r_flat[0::4] | (r_flat[1::4] << 2) | (r_flat[2::4] << 4) | (r_flat[3::4] << 6)
+            n = len(w.type_id)
+            wt_feat[u_i, :n] = w.feat
+            wt_type[u_i, :n] = w.type_id
+            wt_mask[u_i, :n] = w.mask
+            wt_qr[u_i, :n] = w.hex_qr
+            if pack_world_rel:
+                packed = w.rel_packed
+                if packed is None:
+                    r = w.get_rel_id().reshape(-1, 4) & 0x03
+                    packed = r[:, 0] | (r[:, 1] << 2) | (r[:, 2] << 4) | (r[:, 3] << 6)
+                wt_rel[u_i].reshape(width, -1)[:n, :n // 4] = packed.reshape(n, -1)
             else:
-                wt_rel[u_i] = w.get_rel_id()
+                wt_rel[u_i, :n, :n] = w.get_rel_id()
             if w.has_mem_plan and w.mem is not None:
                 wt_mem[u_i] = w.mem.astype(np.float16, copy=False)
 
@@ -1739,11 +1744,11 @@ def cpp_fct1_to_rl_trajectory(
         return out_dict
 
     # Legacy dense Pass 2: Materialize dense per-step tensors ONLY for kept rows (unpacking each kept world rel ONCE!)
-    world_feat = np.zeros((n_keep, L_WORLD, D_WORLD_IN), dtype=np.float32)
-    world_type = np.zeros((n_keep, L_WORLD), dtype=np.int64)
-    world_mask = np.zeros((n_keep, L_WORLD), dtype=bool)
-    world_hex_qr = np.full((n_keep, L_WORLD, 2), -1, dtype=np.int64)
-    world_rel = np.full((n_keep, L_WORLD, L_WORLD), 3, dtype=np.uint8)
+    world_feat = np.zeros((n_keep, width, D_WORLD_IN), dtype=np.float32)
+    world_type = np.zeros((n_keep, width), dtype=np.int64)
+    world_mask = np.zeros((n_keep, width), dtype=bool)
+    world_hex_qr = np.full((n_keep, width, 2), -1, dtype=np.int64)
+    world_rel = np.full((n_keep, width, width), 3, dtype=np.uint8)
     mem_prev = np.zeros((n_keep, D_MEM), dtype=np.float32)
 
     act_feat = np.zeros((n_keep, D_ACT_IN), dtype=np.float32)
@@ -1763,11 +1768,12 @@ def cpp_fct1_to_rl_trajectory(
         if rel_unpacked is None:
             rel_unpacked = w.get_rel_id()
             rel_cache[wkey] = rel_unpacked
-        world_feat[out_i] = w.feat
-        world_type[out_i] = w.type_id
-        world_mask[out_i] = w.mask
-        world_hex_qr[out_i] = w.hex_qr
-        world_rel[out_i] = rel_unpacked
+        n = len(w.type_id)
+        world_feat[out_i, :n] = w.feat
+        world_type[out_i, :n] = w.type_id
+        world_mask[out_i, :n] = w.mask
+        world_hex_qr[out_i, :n] = w.hex_qr
+        world_rel[out_i, :n, :n] = rel_unpacked
         if w.has_mem_plan and w.mem is not None:
             mem_prev[out_i] = w.mem
         act_feat[out_i] = dec.act_feat

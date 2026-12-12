@@ -791,6 +791,7 @@ struct WorldEncodeCache {
         bool    valid;
         int32_t turn;
         int32_t revealed_plot_count;
+        std::vector<int> visible_plots;
         int32_t num_cities;
         int32_t cap_plot_idx;
         int32_t num_sites;
@@ -803,6 +804,7 @@ struct WorldEncodeCache {
             valid               = false;
             turn                = -1;
             revealed_plot_count = -1;
+            visible_plots.clear();
             num_cities          = -1;
             cap_plot_idx        = -1;
             num_sites           = 0;
@@ -4035,6 +4037,11 @@ inline WorldEncodeCache::PointerNamespace ActorPointerNamespace(CivFC::Subsystem
 inline bool IsSpatialCandidate(CivFC::Subsystem sub, const CivFC::Candidate& c) {
     if (c.x < 0 || c.y < 0) return false;
     switch (sub) {
+    case CivFC::SUB_ESPIONAGE_CONGRESS:
+        return std::strcmp(c.tag, "SPY_COUNTER_INTEL") == 0 ||
+               std::strcmp(c.tag, "SPY_FOREIGN_INTEL") == 0 ||
+               std::strcmp(c.tag, "SPY_RIG_CS") == 0 ||
+               std::strcmp(c.tag, "SPY_DIPLOMAT") == 0;
     case CivFC::SUB_CITY_PRODUCTION:
     case CivFC::SUB_CITY_CITIZENS:
     case CivFC::SUB_CITY_PURCHASE:
@@ -4047,7 +4054,7 @@ inline bool IsSpatialCandidate(CivFC::Subsystem sub, const CivFC::Candidate& c) 
     case CivFC::SUB_GREAT_PEOPLE:
         return true;
     default:
-        // RESEARCH, POLICY_CIVICS, RELIGION, DIPLOMACY_PROACTIVE, ESPIONAGE_CONGRESS
+        // RESEARCH, POLICY_CIVICS, RELIGION, DIPLOMACY_PROACTIVE, Congress votes
         // NEVER carry map hex coords in (c.x, c.y)!
         return false;
     }
@@ -4060,6 +4067,17 @@ inline int ResolveCandidatePointerTyped(const WorldEncodeCache& cache,
                                         int16_t cr,
                                         int actorId = -1) {
     switch (sub) {
+    case CivFC::SUB_ESPIONAGE_CONGRESS: {
+        if (!IsSpatialCandidate(sub, c) || !IsValidAxial(cq, cr)) return -1;
+        // Never point at a unit or a settlement site sharing the city hex.
+        const auto& w = cache.snapshot;
+        for (int i = SLOT_OWN_CITY_START; i < w.EffectiveLength(); ++i) {
+            if (w.type_id[i] != TOK_OWN_CITY && w.type_id[i] != TOK_ENEMY_CITY &&
+                w.type_id[i] != TOK_CITY_STATE) continue;
+            if (cache.IsSlotAliveForPtr(i) && w.hex_qr[i][0] == cq && w.hex_qr[i][1] == cr) return i;
+        }
+        return -1; // Relative hex still distinguishes off-screen destinations.
+    }
     case CivFC::SUB_DIPLOMACY_PROACTIVE:
 #ifdef MAX_CIV_PLAYERS
         return (c.sub_id >= 0 && c.sub_id < MAX_CIV_PLAYERS)
@@ -4502,7 +4520,11 @@ public:
             act.act_qr[1] = NON_SPATIAL_COORD;
             // v25_2 Fix: Anchor SUB_CITY_PURCHASE act_qr to primary alive own-city token
             // so spatial candidates get exact cand_rel_qr and full cross-attention geometry!
-            if (ctx.sub == CivFC::SUB_CITY_PURCHASE) {
+            if (ctx.sub == CivFC::SUB_CITY_PURCHASE ||
+                (ctx.sub == CivFC::SUB_ESPIONAGE_CONGRESS &&
+                 std::any_of(cands, cands + chunk, [&](const CivFC::Candidate& c) {
+                     return IsSpatialCandidate(ctx.sub, c);
+                 }))) {
                 const int Lsnap = cache.snapshot.EffectiveLength();
                 for (int s = SLOT_OWN_CITY_START; s < Lsnap; ++s) {
                     if (cache.snapshot.type_id[s] == static_cast<uint8_t>(TOK_OWN_CITY) &&
@@ -5282,12 +5304,22 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
             }
         }
         const int32_t capPlotIdx = (pCapPlot != NULL) ? static_cast<int32_t>(pCapPlot->GetPlotIndex()) : -1;
+        // Moving back onto explored terrain can expose a city and change
+        // site exclusion, yields and enemy distance without a new reveal.
+        std::vector<int> visiblePlots;
+        visiblePlots.reserve(scSites.visible_plots.size());
+        for (int i = 0; i < kMap.numPlots(); ++i) {
+            const CvPlot* p = kMap.plotByIndexUnchecked(i);
+            if (p && p->isVisible(eTeam)) visiblePlots.push_back(i);
+        }
         if (!(scSites.valid &&
+              scSites.visible_plots == visiblePlots &&
               scSites.turn == iTurn &&
               scSites.revealed_plot_count == revealedPlotCount &&
               scSites.num_cities == numCities &&
               scSites.cap_plot_idx == capPlotIdx)) {
             scSites.Reset();
+            scSites.visible_plots.swap(visiblePlots);
             int chosen = 0;
             if (pCapPlot != NULL) {
                 std::vector<engine_detail::ScoredSiteSlot> sites;
@@ -5343,8 +5375,9 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                             }
                         }
                     }
-                    const bool fresh = pPlot->isFreshWater();
-                    const bool coast = pPlot->isCoastalLand();
+                    const CivFC::KnownWater water = CivFC::RevealedWater(pPlot, eTeam);
+                    const bool fresh = water.fresh;
+                    const bool coast = water.coastal;
                     const bool hill  = pPlot->isHills();
                     int distEnemy = 30;
                     for (size_t ei = 0; ei < enemyCities.size(); ++ei) {

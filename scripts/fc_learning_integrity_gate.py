@@ -283,6 +283,15 @@ def check_varlen_fct1_space_signal() -> Dict[str, Any]:
         tmp = Path(tmpdir)
         for l_world in ACTIVE_WORLD_BUCKETS:
             payload, expected_high_ptrs = build_golden_space_funnel_fct1_bytes(l_world, is_varlen=True)
+            from civ_ai.civ5.training.fct1_stream_reader import cpp_fct1_to_rl_trajectory
+            for compact in (False, True):
+                # The golden fixture has synthetic origins. Check the standalone
+                # converter independently of the online worker parser.
+                traj = cpp_fct1_to_rl_trajectory(payload, compact_world=compact, include_teacher=True)
+                table = traj["world_table"] if compact else traj
+                ptrs = traj["cand_ptr"][np.arange(3), traj["action_idx"]].tolist()
+                if table["world_feat"].shape[1] != l_world or ptrs != expected_high_ptrs:
+                    reasons.append(f"L{l_world}: RL trajectory mismatch compact={compact} ptrs={ptrs}")
             # Losing even one frame must not promote the surviving prefix to a terminal episode.
             damaged = tmp / "damaged.fct1"
             for cut in (1, bm._OUTCOME.size + 4, bm._OUTCOME.size + 5):

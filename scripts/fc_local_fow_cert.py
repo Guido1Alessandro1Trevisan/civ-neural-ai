@@ -155,6 +155,13 @@ _TOK_EMP, _TOK_OWN_CITY, _TOK_OPP_CIV, _TOK_OWN_UNIT, _TOK_ENEMY_UNIT = 0, 3, 5,
 _MET_DERIVED_EMP_COLS = {21, 22, 23}
 
 
+def _hex_distance(world: Any, a: Sequence[int], b: Sequence[int]) -> int:
+    dq, dr = (int(x) - int(y) for x, y in zip(a, b))
+    width = int(getattr(world, "map_w", 0)) if getattr(world, "wrap_x", False) else 0
+    offsets = (-width, 0, width) if width > 0 else (0,)
+    return min(max(abs(dq + dx), abs(dr), abs(dq + dx + dr)) for dx in offsets)
+
+
 def _classify_token_presence(a: Any, b: Any, prefix: Sequence[Any], seen: set) -> Optional[Dict[str, Any]]:
     """Explain a first divergence where exactly one world token exists in one run only.
 
@@ -198,7 +205,7 @@ def _classify_token_presence(a: Any, b: Any, prefix: Sequence[Any], seen: set) -
             h = tuple(int(v) for v in big.hex_qr[k])
             own = [tuple(int(v) for v in big.hex_qr[r]) for r in range(n)
                    if big.type_id[r] in (_TOK_OWN_CITY, _TOK_OWN_UNIT)]
-            near = any(max(abs(h[0] - o[0]), abs(h[1] - o[1]), abs(h[0] - o[0] + h[1] - o[1])) <= 3
+            near = any(_hex_distance(big, h, o) <= 3
                        for o in own)
             if diff.any() or tuple(big.hex_qr[k]) in seen or not near:
                 continue
@@ -306,8 +313,7 @@ def _classify_mid_turn_reveal(f0: Path, f1: Path, turn: int) -> Dict[str, Any]:
         elif a.type_id[r] == 8:
             # The unit probe moves to one neighbouring hex. Distance to
             # our territory may change, combat properties must stay fixed.
-            dq, dr = (int(u) - int(v) for u, v in zip(x, y))
-            if max(abs(dq), abs(dr), abs(dq + dr)) != 1 or cols - {7}:
+            if _hex_distance(a, x, y) != 1 or cols - {7}:
                 return reject
         else:
             return reject
