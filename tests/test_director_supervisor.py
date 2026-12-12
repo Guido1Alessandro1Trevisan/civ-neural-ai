@@ -535,7 +535,56 @@ def test_level2_independent_research_critic_digest_and_strategic_autonomy(tmp_pa
     assert "Continuous Expert Iteration" in prompt
     assert "$40 diagnostic tranche" in prompt
     assert "$262 scaling reserve" in prompt
+    assert "HIGH-VELOCITY PARALLEL THROUGHPUT" in prompt
     assert "certify Wave 14 binary" not in prompt
+
+
+def test_fast_dispatch_throttles_redundant_scientific_council_and_runs_councils_in_parallel(tmp_path: Path) -> None:
+    cfg = _make_cfg(
+        tmp_path,
+        enable_councils=True,
+        min_dispatch_cooldown_sec=120.0,
+        scientific_council_interval_sec=3600.0,
+        audit_interval_hours=2.0,
+    )
+    council_calls: List[str] = []
+
+    def fake_council(**kw):
+        council_calls.append(kw["kind"])
+        return {"kind": kw["kind"], "report_path": f"/tmp/{kw['kind']}.json", "seats": []}
+
+    t0 = 1_797_000_000.0
+    r1 = sup.run_cycle(
+        cfg,
+        now_ts=t0,
+        provider_runner=lambda *_a: (True, "ok"),
+        council_runner=fake_council,
+    )
+    assert r1["dispatched"] is True
+    assert set(r1["councils"]) == {"bug_hunting", "scientific_research"}
+
+    # 5 minutes later (past 120s cooldown, within 60-min council interval): dispatches immediately with ZERO council delay!
+    council_calls.clear()
+    r2 = sup.run_cycle(
+        cfg,
+        now_ts=t0 + 300.0,
+        provider_runner=lambda *_a: (True, "ok"),
+        council_runner=fake_council,
+    )
+    assert r2["dispatched"] is True
+    assert r2["councils"] == []
+    assert council_calls == []
+
+    # 65 minutes later: scientific_research council runs again automatically!
+    r3 = sup.run_cycle(
+        cfg,
+        now_ts=t0 + 3900.0,
+        provider_runner=lambda *_a: (True, "ok"),
+        council_runner=fake_council,
+    )
+    assert r3["dispatched"] is True
+    assert r3["councils"] == ["scientific_research"]
+
 
 
 

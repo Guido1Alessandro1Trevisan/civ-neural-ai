@@ -17,6 +17,7 @@ every 10-15 minutes with exclusive flock). Responsibilities:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import dataclasses
 import fcntl
 import json
@@ -74,9 +75,10 @@ class DirectorConfig:
     providers: Tuple[str, ...] = DEFAULT_PROVIDERS
     turn_timeout_sec: int = 1800
     audit_interval_hours: float = 2.0
+    scientific_council_interval_sec: float = 3600.0
     active_manifest_stale_sec: float = 2700.0
     max_finished_age_hours: float = 24.0
-    min_dispatch_cooldown_sec: float = 600.0
+    min_dispatch_cooldown_sec: float = 120.0
     enable_councils: bool = True
     enable_specialists: bool = True
 
@@ -342,7 +344,9 @@ def build_director_prompt(
             "so successive neural generations demonstrably beat their own teachers on fresh unseen games! "
             "Distinguish harmful vs no meaningful effect vs inconclusive (size replication panels from paired discordant flips). "
             "Keep the $262 scaling reserve locked until convincing empirical evidence proves reproducible, compounding playing-strength lift on unseen maps/civs "
-            "(short Spot A100 bursts + parallel GPUs `--gpu-tier auto --parallel-gpus 4` for ~2-min supervised distillation and `--keep-warm-sec 240` warm CPU handoff between back-to-back steps ARE authorized for velocity!). !!!",
+            "(short Spot A100 bursts + parallel GPUs `--gpu-tier auto --parallel-gpus 4` for ~2-min supervised distillation and `--keep-warm-sec 240` warm CPU handoff between back-to-back steps ARE authorized for velocity!). "
+            "HIGH-VELOCITY PARALLEL THROUGHPUT (Owner Directive 2026-12-12): Do NOT leave our 44 Spot CPU VMs (4,224 vCPUs) & 2 Spot A100s sitting idle for 20-30 min running one tiny serial audit at a time! "
+            "Actively use the full diagnostic headroom above the locked $262 reserve by running 2-4 INDEPENDENT high-IG tracks concurrently via `runs/claims/` + `setsid nohup` (e.g., Track A: frozen-combat-head clean BC/DAgger `H48` on 2 parallel Spot A100s to close `10.1% -> 16-20%`; Track B: post-breakthrough online RL/CISPO starting from the 10.1% `arm_bc` checkpoint now that King win signal is dense & purchase paralysis is broken; Track C: multi-horizon counterfactual Expert Iteration on `MACRO=3` losses; Track D: FoW-safe inference-time planning on Benchmark #1 to break 25-30%+ King)! !!!",
             "",
         ])
     lines.extend([
@@ -471,11 +475,13 @@ def run_cycle(
                 "reasons": reasons,
             }
 
+        last_sci_council_ts = float(state.get("last_sci_council_ts") or 0.0)
+        sci_council_due = (now - last_sci_council_ts) >= float(cfg.scientific_council_interval_sec)
         councils_to_run: List[str] = []
         if cfg.enable_councils:
             if audit_due or new_bugs:
                 councils_to_run.append("bug_hunting")
-            if newly_finished or not active_waves:
+            if newly_finished or (not active_waves and sci_council_due):
                 councils_to_run.append("scientific_research")
 
         if dry_run:
@@ -522,9 +528,9 @@ def run_cycle(
                 f"new_bugs={[(b['id'], b['severity'], b['title']) for b in new_bugs]};{spec_ctx} "
                 f"READ docs/LAB_BOOK.md, docs/RESEARCH_TASTE.md, and docs/STRATEGY_REGISTRY.jsonl FIRST to avoid repeating documented dead ends and build on calibrated priors."
             )
-            for c_kind in councils_to_run:
+            def _run_one_council(c_kind: str) -> Dict[str, Any]:
                 try:
-                    doss = c_fn(
+                    return c_fn(
                         kind=c_kind,
                         repo_dir=cfg.repo_dir,
                         runs_dir=cfg.runs_dir,
@@ -533,9 +539,14 @@ def run_cycle(
                         context_summary=ctx_summary,
                         surface=audit_surface if c_kind == "bug_hunting" else None,
                     )
-                    council_dossiers.append(doss)
                 except Exception as exc:
-                    council_dossiers.append({"kind": c_kind, "error": f"{type(exc).__name__}:{exc}"})
+                    return {"kind": c_kind, "error": f"{type(exc).__name__}:{exc}"}
+
+            if len(councils_to_run) == 1:
+                council_dossiers.append(_run_one_council(councils_to_run[0]))
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=len(councils_to_run)) as ex:
+                    council_dossiers.extend(ex.map(_run_one_council, councils_to_run))
 
         prompt = build_director_prompt(
             cfg,
@@ -576,6 +587,8 @@ def run_cycle(
             state["handled_bugs"] = sorted(handled_bugs | {int(b["id"]) for b in new_bugs})[-200:]
             if councils_to_run:
                 state["council_cycle_idx"] = council_cycle_idx + 1
+                if "scientific_research" in councils_to_run:
+                    state["last_sci_council_ts"] = now
                 state["last_council_reports"] = [
                     str(d.get("report_path") or d.get("error") or "") for d in council_dossiers
                 ]
@@ -614,7 +627,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--providers", default=",".join(DEFAULT_PROVIDERS))
     ap.add_argument("--turn-timeout-sec", type=int, default=1800)
     ap.add_argument("--audit-interval-hours", type=float, default=2.0)
-    ap.add_argument("--cooldown-sec", type=float, default=600.0)
+    ap.add_argument("--sci-council-interval-min", type=float, default=60.0)
+    ap.add_argument("--cooldown-sec", type=float, default=120.0)
     ap.add_argument("--skip-councils", action="store_true")
     ap.add_argument("--skip-specialists", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
@@ -626,6 +640,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         providers=provs or DEFAULT_PROVIDERS,
         turn_timeout_sec=a.turn_timeout_sec,
         audit_interval_hours=a.audit_interval_hours,
+        scientific_council_interval_sec=max(0.0, float(a.sci_council_interval_min) * 60.0),
         min_dispatch_cooldown_sec=a.cooldown_sec,
         enable_councils=not a.skip_councils,
         enable_specialists=not a.skip_specialists,
