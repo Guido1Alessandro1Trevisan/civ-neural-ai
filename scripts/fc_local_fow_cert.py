@@ -41,6 +41,7 @@ from civ_ai.civ5.training.fct1_stream_reader import (  # noqa: E402
     read_cpp_fct1_stream,
     verify_live_fct1_logprob_parity,
 )
+import fc_eval  # noqa: E402
 
 DEFAULT_DB = "/home/guido/civ5-work/data/equal.db"
 DEFAULT_LUA = "/home/guido/civ5-work/data/lua"
@@ -103,19 +104,15 @@ def _run_local_game(
     work_dir.mkdir(parents=True, exist_ok=True)
     local_db = work_dir / "equal.db"
     shutil.copyfile(DEFAULT_DB, local_db)
-    lua_root = Path(DEFAULT_LUA)
-    lua_dirs = [lua_root / d for d in ("1-base", "2-expansion1", "3-expansion2", "4-maps", "5-community-patch")]
+    lua_flags = fc_eval._discover_lua_flags(Path(DEFAULT_LUA))
+    map_arg = map_name if map_name.endswith(".lua") else f"{map_name}.lua"
     cmd = [
         str(binary),
         "--db", str(local_db),
         "--text-db", "",
         "--logs", "",
-    ]
-    for ld in lua_dirs:
-        if ld.is_dir():
-            cmd.extend(["--scripts", str(ld)])
-    cmd.extend([
-        "--map", map_name,
+        *lua_flags,
+        "--map", map_arg,
         "--size", "WORLDSIZE_SMALL",
         "--speed", "GAMESPEED_QUICK",
         "--handicap", "HANDICAP_PRINCE",
@@ -125,21 +122,22 @@ def _run_local_game(
         "--summary", str(work_dir / "summary.csv"),
         "--events", str(work_dir / "events.csv"),
         "--wars", str(work_dir / "wars.csv"),
-    ])
-    env = os.environ.copy()
+    ]
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CIV5_")}
     env.update(env_map)
     env["CIV5_FULL_CONTROL_MASK"] = "1"
-    env["CIV5_FC_POLICY_PATH"] = str(checkpoint)
-    env["CIV5_FC_MODEL_PATH"] = str(checkpoint)
-    env["CIV5_FC_TEMP"] = "0.0"
+    env["CIV5_FC_WEIGHTS"] = str(checkpoint)
+    env["CIV5_FC_TEMP"] = "0.000"
     env["CIV5_FC_FEAT_SCHEMA"] = "2"
-    env["CIV5_FC_AI_HANDICAP"] = "HANDICAP_KING"
+    env["CIV5_VARIANT_MASK"] = "1"
+    env["CIV5_NN_OPPONENT_HANDICAP"] = "HANDICAP_KING"
+    env["CIV5_NN_OPPONENT_HANDICAP_PCT"] = "100"
     env["CIV5_FC_AUDIT_PATH"] = str(work_dir / "audit.json")
     env["CIV5_FC_TRACE_PATH"] = str(work_dir / "trace.jsonl")
     if Path(DEFAULT_MIMALLOC).is_file():
         env["LD_PRELOAD"] = DEFAULT_MIMALLOC
 
-    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=180)
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=600)
     (work_dir / "stderr.log").write_text(proc.stderr + "\n" + proc.stdout, encoding="utf-8")
     audit_path = work_dir / "audit.json"
     cp_leak, unhandled = -1, -1
