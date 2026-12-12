@@ -1141,6 +1141,17 @@ def run_orchestrate_collect(args: argparse.Namespace) -> None:
             if bad:
                 raise RuntimeError(f"Collection shards failed: {bad}")
 
+            # The remaining work is local. Release cold workers as soon as all
+            # downloads finish, retaining failed stops for the finally retry.
+            if not eff_keep_warm_sec and started:
+                stopped, failed = fleet._stop_vms_checked(started)
+                started = fleet.without_released_vms(started, stopped)
+                if stopped:
+                    fleet.clear_warm_vms([name for name, _ in stopped])
+                    fleet.release_vm_claims(stopped, claims_dir=claims_dir, owner=owner)
+                    claimed = fleet.without_released_vms(claimed, stopped)
+                print(f"[orch-collect] before merge: stopped={len(stopped)} retry={len(failed)}", flush=True)
+
             ov_shards = sorted(out_dir.glob("override_shard_*.npz"))
             df_shards = sorted(out_dir.glob("defer_shard_*.npz"))
             ov_merged = out_dir / "override_merged.npz"

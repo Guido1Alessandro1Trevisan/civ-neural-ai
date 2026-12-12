@@ -304,3 +304,52 @@ def test_distill_tensor_bank_and_ref_logit_cache_match_eager_forward() -> None:
             eager = bank.forward_logits(net, ix, bkt, 66, use_sdpa=False)
         assert torch.allclose(cached[ix], eager, atol=1e-5, rtol=1e-5)
 
+
+
+@pytest.mark.parametrize("case", ["cold", "warm", "merge_error", "stop_retry"])
+def test_collect_releases_cold_workers_before_local_merge(monkeypatch, tmp_path, case):
+    """No worker is needed after download. Keep warm handoffs conditional on successful merges."""
+    import contextlib
+    import subprocess
+    from types import SimpleNamespace
+
+    vm = ("worker", "zone")
+    seen = []
+    f = dag.fleet
+    monkeypatch.setattr(f, "select_and_claim_vms", lambda **kw: ([vm], [vm], kw["claim_owner"]))
+    monkeypatch.setattr(f, "_start_and_prepare_vm", lambda *args, **kw: dict(
+        usable=True, name=vm[0], zone=vm[1], ip="local", binary="engine", remote_root="remote"))
+    monkeypatch.setattr(f, "_claim_heartbeat", lambda *args, **kw: contextlib.nullcontext())
+    monkeypatch.setattr(f, "_ssh_base", lambda ip: ["ssh"])
+    monkeypatch.setattr(f, "_scp_to", lambda *args: None)
+    monkeypatch.setattr(f, "_scp_from", lambda ip, src, dst: seen.append("download"))
+    monkeypatch.setattr(dag.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "4", ""))
+    monkeypatch.setattr(f, "clear_warm_vms", lambda names: None)
+    monkeypatch.setattr(f, "mark_vms_warm", lambda *args, **kw: seen.append("warm"))
+    monkeypatch.setattr(f, "release_vm_claims", lambda vms, **kw: seen.extend("release" for _ in vms))
+
+    def stop(vms):
+        assert vms == [vm]
+        seen.append("stop")
+        if case == "stop_retry" and seen.count("stop") == 1:
+            return [], vms
+        return vms, []
+
+    def merge(*args):
+        seen.append("merge")
+        if case == "merge_error":
+            raise ValueError("damaged shard")
+
+    monkeypatch.setattr(f, "_stop_vms_checked", stop)
+    monkeypatch.setattr(dag.online_rl, "merge_and_validate_npz_shards", merge)
+    args = SimpleNamespace(out_dir=tmp_path, vms=1, tag="test", binary="bin", checkpoint="weights",
+                           keep_warm_sec=240 if case in ("warm", "merge_error") else 0,
+                           collect_mode="bc", macro=3, seed_start=1, n_seeds=3, turns=330, defer_other_cap=80)
+    with pytest.raises(ValueError, match="damaged shard") if case == "merge_error" else contextlib.nullcontext():
+        dag.run_orchestrate_collect(args)
+    assert seen == ["download"] * 3 + {
+        "cold": ["stop", "release", "merge", "merge"],
+        "warm": ["merge", "merge", "warm", "release"],
+        "merge_error": ["merge", "stop", "release"],
+        "stop_retry": ["stop", "merge", "merge", "stop", "release"],
+    }[case]
