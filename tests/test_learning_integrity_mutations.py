@@ -1982,11 +1982,12 @@ def test_sparse_event_mutations_rejected(monkeypatch, fault):
 
 
 def test_bug101_elimination_next_turn_cap_loss_timing():
-    """Bug #101: AI elimination on cap_loss_turn = last_decision_turn + 1 is exact; larger/mid-game gaps fail."""
+    """Bug #101: AI capture on cap_loss_turn = pen_turn + 1 (zero Seat-0 decisions on cap_loss_turn) is exact; diff >= 2 fails."""
     cases = [
         ([10, 20, 173], 174, True),
+        ([10, 173, 180], 174, True),
         ([10, 20, 172], 174, False),
-        ([10, 173, 180], 174, False),
+        ([10, 172, 180], 174, False),
         ([10, 174, 180], 174, True),
     ]
     for turns, cap_t, expected in cases:

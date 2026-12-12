@@ -1966,8 +1966,9 @@ def check_sparse_reward_events() -> Dict[str, Any]:
         ([174], True),
         ([10, 174, 180], True),
         ([10, 20, 173], True),
+        ([10, 173, 180], True),
         ([10, 20, 172], False),
-        ([10, 173, 180], False),
+        ([10, 172, 180], False),
     ):
         diag = {}
         _call_turn_rewards_compat(retained, -0.36, cap_loss_turn=174, reward_v6_event=True, diag_out=diag)
