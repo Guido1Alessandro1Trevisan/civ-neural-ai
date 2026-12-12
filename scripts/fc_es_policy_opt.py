@@ -486,13 +486,21 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
                     for fut in concurrent.futures.as_completed(futs):
                         fut.result()
     finally:
-        if ready_vms:
-            fc_eval_fleet._cleanup_remote_run_dirs(ready_vms, run_id=run_id)
-        if started_vms:
-            print(f"[crn-es] Unconditionally stopping {len(started_vms)} Spot CPU VMs...", flush=True)
-            fc_eval_fleet._stop_vms_checked(started_vms)
-        if claimed_vms:
-            fc_eval_fleet.release_vm_claims(claimed_vms, claims_dir=claims_dir, owner=claim_owner)
+        # Remote directory cleanup can itself fail on a preempted worker.
+        # Always attempt shutdown, and never release a failed stop as a spare.
+        try:
+            if ready_vms:
+                fc_eval_fleet._cleanup_remote_run_dirs(ready_vms, run_id=run_id)
+        finally:
+            failed_stops = []
+            if started_vms:
+                print(f"[crn-es] Unconditionally stopping {len(started_vms)} Spot CPU VMs...", flush=True)
+                _, failed_stops = fc_eval_fleet._stop_vms_checked(started_vms)
+            releasable = fc_eval_fleet.without_released_vms(claimed_vms, failed_stops)
+            if releasable:
+                fc_eval_fleet.release_vm_claims(releasable, claims_dir=claims_dir, owner=claim_owner)
+            if failed_stops:
+                raise RuntimeError(f"CRN-ES stop failed for {failed_stops}")
 
     # Aggregate results and build es_real.cvfc + es_perm.cvfc
     pair_summaries: List[Dict[str, Any]] = []

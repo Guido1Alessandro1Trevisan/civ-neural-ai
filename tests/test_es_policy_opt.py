@@ -113,3 +113,36 @@ def test_pair_seed_stride_gives_disjoint_openings_and_rejects_overlap():
     overlap = argparse.Namespace(seed_start=1300001, seeds_per_pair=48, pair_seed_stride=47)
     with pytest.raises(ValueError):
         es.pair_seed_start(overlap, 1)
+
+
+def test_generation_stops_before_releasing_leases_on_cleanup_failure(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    import pytest
+
+    fleet = es.fc_eval_fleet
+    vms = [("a", "zone"), ("b", "zone")]
+    stopped, released = [], []
+    monkeypatch.setattr(es, "export_perturbed_pair", lambda *a, **kw: ("plus", "minus"))
+    monkeypatch.setattr(fleet, "select_and_claim_vms", lambda **kw: (vms, [], "owner"))
+    monkeypatch.setattr(fleet, "_claim_heartbeat", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(fleet, "_boot_fleet_with_backfill", lambda *a, **kw: [{"name": "a"}])
+    monkeypatch.setattr(es, "_run_pair_on_vm", lambda *a, **kw: tmp_path / "unused")
+
+    def cleanup(*args, **kwargs):
+        raise OSError("cleanup failed")
+
+    def stop(nodes):
+        stopped.extend(nodes)
+        return nodes[:1], nodes[1:]
+
+    monkeypatch.setattr(fleet, "_cleanup_remote_run_dirs", cleanup)
+    monkeypatch.setattr(fleet, "_stop_vms_checked", stop)
+    monkeypatch.setattr(fleet, "release_vm_claims", lambda nodes, **kw: released.extend(nodes))
+    args = SimpleNamespace(base_checkpoint=tmp_path / "base", out_dir=tmp_path, n_pairs=2,
+                           sigma=0.30, noise_seed_base=1, tag="test", vms=2, fleet_offset=0, binary="test")
+    with pytest.raises((OSError, RuntimeError), match="cleanup failed|stop failed"):
+        es.run_es_generation(args)
+    assert stopped == vms
+    assert released == vms[:1]
