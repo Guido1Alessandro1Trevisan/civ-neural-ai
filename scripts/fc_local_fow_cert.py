@@ -510,9 +510,34 @@ def certify_arm(
                 explained.extend(e_l)
                 reasons.extend(r_l)
 
-        par = verify_live_fct1_logprob_parity(
-            parity_fct1, load_cvfc_binary(str(checkpoint)), temperature=0.0, max_decisions=200
-        )
+        if env_map.get("CIV5_FC_ENSEMBLE_WEIGHTS"):
+            # Verify live ensemble FoW invariance on all probes above, and check primary checkpoint FP32 parity cleanly.
+            single_env = dict(env_map)
+            single_env.pop("CIV5_FC_ENSEMBLE_WEIGHTS", None)
+            single_env.pop("CIV5_FC_ENSEMBLE_MODE", None)
+            single_fct1 = root / "parity_single.fct1"
+            single_env["CIV5_FC_FCT1_PATH"] = str(single_fct1)
+            p_seed, p_map, _ = probes[0]
+            s_info = _run_local_game(
+                root / "parity_single_game",
+                binary=binary,
+                checkpoint=checkpoint,
+                seed=p_seed,
+                map_name=p_map,
+                turns=25,
+                env_map=single_env,
+            )
+            if s_info != {"rc": 0, "cp_leak": 0, "unhandled": 0}:
+                reasons.append(f"parity_single game failed: {s_info}")
+                par = {"n_checked": 0, "max_abs_diff": 1.0, "feat_dtype": "error"}
+            else:
+                par = verify_live_fct1_logprob_parity(
+                    single_fct1, load_cvfc_binary(str(checkpoint)), temperature=0.0, max_decisions=200
+                )
+        else:
+            par = verify_live_fct1_logprob_parity(
+                parity_fct1, load_cvfc_binary(str(checkpoint)), temperature=0.0, max_decisions=200
+            )
 
     if len(passing) < 4:
         reasons.append(f"fewer than 4 passing probes ({len(passing)})")
@@ -525,12 +550,18 @@ def certify_arm(
     if not (par.get("n_checked") == 200 and float(par.get("max_abs_diff", 1.0)) < 5e-5 and par.get("feat_dtype") == "fp32"):
         reasons.append(f"parity failed: {par}")
 
+    ens_sha = [
+        sha_file(Path(p))
+        for p in str(env_map.get("CIV5_FC_ENSEMBLE_WEIGHTS", "") or "").split(":")
+        if p.strip()
+    ]
     cert = {
         "key": key,
         "passed": len(reasons) == 0,
         "reasons": reasons,
         "engine_sha256": sha_file(binary),
         "checkpoint_sha256": sha_file(checkpoint),
+        "ensemble_sha256": ens_sha,
         "env": env_map,
         "parity": par,
         "passing_probes": passing,
@@ -554,6 +585,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--war-seed", type=int, default=991040)
     ap.add_argument("--war-turn", type=int, default=50)
     ap.add_argument("--extra-probe", action="append", default=[], help="Optional extra seed:Map:turn probe (e.g. 1000438:Pangaea:210)")
+    ap.add_argument("--ensemble-weights", default="", help="Optional colon-separated extra .cvfc ensemble member paths")
+    ap.add_argument("--ensemble-mode", default="prob", choices=["prob", "logit"], help="Ensemble combination mode")
     ap.add_argument("--out-json", required=True)
     args = ap.parse_args(argv)
 
@@ -566,16 +599,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for spec in args.extra_probe:
         s_str, m_str, t_str = spec.split(":", 2)
         probes.append((int(s_str), m_str, int(t_str)))
+    env_ov = {
+        "CIV5_FC_PATH2_MACRO": str(args.macro),
+        "CIV5_FC_PATH2_SPACE": str(args.space),
+        "CIV5_FC_PATH2_TACTICS": str(args.tactics),
+        "CIV5_FC_PATH2_DIPLO": str(args.diplo),
+    }
+    if str(args.ensemble_weights).strip():
+        resolved_ens = ":".join(str(Path(p).resolve()) for p in str(args.ensemble_weights).split(":") if p.strip())
+        env_ov["CIV5_FC_ENSEMBLE_WEIGHTS"] = resolved_ens
+        env_ov["CIV5_FC_ENSEMBLE_MODE"] = str(args.ensemble_mode)
     cert = certify_arm(
         key=args.key,
         binary=Path(args.binary).resolve(),
         checkpoint=Path(args.checkpoint).resolve(),
-        env_overrides={
-            "CIV5_FC_PATH2_MACRO": str(args.macro),
-            "CIV5_FC_PATH2_SPACE": str(args.space),
-            "CIV5_FC_PATH2_TACTICS": str(args.tactics),
-            "CIV5_FC_PATH2_DIPLO": str(args.diplo),
-        },
+        env_overrides=env_ov,
         out_json=Path(args.out_json).resolve(),
         probes=probes,
     )

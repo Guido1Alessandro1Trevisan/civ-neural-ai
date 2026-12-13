@@ -41,6 +41,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -4232,6 +4233,22 @@ public:
             m_lastActionKeys[i].valid = false;
             m_lastActionInputs[i].Clear();
         }
+        for (size_t e = 0; e < m_ensCaches.size(); ++e) {
+            for (int i = 0; i < CivFC::MAX_SEATS; ++i) {
+                m_ensCaches[e][i].Reset();
+            }
+        }
+    }
+
+    int EnsembleSize() const {
+        return m_model.IsLoaded() ? static_cast<int>(1 + m_ensModels.size()) : 0;
+    }
+
+    bool LoadEnsemblePaths(const std::string& colonPaths,
+                           const std::string& modeStr = std::string(),
+                           bool forceReload = false) {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        return LoadEnsemblePathsLocked(colonPaths, modeStr, forceReload);
     }
 
     int GetCachedSettleSiteCount(int seat, int expectedTurn = -1) const {
@@ -4268,6 +4285,20 @@ public:
                 m_loadedOppWeightsPath.clear();
             }
         }
+        // Optional opt-in multi-policy probability/logit ensemble (CIV5_FC_ENSEMBLE_WEIGHTS, colon-separated).
+        // 100% inert when unset (zero memory/latency overhead, bit-exact single-model parity).
+        const char* ensWeightsEnv = std::getenv("CIV5_FC_ENSEMBLE_WEIGHTS");
+        const std::string ensWeightsStr = (ensWeightsEnv != NULL && ensWeightsEnv[0] != '\0')
+                                              ? std::string(ensWeightsEnv)
+                                              : std::string();
+        const char* ensModeEnv = std::getenv("CIV5_FC_ENSEMBLE_MODE");
+        const std::string ensModeStr = (ensModeEnv != NULL && ensModeEnv[0] != '\0')
+                                           ? std::string(ensModeEnv)
+                                           : std::string("prob");
+        if (!LoadEnsemblePathsLocked(ensWeightsStr, ensModeStr, forceReload)) {
+            return false;
+        }
+
         m_recordSeat0Only = m_oppModel.IsLoaded();
         const char* rec0Env = std::getenv("CIV5_FC_RECORD_SEAT0_ONLY");
         if (rec0Env != NULL && rec0Env[0] == '1') {
@@ -4330,6 +4361,20 @@ public:
             }
         }
 
+        // Optional opt-in multi-policy probability/logit ensemble (CIV5_FC_ENSEMBLE_WEIGHTS, colon-separated).
+        // 100% inert when unset (zero memory/latency overhead, bit-exact single-model parity).
+        const char* ensWeightsEnv = std::getenv("CIV5_FC_ENSEMBLE_WEIGHTS");
+        const std::string ensWeightsStr = (ensWeightsEnv != NULL && ensWeightsEnv[0] != '\0')
+                                              ? std::string(ensWeightsEnv)
+                                              : std::string();
+        const char* ensModeEnv = std::getenv("CIV5_FC_ENSEMBLE_MODE");
+        const std::string ensModeStr = (ensModeEnv != NULL && ensModeEnv[0] != '\0')
+                                           ? std::string(ensModeEnv)
+                                           : std::string("prob");
+        if (!LoadEnsemblePathsLocked(ensWeightsStr, ensModeStr, forceReload)) {
+            return false;
+        }
+
         m_recordSeat0Only = m_oppModel.IsLoaded();
         const char* rec0Env = std::getenv("CIV5_FC_RECORD_SEAT0_ONLY");
         if (rec0Env != NULL && rec0Env[0] == '1') {
@@ -4382,6 +4427,11 @@ public:
             m_lastActionKeys[i].valid = false;
             m_lastActionInputs[i].Clear();
         }
+        for (size_t e = 0; e < m_ensCaches.size(); ++e) {
+            for (int i = 0; i < CivFC::MAX_SEATS; ++i) {
+                m_ensCaches[e][i].Reset();
+            }
+        }
 
         const char* weightsPathEnv = std::getenv("CIV5_FC_WEIGHTS");
         const std::string weightsPathStr = (weightsPathEnv != NULL && weightsPathEnv[0] != '\0')
@@ -4424,6 +4474,20 @@ public:
             }
             m_loadedOppWeightsPath = oppWeightsStr;
             if (outReloadedOpp) *outReloadedOpp = true;
+        }
+
+        // Optional opt-in multi-policy probability/logit ensemble (CIV5_FC_ENSEMBLE_WEIGHTS, colon-separated).
+        // 100% inert when unset (zero memory/latency overhead, bit-exact single-model parity).
+        const char* ensWeightsEnv = std::getenv("CIV5_FC_ENSEMBLE_WEIGHTS");
+        const std::string ensWeightsStr = (ensWeightsEnv != NULL && ensWeightsEnv[0] != '\0')
+                                              ? std::string(ensWeightsEnv)
+                                              : std::string();
+        const char* ensModeEnv = std::getenv("CIV5_FC_ENSEMBLE_MODE");
+        const std::string ensModeStr = (ensModeEnv != NULL && ensModeEnv[0] != '\0')
+                                           ? std::string(ensModeEnv)
+                                           : std::string("prob");
+        if (!LoadEnsemblePathsLocked(ensWeightsStr, ensModeStr, false)) {
+            return false;
         }
 
         m_recordSeat0Only = m_oppModel.IsLoaded();
@@ -4551,6 +4615,88 @@ public:
             std::memcpy(cache.mem, cache.mem_pending, static_cast<size_t>(nCopy) * sizeof(float));
             cache.mem_commit_pending = false;
             cache.mem_committed_turn = ctx.turn;
+        }
+
+        // Optional FoW-safe multi-policy probability/logit ensemble (inert when CIV5_FC_ENSEMBLE_WEIGHTS is unset).
+        const bool useEnsemble = !self->m_ensModels.empty() && !(ctx.seat != 0 && self->m_oppModel.IsLoaded());
+        if (useEnsemble) {
+            const size_t nExtra = self->m_ensModels.size();
+            const float invK = 1.0f / static_cast<float>(1 + nExtra);
+            std::vector<float> accum(static_cast<size_t>(num_cands), 0.0f);
+            std::vector<float> tmpLogits(static_cast<size_t>(num_cands), 0.0f);
+
+            auto accumulateMember = [&](const float* logits) {
+                if (self->m_ensLogitMode) {
+                    double meanV = 0.0;
+                    for (int i = 0; i < num_cands; ++i) meanV += static_cast<double>(logits[i]);
+                    meanV /= static_cast<double>(num_cands);
+                    for (int i = 0; i < num_cands; ++i) {
+                        accum[static_cast<size_t>(i)] += static_cast<float>((static_cast<double>(logits[i]) - meanV) * invK);
+                    }
+                } else {
+                    float maxV = logits[0];
+                    for (int i = 1; i < num_cands; ++i) {
+                        if (logits[i] > maxV) maxV = logits[i];
+                    }
+                    double sumExp = 0.0;
+                    for (int i = 0; i < num_cands; ++i) {
+                        sumExp += std::exp(static_cast<double>(logits[i] - maxV));
+                    }
+                    const double invSum = (sumExp > 1e-30) ? (1.0 / sumExp) : (1.0 / static_cast<double>(num_cands));
+                    for (int i = 0; i < num_cands; ++i) {
+                        const double p = std::exp(static_cast<double>(logits[i] - maxV)) * invSum;
+                        accum[static_cast<size_t>(i)] += static_cast<float>(p * static_cast<double>(invK));
+                    }
+                }
+            };
+
+            accumulateMember(out_logits);
+
+            for (size_t e = 0; e < nExtra; ++e) {
+                const PureCivFormerInference& eModel = *self->m_ensModels[e];
+                WorldEncodeCache& eCache = self->m_ensCaches[e][seatIdx];
+                if (!eCache.has_encoded || eCache.last_epoch_id != cache.last_epoch_id) {
+                    const bool isNewTurn = (cache.snapshot.turn != eCache.last_turn);
+                    eModel.EncodeWorld(cache.snapshot, eCache, isNewTurn);
+                }
+                if (num_cands <= MAX_CANDS) {
+                    const ActionInputs& act = self->m_lastActionInputs[seatIdx];
+                    if (!eModel.ScoreActions(eCache, act, &tmpLogits[0])) {
+                        return false;
+                    }
+                } else {
+                    int offset = 0;
+                    while (offset < num_cands) {
+                        const int chunk = (num_cands - offset > MAX_CANDS) ? MAX_CANDS : (num_cands - offset);
+                        ActionInputs act;
+                        BuildActionInputsForCache(eCache, ctx, cands + offset, chunk, act);
+                        if (!eModel.ScoreActions(eCache, act, &tmpLogits[static_cast<size_t>(offset)])) {
+                            return false;
+                        }
+                        offset += chunk;
+                    }
+                }
+                if (eCache.mem_commit_pending && ctx.turn > 0) {
+                    const int dm = static_cast<int>(eModel.Header().d_mem);
+                    const int nCopy = (dm > 0 && dm <= MAX_D_MEM) ? dm : MAX_D_MEM;
+                    std::memcpy(eCache.mem, eCache.mem_pending, static_cast<size_t>(nCopy) * sizeof(float));
+                    eCache.mem_commit_pending = false;
+                    eCache.mem_committed_turn = ctx.turn;
+                }
+                ++eCache.total_action_scores;
+                accumulateMember(&tmpLogits[0]);
+            }
+
+            if (self->m_ensLogitMode) {
+                for (int i = 0; i < num_cands; ++i) {
+                    out_logits[i] = accum[static_cast<size_t>(i)];
+                }
+            } else {
+                for (int i = 0; i < num_cands; ++i) {
+                    const float p = (accum[static_cast<size_t>(i)] > 1e-12f) ? accum[static_cast<size_t>(i)] : 1e-12f;
+                    out_logits[i] = std::log(p);
+                }
+            }
         }
         ++cache.total_action_scores;
         return true;
@@ -4794,7 +4940,56 @@ private:
               cands_ptr(NULL) {}
     };
 
-    FullControlNetRuntime() : m_recordSeat0Only(false) {}
+    bool LoadEnsemblePathsLocked(const std::string& colonPaths,
+                                 const std::string& modeStr,
+                                 bool forceReload) {
+        m_ensLogitMode = (modeStr == "logit" || modeStr == "LOGIT");
+        if (!forceReload && colonPaths == m_loadedEnsWeightsSpec) {
+            return true;
+        }
+        m_ensModels.clear();
+        m_ensCaches.clear();
+        m_loadedEnsWeightsSpec.clear();
+        if (colonPaths.empty()) {
+            return true;
+        }
+        std::vector<std::string> paths;
+        size_t start = 0;
+        while (start <= colonPaths.size()) {
+            size_t sep = colonPaths.find(':', start);
+            std::string tok = (sep == std::string::npos)
+                                  ? colonPaths.substr(start)
+                                  : colonPaths.substr(start, sep - start);
+            if (!tok.empty()) {
+                paths.push_back(tok);
+            }
+            if (sep == std::string::npos) break;
+            start = sep + 1;
+        }
+        if (paths.size() > 7) {
+            std::fprintf(stderr, "[FC-NET-FATAL] CIV5_FC_ENSEMBLE_WEIGHTS supports at most 7 extra models (got %zu)\n",
+                         paths.size());
+            return false;
+        }
+        for (size_t i = 0; i < paths.size(); ++i) {
+            std::unique_ptr<PureCivFormerInference> mod(new PureCivFormerInference());
+            if (!mod->LoadFromFile(paths[i])) {
+                std::fprintf(stderr, "[FC-NET-FATAL] failed to load CIV5_FC_ENSEMBLE_WEIGHTS[%zu]: %s\n",
+                             i, paths[i].c_str());
+                m_ensModels.clear();
+                m_ensCaches.clear();
+                return false;
+            }
+            m_ensModels.push_back(std::move(mod));
+            std::unique_ptr<WorldEncodeCache[]> caches(new WorldEncodeCache[CivFC::MAX_SEATS]);
+            for (int s = 0; s < CivFC::MAX_SEATS; ++s) caches[s].Reset();
+            m_ensCaches.push_back(std::move(caches));
+        }
+        m_loadedEnsWeightsSpec = colonPaths;
+        return true;
+    }
+
+    FullControlNetRuntime() : m_recordSeat0Only(false), m_ensLogitMode(false) {}
     FullControlNetRuntime(const FullControlNetRuntime&);
     FullControlNetRuntime& operator=(const FullControlNetRuntime&);
 
@@ -4803,7 +4998,11 @@ private:
     PureCivFormerInference m_oppModel;
     std::string            m_loadedWeightsPath;
     std::string            m_loadedOppWeightsPath;
+    std::string            m_loadedEnsWeightsSpec;
     bool                   m_recordSeat0Only;
+    bool                   m_ensLogitMode;
+    std::vector<std::unique_ptr<PureCivFormerInference> > m_ensModels;
+    std::vector<std::unique_ptr<WorldEncodeCache[]> >     m_ensCaches;
     WorldEncodeCache       m_caches[CivFC::MAX_SEATS];
     ActionInputs           m_lastActionInputs[CivFC::MAX_SEATS];
     CachedActionKey        m_lastActionKeys[CivFC::MAX_SEATS];

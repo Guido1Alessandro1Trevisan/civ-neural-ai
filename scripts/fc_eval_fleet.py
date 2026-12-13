@@ -197,7 +197,27 @@ FORWARDED_ENGINE_ENV_KEYS: Tuple[str, ...] = (
     "CIV5_FC_PATH2_DIPLO",
     "CIV5_FC_PATH2_GENOME",
     "CIV5_FC_PATH2_WAR_PORTFOLIO",
+    "CIV5_FC_ENSEMBLE_MODE",
 )
+
+
+def parse_local_ensemble_weights(environ: Optional[Mapping[str, str]] = None) -> List[Path]:
+    """Parse colon-separated local `.cvfc` paths from `CIV5_FC_ENSEMBLE_WEIGHTS` (strictly validated)."""
+    src = os.environ if environ is None else environ
+    raw = str(src.get("CIV5_FC_ENSEMBLE_WEIGHTS", "") or "").strip()
+    if not raw:
+        return []
+    paths = [Path(tok).resolve() for tok in raw.split(":") if tok.strip()]
+    if len(paths) > 7:
+        raise ValueError(f"CIV5_FC_ENSEMBLE_WEIGHTS supports at most 7 extra models (got {len(paths)})")
+    for p in paths:
+        if not p.is_file():
+            raise FileNotFoundError(f"CIV5_FC_ENSEMBLE_WEIGHTS member missing: {p}")
+    return paths
+
+
+def remote_ensemble_weight_names(paths: Sequence[Path]) -> List[str]:
+    return [f"ens_{i:02d}_{p.name}" for i, p in enumerate(paths)]
 
 
 def collect_forwarded_engine_env(environ: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
@@ -208,6 +228,9 @@ def collect_forwarded_engine_env(environ: Optional[Mapping[str, str]] = None) ->
         val = str(src.get(key, "") or "").strip()
         if val != "":
             out[key] = val
+    ens_paths = parse_local_ensemble_weights(src)
+    if ens_paths:
+        out["CIV5_FC_ENSEMBLE_SHA256"] = ",".join(fc_eval.sha256_file(p)[:16] for p in ens_paths)
     return out
 
 
@@ -1101,6 +1124,17 @@ def _start_and_prepare_vm(
             [*_ssh_base(ip), f'test "$(sha256sum {shlex.quote(remote)} | cut -d " " -f1)" = {digest}'],
             check=True, timeout=SSH_PREP_TIMEOUT_SEC,
         )
+    ens_locals = parse_local_ensemble_weights()
+    ens_remote_paths: List[str] = []
+    for ens_name, ens_local in zip(remote_ensemble_weight_names(ens_locals), ens_locals):
+        remote = f"{remote_root}/weights/{ens_name}"
+        _scp_to([ens_local], ip, remote, timeout=SCP_TIMEOUT_SEC)
+        digest = fc_eval.sha256_file(ens_local)
+        subprocess.run(
+            [*_ssh_base(ip), f'test "$(sha256sum {shlex.quote(remote)} | cut -d " " -f1)" = {digest}'],
+            check=True, timeout=SSH_PREP_TIMEOUT_SEC,
+        )
+        ens_remote_paths.append(remote)
     print(f"[fleet] {name} ({zone}, {ip}, {machine_type or 'unknown'}) ready in {time.monotonic() - t0:.1f}s", flush=True)
     return {
         "name": name,
@@ -1109,6 +1143,7 @@ def _start_and_prepare_vm(
         "remote_root": remote_root,
         "machine_type": machine_type,
         "binary": effective_binary,
+        "ensemble_remote_weights": ":".join(ens_remote_paths),
         "usable": True,
     }
 
@@ -1650,6 +1685,9 @@ def _run_shard(
     remote_work_fallback = f"/tmp/fc_fleet_work_{shard_idx}{suffix}"
     remote_work_shm = f"/dev/shm/fc_fleet_work_{shard_idx}{suffix}_$$"
     engine_env = collect_forwarded_engine_env()
+    engine_env.pop("CIV5_FC_ENSEMBLE_SHA256", None)
+    if vm.get("ensemble_remote_weights"):
+        engine_env["CIV5_FC_ENSEMBLE_WEIGHTS"] = str(vm["ensemble_remote_weights"])
     env_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in engine_env.items())
     py_entry = f"PYTHONPATH={rr}/src python3 {rr}/scripts/fc_eval.py"
     if env_prefix:
