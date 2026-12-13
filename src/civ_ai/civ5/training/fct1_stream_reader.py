@@ -1077,6 +1077,31 @@ def _cpp_exact_chosen_log_prob(
     return float(math.log(chosen_p if chosen_p > 1e-12 else 1e-12))
 
 
+# Committed-plan ambiguity tolerance. It must sit below the 5e-5 log-prob parity bound: a looser
+# value lets a raw plan that differs from the committed EMA plan by up to the tolerance feed
+# [PLAN], which shifts log-probs by more than the bound (Bug #181, G15 centre, 4.8e-4 -> 1.2e-3).
+PLAN_AMBIGUITY_TOL = 1e-5
+
+
+def plan_blend_residual(rec: np.ndarray, prev: Optional[np.ndarray], fresh: np.ndarray) -> float:
+    """Max abs error of explaining committed plan `rec` as `(1 - g) * prev + g * fresh`, g in [0, 1].
+
+    Covers a held plan (g = 0), an exact fresh plan (g = 1) and the turn-boundary EMA blend.
+    Without a previous committed plan only the fresh plan can explain `rec`.
+    Diagnostic only: the stream omits world frames for epochs without recorded decisions, so a
+    blend made in an unrecorded epoch leaves a residual (about 5e-4 on certified G8 streams).
+    """
+    rec = np.asarray(rec, dtype=np.float64)
+    fresh = np.asarray(fresh, dtype=np.float64)
+    if prev is None:
+        return float(np.abs(rec - fresh).max())
+    prev = np.asarray(prev, dtype=np.float64)
+    step = fresh - prev
+    denom = float(step @ step)
+    g = 0.0 if denom <= 1e-18 else min(1.0, max(0.0, float((rec - prev) @ step) / denom))
+    return float(np.abs(rec - (prev + g * step)).max())
+
+
 @torch.no_grad()
 def verify_live_fct1_logprob_parity(
     fct1_path: Union[str, os.PathLike[str]],
@@ -1103,6 +1128,13 @@ def verify_live_fct1_logprob_parity(
     mem_by_seat: Dict[int, torch.Tensor] = {}
     last_turn_by_seat: Dict[int, Optional[int]] = {}
     encoded_cache: Dict[Tuple[int, int], Tuple[torch.Tensor, CppWorldFrame]] = {}
+    committed_plan_by_seat: Dict[int, np.ndarray] = {}
+    plan_stats: Dict[str, float] = {"override_worlds": 0, "max_residual": 0.0}
+    plan_tol = (
+        float(PLAN_AMBIGUITY_TOL)
+        if stream.header.feat_dtype == CPP_FCT1_DTYPE_FP32
+        else max(float(PLAN_AMBIGUITY_TOL), 5e-4)
+    )
 
     def _encode_seat_world(w: CppWorldFrame) -> torch.Tensor:
         key = (w.seat, w.world_epoch_id)
@@ -1131,12 +1163,14 @@ def verify_live_fct1_logprob_parity(
             rec_plan = torch.from_numpy(w.plan_probs).unsqueeze(0).to(dev)
             rec_mem = torch.from_numpy(w.mem).unsqueeze(0).to(dev)
             plan_err_tracked = float((plan_probs - rec_plan).abs().max().item())
-            if plan_err_tracked > 5e-4:
+            fresh_candidates = [plan_probs]
+            if plan_err_tracked > plan_tol:
                 # Stream may have started mid-game or recorded mem_prev directly; test rec_mem as mem_prev
                 H_alt, mem_next_alt, plan_alt = model.encode_world(
                     wf_t, wt_t, wm_t, wqr_t, wrel_t, mem_prev=rec_mem, map_w=eff_map_w
                 )
                 plan_err_alt = float((plan_alt - rec_plan).abs().max().item())
+                fresh_candidates.append(plan_alt)
                 if plan_err_alt < plan_err_tracked:
                     H_world, mem_next, plan_probs = H_alt, mem_next_alt, plan_alt
                     used_mem_prev = rec_mem
@@ -1144,7 +1178,14 @@ def verify_live_fct1_logprob_parity(
                 # Under CIV5_FC_V24_PLAN_PERSIST=1, C++ feeds the committed multi-turn plan_probs
                 # into the [PLAN] token while recording that exact committed vector in w.plan_probs
                 # and exact pre-GRU cache.mem_prev_used in w.mem (Bug #71).
-                if plan_err_tracked > 5e-4:
+                if plan_err_tracked > plan_tol:
+                    # The recorded plan is trusted as [PLAN] input only if the Python plan head explains it.
+                    prev_plan = committed_plan_by_seat.get(w.seat)
+                    plan_stats["override_worlds"] += 1
+                    plan_stats["max_residual"] = max(
+                        plan_stats["max_residual"],
+                        min(plan_blend_residual(w.plan_probs, prev_plan, f[0].detach().cpu().numpy()) for f in fresh_candidates),
+                    )
                     try:
                         H_ov, mem_next_ov, plan_ov = model.encode_world(
                             wf_t,
@@ -1160,6 +1201,8 @@ def verify_live_fct1_logprob_parity(
                         used_mem_prev = rec_mem
                     except TypeError:
                         pass
+
+            committed_plan_by_seat[w.seat] = np.array(w.plan_probs, dtype=np.float64)
 
             # Decide whether C++ called EncodeWorld with update_turn_mem=true or false,
             # while keeping full FP32 `mem_next` / `used_mem_prev` to avoid FP16 drift across turns!
@@ -1263,6 +1306,8 @@ def verify_live_fct1_logprob_parity(
         "mean_abs_diff": float(sum(diffs) / n_checked) if n_checked > 0 else 0.0,
         "n_checked": n_checked,
         "feat_dtype": stream.header.dtype_name,
+        "plan_override_worlds": int(plan_stats["override_worlds"]),
+        "plan_commit_max_residual": float(plan_stats["max_residual"]),
         **worst_info,
     }
 

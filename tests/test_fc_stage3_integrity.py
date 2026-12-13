@@ -296,16 +296,40 @@ def test_reveal_uses_cylindrical_distance(monkeypatch, presence, wrap, x, ok):
     assert (cert._classify_mid_turn_reveal("a", "b", 55)["verdict"] == "LEGIT_REVEAL") == ok
 
 
+_G8_SHA = "b8ce8dedd2cf7c38560af114dd04d6d817666c20f3d7c34482014c9c921cf60f"
+
+
+def _frontier_checkpoint(env):
+    """Keep the historical fixture pinned. Other weights need an independent manifest pin."""
+    checkpoint = Path(env["CIV5_FOW_TEST_ELITE"]).resolve()
+    expected = env.get("CIV5_FOW_TEST_CHECKPOINT_SHA256", _G8_SHA)
+    if cert.sha_file(checkpoint) != expected:
+        raise ValueError("frontier checkpoint differs from the expected SHA-256")
+    return checkpoint
+
+
+def test_frontier_checkpoint_requires_explicit_candidate_pin(tmp_path):
+    candidate = tmp_path / "candidate.cvfc"
+    candidate.write_bytes(b"candidate")
+    env = {"CIV5_FOW_TEST_ELITE": str(candidate)}
+    with pytest.raises(ValueError, match="SHA-256"):
+        _frontier_checkpoint(env)
+    env["CIV5_FOW_TEST_CHECKPOINT_SHA256"] = cert.sha_file(candidate)
+    assert _frontier_checkpoint(env) == candidate
+    candidate.write_bytes(b"substituted")
+    with pytest.raises(ValueError, match="SHA-256"):
+        _frontier_checkpoint(env)
+
+
 def test_live_unrevealed_water_invariance(monkeypatch):
-    """Replay the frontier counterexample with the frozen G8 elite on a supplied build."""
+    """Replay the frontier counterexample with G8 or an explicitly pinned candidate."""
     import os
     import tempfile
 
     binary = os.getenv("CIV5_FOW_TEST_BINARY")
     if not binary:
         pytest.skip("Set CIV5_FOW_TEST_BINARY and CIV5_FOW_TEST_ELITE for live frontier replay")
-    elite = Path(os.environ["CIV5_FOW_TEST_ELITE"]).resolve()
-    assert cert.sha_file(elite) == "b8ce8dedd2cf7c38560af114dd04d6d817666c20f3d7c34482014c9c921cf60f"
+    elite = _frontier_checkpoint(os.environ)
     lua = """
 GameEvents.PlayerDoTurn.Add(function(pid)
   local turn = Game.GetElapsedGameTurns()
@@ -420,3 +444,61 @@ def test_explained_probe_never_substitutes_for_pass(tmp_path, monkeypatch, retry
     assert len(result["passing_probes"]) == (5 if retry == "pass" else 4)
     assert attempts == {"pass": [50, 49, 51, 45, 40], "unexplained": [50, 49],
                         "exhausted": [50, 49, 51, 45, 40, 35]}[retry]
+
+
+@pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
+def test_merchant_buyback_only_credits_major_players(tmp_path, newline):
+    """G16 seed 1332438 crashed when a minor held the buyer's original capital."""
+    import shutil
+    import subprocess
+    import build_and_verify_v26_varlen as build
+
+    cpp = tmp_path / "cpd/CvGameCoreDLL_Expansion2/CvPlayer.cpp"
+    cpp.parent.mkdir(parents=True)
+    fixture = r"""
+#include <cassert>
+constexpr int MAX_MAJOR_CIVS = 22;
+struct Player {
+    int transfers = 0, credit = 0, holy = 0;
+    bool original = true;
+    int GetID() { return 1; }
+    bool IsOriginalCapitalForPlayer(int) { return original; }
+    Player* GetDiplomacyAI() { return this; }
+    void SetPlayerReturnedCapital(int p, bool value) {
+        assert(p >= 0 && p < MAX_MAJOR_CIVS && value);
+        ++credit;
+    }
+    void acquireCity(int eOldOwner) {
+        ++transfers;
+        Player* pCity = this;
+		if (pCity->IsOriginalCapitalForPlayer(GetID()))
+		{
+			GetDiplomacyAI()->SetPlayerReturnedCapital(eOldOwner, true);
+		}
+        else ++holy;
+    }
+};
+int main() {
+    Player p;
+    for (int i = -1; i <= 63; ++i) p.acquireCity(i);
+    assert(p.transfers == 65 && p.credit == 22 && p.holy == 0);
+    p.original = false;
+    p.acquireCity(0);
+    assert(p.transfers == 66 && p.credit == 22 && p.holy == 1);
+}
+"""
+    original = fixture.encode().replace(b"\n", newline)
+    cpp.write_bytes(original)
+    patch = build._ensure_returned_capital_patch_script()
+    exec(patch, {"src": tmp_path})
+    fixed = cpp.read_bytes()
+    exec(patch, {"src": tmp_path})
+    assert fixed == cpp.read_bytes() and fixed.count(newline) == original.count(newline) + 1
+    binary = tmp_path / "buyback"
+    subprocess.run([shutil.which("c++") or "clang++", "-std=c++11", str(cpp), "-o", str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)
+    for drift in [original * 2, original.replace(b"eOldOwner", b"other")]:
+        cpp.write_bytes(drift)
+        with pytest.raises(RuntimeError, match="Unexpected returned-capital"):
+            exec(patch, {"src": tmp_path})
+        assert cpp.read_bytes() == drift

@@ -179,3 +179,48 @@ def test_bug71_live_plan_persist_and_macro_eps_fp32_parity() -> None:
         )
         assert res["n_checked"] >= 50
         assert res["max_abs_diff"] < 5e-5, f"Expected FP32 parity <5e-5, got {res}"
+
+
+def test_plan_blend_residual_explains_hold_fresh_and_ema() -> None:
+    from civ_ai.civ5.training.fct1_stream_reader import plan_blend_residual
+
+    prev, fresh = [0.4, 0.6], [0.0, 1.0]
+    assert plan_blend_residual(prev, prev, fresh) < 1e-12  # held
+    assert plan_blend_residual(fresh, prev, fresh) < 1e-12  # exact fresh
+    assert plan_blend_residual([0.34, 0.66], prev, fresh) < 1e-12  # EMA g = 0.15
+    assert plan_blend_residual(fresh, None, fresh) < 1e-12  # first frame
+    assert abs(plan_blend_residual([0.5, 0.4], prev, fresh) - 0.2) < 1e-9  # off the segment
+    assert abs(plan_blend_residual([0.3, 0.7], None, fresh) - 0.3) < 1e-9
+
+
+def test_bug181_plan_ambiguity_tolerance_below_parity_bound(monkeypatch) -> None:
+    """G15 Emperor ES centre: at T16 the raw Python plan differs from the committed EMA plan by 4.8e-4.
+
+    The old 5e-4 ambiguity threshold kept the raw plan and reported a 1.2e-3 log-prob gap for
+    weights whose C++ and Python outputs agree to 2e-6 once the committed plan feeds [PLAN].
+    """
+    import civ_ai.civ5.training.fct1_stream_reader as reader
+
+    assert reader.PLAN_AMBIGUITY_TOL < 5e-5
+    bin_path = REPO_ROOT / "runs/bin/v15-frontier-avx2"
+    weights_path = REPO_ROOT / "runs/arb1035_es/gen15/es_real.cvfc"
+    if not (bin_path.is_file() and weights_path.is_file() and Path("/home/guido/civ5-work/data/equal.db").is_file()):
+        pytest.skip("Local frontier binary or G15 centre unavailable")
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    import fc_local_fow_cert as cert
+
+    if cert.sha_file(weights_path) != "05559efd3426b5e16a415c51bc66eca41c80669ab79f69f55a57cbbca1e85ce4":
+        pytest.skip("G15 centre differs from the recorded counterexample")
+    model = cert.load_cvfc_binary(str(weights_path))
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as td:
+        fct1 = Path(td) / "g.fct1"
+        env = dict(cert.BASE_ENV, CIV5_FC_PATH2_WORKERS="0", CIV5_FC_FCT1_PATH=str(fct1))
+        info = cert._run_local_game(Path(td) / "game", binary=bin_path.resolve(), checkpoint=weights_path.resolve(),
+                                    seed=991040, map_name="Pangaea", turns=25, env_map=env)
+        assert info == {"rc": 0, "cp_leak": 0, "unhandled": 0}
+        fixed = reader.verify_live_fct1_logprob_parity(fct1, model, temperature=0.0, max_decisions=200)
+        monkeypatch.setattr(reader, "PLAN_AMBIGUITY_TOL", 5e-4)
+        legacy = reader.verify_live_fct1_logprob_parity(fct1, model, temperature=0.0, max_decisions=200)
+    assert fixed["n_checked"] >= 100 and fixed["max_abs_diff"] < 5e-5, fixed
+    assert legacy["max_abs_diff"] > 5e-4, legacy
+    assert fixed["plan_override_worlds"] > 0 and "plan_commit_max_residual" in fixed

@@ -287,6 +287,34 @@ def missing_host_leader_fix_markers(binary_bytes: bytes) -> List[str]:
     return [m.decode() for m in HOST_LEADER_FIX_MARKERS if m not in binary_bytes]
 
 
+def _ensure_returned_capital_patch_script() -> str:
+    """Keep city-state purchases out of the major-only returned-capital array.
+
+    A merchant can acquire its own original capital from a minor. Preserve
+    the transfer, traded flag and branch ordering, including the holy-city
+    else clause. Only the major diplomacy write has an index restriction.
+    """
+    return r"""
+player_cpp = src / "cpd/CvGameCoreDLL_Expansion2/CvPlayer.cpp"
+player_bytes = player_cpp.read_bytes()
+newline = b"\r\n" if b"\r\n" in player_bytes else b"\n"
+capital_prefix = newline.join([
+    b"\t\tif (pCity->IsOriginalCapitalForPlayer(GetID()))",
+    b"\t\t{",
+    b"",
+])
+credit = b"\t\t\tGetDiplomacyAI()->SetPlayerReturnedCapital(eOldOwner, true);"
+before = capital_prefix + credit
+after = capital_prefix + b"\t\t\tif (eOldOwner >= 0 && eOldOwner < MAX_MAJOR_CIVS)" + newline + b"\t" + credit
+if player_bytes.count(before) + player_bytes.count(after) != 1:
+    raise RuntimeError("Unexpected returned-capital code in CvPlayer::acquireCity")
+if before in player_bytes:
+    player_cpp.write_bytes(player_bytes.replace(before, after, 1))
+if player_cpp.read_bytes().count(after) != 1:
+    raise RuntimeError("Missing major-player guard on returned capital")
+"""
+
+
 def _ensure_host_bug68_leader_patch_script() -> str:
     """Return plain (non-f-string) Python code to idempotently patch host/main.cpp for Bug #68."""
     return r'''
@@ -551,7 +579,7 @@ for hname, want_sha in {header_shas!r}.items():
 """ + _ensure_host_fcst_patch_script() + """
 
 # Ensure host/main.cpp assigns canonical LeaderHead per random Civilization (Bug #68 permanent fix)
-""" + _ensure_host_bug68_leader_patch_script() + f"""
+""" + _ensure_host_bug68_leader_patch_script() + _ensure_returned_capital_patch_script() + f"""
 
 # Ensure CvPlayerAI::AI_conquerCity invokes CivFC::RunFullControlConquerCity when full control is active
 player_ai_cpp = src / "cpd/CvGameCoreDLL_Expansion2/CvPlayerAI.cpp"
