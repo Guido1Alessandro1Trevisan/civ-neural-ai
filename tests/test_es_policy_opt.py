@@ -588,6 +588,42 @@ def test_es_fitness_v2_tempo_strict_win_dominance_and_anti_turtle():
     assert active_contender > passive_turtle + 3.0
 
 
+def test_bug216_v3_deity_tempo_snapshots_milestones_embarked_and_win_dominance():
+    """Bug #216 + v3_deity_tempo: reads snapshots.t150/t100.sci, rewards Quick Deity edu/plastics, penalizes embarked losses, keeps strict win dominance."""
+    worst_win = es.compute_es_fitness({
+        "official_win": True, "non_time_win": False, "end_turn": 330,
+        "cap_lost": True, "cap_loss_turn": 20, "ss_parts_added": 0, "t200_sci": 0,
+        "major_combat_kills": 0, "major_combat_losses": 50, "units_lost_embarked": 20,
+        "bankrupt_turns": 20, "unhappy_turns": 20,
+    }, fitness_mode="v3_deity_tempo")
+    best_non_win = es.compute_es_fitness({
+        "official_win": False, "non_time_win": False, "end_turn": 330,
+        "cap_lost": False, "apollo_done_turn": 195, "ss_parts_added": 6, "t200_sci": 800,
+        "snapshots": {"t100": {"sci": 140}, "t150": {"sci": 350}},
+        "edu_turn": 80, "plastics_turn": 148,
+        "major_combat_kills": 80, "major_combat_losses": 0, "units_lost_embarked": 0,
+        "bankrupt_turns": 0, "unhappy_turns": 0,
+    }, fitness_mode="v3_deity_tempo")
+    assert worst_win > best_non_win + 3.0
+
+    # Must actually read nested snapshots["t150"]["sci"] and snapshots["t100"]["sci"] (Bug #216)
+    base = {
+        "official_win": False, "cap_lost": False, "end_turn": 300,
+        "t200_sci": 300, "major_combat_kills": 10, "major_combat_losses": 15,
+        "bankrupt_turns": 10, "unhappy_turns": 20, "edu_turn": 115, "plastics_turn": 200,
+        "units_lost_embarked": 0, "snapshots": {"t100": {"sci": 40}, "t150": {"sci": 140}},
+    }
+    faster_sci = dict(base, snapshots={"t100": {"sci": 85}, "t150": {"sci": 230}}, edu_turn=88, plastics_turn=162)
+    emb_hemorrhage = dict(base, units_lost_embarked=12)
+    f_base = es.compute_es_fitness(base, fitness_mode="v3_deity_tempo")
+    f_fast = es.compute_es_fitness(faster_sci, fitness_mode="v3_deity_tempo")
+    f_emb = es.compute_es_fitness(emb_hemorrhage, fitness_mode="v3_deity_tempo")
+    f_t150_only = es.compute_es_fitness(dict(base, snapshots={"t100": {"sci": 40}, "t150": {"sci": 230}}), fitness_mode="v3_deity_tempo")
+    assert f_t150_only > f_base + 0.25
+    assert f_fast > f_base + 1.3
+    assert f_base > f_emb + 0.35
+
+
 def test_bug214_cumulative_perm_control_norm_matched_and_orthogonal(tmp_path):
     """Bug #214: Cumulative multi-gen ES null must start from G8, match per-tensor L2 norm, and have ~0 cosine."""
     import torch

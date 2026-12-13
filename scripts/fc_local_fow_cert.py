@@ -363,20 +363,40 @@ def _align_scripted_prefix(paths: Sequence[Path], turn: int, common: int) -> Opt
     return aligned if prefixes[0] == prefixes[1] else None
 
 
-def _classify_post_turn_incoming(s0: Any, s1: Any, turn: int, f0: Path, f1: Path) -> Dict[str, Any]:
+def _classify_post_turn_incoming(
+    s0: Any,
+    s1: Any,
+    turn: int,
+    f0: Path,
+    f1: Path,
+    *,
+    min_epoch: Optional[int] = None,
+) -> Dict[str, Any]:
     """Explain a divergence made only of rival-initiated deal requests after the seat's turn.
 
     Rivals move after the seat within a turn and may react to the mutated world. Their
-    offers reach the seat as accept/reject decisions carrying the same turn number.
+    offers reach the seat as accept/reject decisions carrying the same turn number, and
+    may encode a fresh post-rival-move world frame at `world_epoch_id >= min_epoch`.
     Verb ids are shared with seat-initiated diplomacy, so the recorded candidate tags
     decide. Everything the seat saw and chose before the first request must be identical.
     """
     reject = {"verdict": "NON_WORLD_DIFF"}
     full = [[d for d in s.decisions if d.seat == 0] for s in (s0, s1)]
-    tags = [_load_choice_tags(f) for f in (f0, f1)]
     ds = [[d for d in x if d.turn <= turn] for x in full]
     n = min(len(ds[0]), len(ds[1]))
     i = next((j for j in range(n) if not _equal_objs([ds[0][j]], [ds[1][j]])), n)
+    if min_epoch is not None:
+        i_ep = min(
+            next((j for j, d in enumerate(ds[0]) if int(d.world_epoch_id) >= int(min_epoch)), len(ds[0])),
+            next((j for j, d in enumerate(ds[1]) if int(d.world_epoch_id) >= int(min_epoch)), len(ds[1])),
+        )
+        i = min(i, i_ep)
+    raw_tail = [d for k in (0, 1) for d in ds[k][i:]]
+    if not raw_tail or not any(d.turn == turn for d in ds[0][:i]):
+        return reject
+    if any(d.turn != turn or int(getattr(d, "sub_id", -1)) != _SUB_DIPLOMACY_PROACTIVE for d in raw_tail):
+        return reject
+    tags = [_load_choice_tags(f) for f in (f0, f1)]
     if any(len(tg) > len(decisions) for decisions, tg in zip(full, tags)):
         aligned = _align_scripted_prefix((f0, f1), turn, i)
         if aligned is None:
@@ -392,6 +412,8 @@ def _classify_post_turn_incoming(s0: Any, s1: Any, turn: int, f0: Path, f1: Path
         if d.turn != turn or int(d.sub_id) != _SUB_DIPLOMACY_PROACTIVE or t[2] != _INCOMING_TAGS:
             return reject
     ep = min(int(d.world_epoch_id) for d, _ in tail)
+    if min_epoch is not None:
+        ep = min(ep, int(min_epoch))
     ws = [[w for w in s.worlds if w.seat == 0 and w.turn <= turn and int(w.world_epoch_id) < ep] for s in (s0, s1)]
     if not _equal_objs(*ws):
         return reject
@@ -416,6 +438,12 @@ def _classify_mid_turn_reveal(f0: Path, f1: Path, turn: int) -> Dict[str, Any]:
     if (not prefix or a.turn != turn or b.turn != turn or b.world_epoch_id != ep
             or not any(d.turn == turn for d in pre[0]) or not _equal_objs(*pre)):
         return {"verdict": "PREFIX_DIFF"}
+    # Check whether `ep` is already a post-turn rival-initiated incoming deal frame
+    # encoded after rivals moved on `turn` (all worlds/decisions < ep bit-identical,
+    # and every decision >= ep on `turn` in both runs is `sub=12 incoming_reject/accept`).
+    post_inc = _classify_post_turn_incoming(s0, s1, turn, f0, f1, min_epoch=int(ep))
+    if post_inc.get("verdict") == "LEGIT_REVEAL":
+        return post_inc
     # The city intervention changes HP only. Feature 8 means visible now,
     # feature 9 identifies minor civs. Enemy units are emitted only in sight.
     # Fail closed on reordered tokens, different metadata and previously visible hexes.
@@ -434,6 +462,8 @@ def _classify_mid_turn_reveal(f0: Path, f1: Path, turn: int) -> Dict[str, Any]:
                               np.any(a.hex_qr != b.hex_qr, axis=1))
     if not len(changed):
         return reject
+    own = [tuple(int(v) for v in a.hex_qr[j]) for j in np.flatnonzero(a.mask)
+           if int(a.type_id[j]) in (_TOK_OWN_CITY, _TOK_OWN_UNIT)]
     for r in changed:
         x, y = tuple(a.hex_qr[r]), tuple(b.hex_qr[r])
         cols = set(np.flatnonzero(a.feat[r] != b.feat[r]))
@@ -443,9 +473,12 @@ def _classify_mid_turn_reveal(f0: Path, f1: Path, turn: int) -> Dict[str, Any]:
             if x != y or cols != {2} or a.feat[r, 8] != 1 or a.feat[r, 9] != 0:
                 return reject
         elif a.type_id[r] == 8:
-            # The unit probe moves to one neighbouring hex. Distance to
-            # our territory may change, combat properties must stay fixed.
-            if _hex_distance(a, x, y) != 1 or cols - {7}:
+            # The unit probe moves hidden units to neighbouring hexes: either the same
+            # newly-sighted unit is offset by 1 hex (distance-only col 7 diff), or a
+            # different hidden unit hopped onto the exact newly-revealed nearby hex.
+            same_hex_swap = (x == y and any(_hex_distance(a, x, o) <= 3 for o in own))
+            one_hex_hop = (_hex_distance(a, x, y) == 1 and not (cols - {7}))
+            if not (one_hex_hop or same_hex_swap):
                 return reject
         else:
             return reject

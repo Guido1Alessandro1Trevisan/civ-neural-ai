@@ -151,7 +151,7 @@ ES_TRUNK_LORA_NAMES: Tuple[str, ...] = (
 )
 
 ES_PARAM_SCOPES: Tuple[str, ...] = ("head", "bridge", "trunk_lora")
-ES_FITNESS_MODES: Tuple[str, ...] = ("v1", "v2_tempo")
+ES_FITNESS_MODES: Tuple[str, ...] = ("v1", "v2_tempo", "v3_deity_tempo")
 
 
 def resolve_es_param_groups(
@@ -178,6 +178,15 @@ def resolve_es_param_groups(
     return full, lora
 
 
+def _extract_snapshot_sci(row: Mapping[str, Any], snap_key: str, fallback_key: str) -> float:
+    snaps = row.get("snapshots")
+    if isinstance(snaps, Mapping):
+        snap = snaps.get(snap_key)
+        if isinstance(snap, Mapping) and snap.get("sci") is not None:
+            return float(snap.get("sci") or 0.0)
+    return float(row.get(fallback_key) or 0.0)
+
+
 def compute_es_fitness(row: Mapping[str, Any], fitness_mode: str = "v1") -> float:
     """Strictly win-dominated terminal fitness scalar for CRN-ES.
 
@@ -187,6 +196,10 @@ def compute_es_fitness(row: Mapping[str, Any], fitness_mode: str = "v1") -> floa
         `survival * (1 + 0.45 * tempo)` eliminating passive-turtle traps on 0%-win
         high-difficulty regimes via shrinkage K/D, T150/T200 science, Apollo/SS parts,
         and alive-turn-normalized solvency/happiness penalties.
+      - `v3_deity_tempo`: fixes Bug #216 (`snapshots.t150.sci` / `snapshots.t100.sci`
+        extraction), adds Quick-speed BNW Deity milestone clocks (`edu_turn` target T80,
+        `plastics_turn` target T150) and direct `units_lost_embarked` deterrence while
+        preserving strict win dominance (`>= 12.9` vs `<= 9.2`).
     """
     win = 1.0 if row.get("official_win") else 0.0
     nt_win = 1.0 if row.get("non_time_win") else 0.0
@@ -202,6 +215,36 @@ def compute_es_fitness(row: Mapping[str, Any], fitness_mode: str = "v1") -> floa
     unh = float(row.get("unhappy_turns") or 0.0)
 
     mode = str(fitness_mode or "v1").strip().lower()
+    if mode == "v3_deity_tempo":
+        win_term = 14.0 * win + 3.0 * nt_win * max(0.0, (330.0 - end_t) / 100.0)
+        alive_t = max(20.0, min(cap_t, 330.0) if cap_lost else min(end_t, 330.0))
+        bkr_rate = min(1.0, max(0.0, bkr) / alive_t)
+        unh_rate = min(1.0, max(0.0, unh) / alive_t)
+        emb_losses = float(row.get("units_lost_embarked") or 0.0)
+        kd_shrunk = max(0.0, kills) / (max(0.0, losses) + 4.0)
+        apollo = 1.0 if (row.get("apollo_done") or row.get("apollo_done_turn")) else 0.0
+        t150_sci = _extract_snapshot_sci(row, "t150", "t150_sci")
+        t100_sci = _extract_snapshot_sci(row, "t100", "t100_sci")
+        edu_t = float(row.get("edu_turn") or 0.0)
+        pla_t = float(row.get("plastics_turn") or 0.0)
+        edu_clock = max(0.0, min(1.0, (130.0 - edu_t) / 50.0)) if edu_t > 0.0 else 0.0
+        pla_clock = max(0.0, min(1.0, (215.0 - pla_t) / 65.0)) if pla_t > 0.0 else 0.0
+        tempo = (
+            0.70 * min(1.0, max(0.0, ss_parts) / 6.0)
+            + 0.30 * apollo
+            + 0.50 * min(1.0, max(0.0, t200_sci) / 550.0)
+            + 0.45 * min(1.0, max(0.0, t150_sci) / 250.0)
+            + 0.35 * min(1.0, max(0.0, t100_sci) / 100.0)
+            + 0.35 * edu_clock
+            + 0.35 * pla_clock
+            + 0.50 * min(1.0, kd_shrunk / 1.25)
+        )
+        pen = 0.35 * bkr_rate + 0.35 * unh_rate + 0.40 * min(1.0, max(0.0, emb_losses) / 12.0)
+        if not cap_lost:
+            body = 2.2 * (1.0 + 0.45 * tempo) + tempo - pen
+        else:
+            body = 1.1 * (min(max(0.0, cap_t), 330.0) / 330.0) + 0.60 * tempo - pen
+        return float(win_term + body)
     if mode == "v2_tempo":
         win_term = 12.0 * win + 3.0 * nt_win * max(0.0, (330.0 - end_t) / 100.0)
         alive_t = max(20.0, min(cap_t, 330.0) if cap_lost else min(end_t, 330.0))

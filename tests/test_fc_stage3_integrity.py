@@ -698,3 +698,82 @@ def test_bug190_multi_enemy_sighting_and_plan_emergency_fail_closed(monkeypatch,
         if ok:
             assert got["kind"] == expected_kind
 
+
+@pytest.mark.parametrize(
+    ("case", "ok", "expected_kind"),
+    [
+        ("post_turn_incoming_world_diff", True, "post_turn_incoming_deal"),
+        ("post_turn_incoming_non_incoming_tail", False, None),
+        ("post_turn_incoming_proactive_tags", False, None),
+        ("same_hex_new_nearby_enemy_swap", True, None),
+        ("same_hex_already_seen_enemy", False, None),
+        ("same_hex_far_enemy", False, None),
+        ("same_hex_non_enemy_token", False, None),
+    ],
+)
+def test_bug215_post_turn_incoming_world_diff_and_same_hex_enemy_swap_fail_closed(
+    monkeypatch, case, ok, expected_kind
+):
+    """Bug #215 regression: post-turn rival incoming deal world frame & same-hex newly-revealed enemy swap."""
+    def world(epoch, rows, *, turn=90):
+        n = len(rows)
+        w = SimpleNamespace(
+            seat=0, turn=turn, world_epoch_id=epoch, n_active=n,
+            mask=np.zeros(12, dtype=np.uint8), type_id=np.zeros(12, dtype=np.uint8),
+            hex_qr=np.full((12, 2), -1, dtype=np.int16), feat=np.zeros((12, 24), dtype=np.float32),
+            rel_id=np.zeros((12, 12), dtype=np.uint8), mem=np.zeros(4, dtype=np.float32),
+            plan_probs=np.full(10, 0.1, dtype=np.float32),
+        )
+        for i, (t, h, f2, f11) in enumerate(rows):
+            w.mask[i], w.type_id[i], w.hex_qr[i] = 1, t, h
+            w.feat[i, 2] = f2
+            w.feat[i, 11] = f11
+        return w
+
+    if case.startswith("post_turn_incoming"):
+        w_pre = world(10, [(0, (-1, -1), 0.1, 0.0), (5, (-1, -1), 2.5, 0.0), (7, (5, 5), 0.0, 0.0)])
+        w_post_a = world(11, [(0, (-1, -1), 0.1, 0.0), (5, (-1, -1), 2.6, 0.0), (8, (6, 6), 1.0, 0.0)])
+        w_post_b = world(11, [(0, (-1, -1), 0.1, 0.0), (5, (-1, -1), 2.2, 0.0), (8, (7, 7), 1.0, 0.0)])
+        d_pre = SimpleNamespace(seat=0, turn=90, world_epoch_id=10, sub_id=11, chosen_idx=0)
+        d_inc_a = SimpleNamespace(seat=0, turn=90, world_epoch_id=11, sub_id=12, chosen_idx=1)
+        d_inc_b1 = SimpleNamespace(seat=0, turn=90, world_epoch_id=11, sub_id=12, chosen_idx=1)
+        d_inc_b2 = SimpleNamespace(
+            seat=0, turn=90, world_epoch_id=12,
+            sub_id=11 if case == "post_turn_incoming_non_incoming_tail" else 12,
+            chosen_idx=1,
+        )
+        a = SimpleNamespace(worlds=[copy.deepcopy(w_pre), w_post_a], decisions=[copy.deepcopy(d_pre), d_inc_a])
+        b = SimpleNamespace(worlds=[copy.deepcopy(w_pre), w_post_b], decisions=[copy.deepcopy(d_pre), d_inc_b1, d_inc_b2])
+        inc_tags = ("propose_peace", "pass") if case == "post_turn_incoming_proactive_tags" else ("incoming_reject", "incoming_accept")
+        tags_map = {
+            "a": [(90, 11, ("MOVE_TACTICAL",)), (90, 12, inc_tags)],
+            "b": [(90, 11, ("MOVE_TACTICAL",)), (90, 12, inc_tags), (90, d_inc_b2.sub_id, ("MOVE_TACTICAL",) if d_inc_b2.sub_id == 11 else inc_tags)],
+        }
+        monkeypatch.setattr(cert, "read_cpp_fct1_stream", lambda p, **kw: {"a": a, "b": b}[p])
+        monkeypatch.setattr(cert, "_load_choice_tags", lambda p: tags_map[p])
+        for x, y in (("a", "b"), ("b", "a")):
+            got = cert._classify_mid_turn_reveal(x, y, 90)
+            assert (got["verdict"] == "LEGIT_REVEAL") == ok, (case, x, y, got)
+            if ok:
+                assert got["kind"] == expected_kind
+        return
+
+    # Same-hex newly-revealed enemy-unit swap cases
+    base_pre = [(0, (-1, -1), 0.1, 0.0), (7, (23, 19), 0.0, 0.0)]
+    if case == "same_hex_already_seen_enemy":
+        base_pre = base_pre + [(8, (23, 22), 1.0, 0.0)]
+    w_pre = world(10, base_pre, turn=49)
+    hx = (35, 35) if case == "same_hex_far_enemy" else (23, 22)
+    tok = 7 if case == "same_hex_non_enemy_token" else 8
+    w_a = world(11, [(0, (-1, -1), 0.1, 0.0), (7, (23, 19), 0.0, 0.0), (tok, hx, 1.0, 0.0)], turn=49)
+    w_b = world(11, [(0, (-1, -1), 0.1, 0.0), (7, (23, 19), 0.0, 0.0), (tok, hx, 0.0, 1.0)], turn=49)
+    d_pre = SimpleNamespace(seat=0, turn=49, world_epoch_id=10, sub_id=11, chosen_idx=0)
+    a = SimpleNamespace(worlds=[copy.deepcopy(w_pre), w_a], decisions=[copy.deepcopy(d_pre)])
+    b = SimpleNamespace(worlds=[copy.deepcopy(w_pre), w_b], decisions=[copy.deepcopy(d_pre)])
+    monkeypatch.setattr(cert, "read_cpp_fct1_stream", lambda p, **kw: {"a": a, "b": b}[p])
+    monkeypatch.setattr(cert, "_load_choice_tags", lambda p: [(49, 11, ("MELEE_ATTACK_UNIT",))])
+    for x, y in (("a", "b"), ("b", "a")):
+        got = cert._classify_mid_turn_reveal(x, y, 49)
+        assert (got["verdict"] == "LEGIT_REVEAL") == ok, (case, x, y, got)
+
+
