@@ -732,11 +732,60 @@ def _discounted_return_g0(turn_r: Mapping[int, float], turns: Sequence[int], gam
     return float(g_arr[0]) if g_arr.size > 0 else 0.0
 
 
+def _check_r6_terminal_credit(reasons: List[str]) -> None:
+    """Stress simultaneous penalties, capture timing and partial trajectories."""
+    fn = worker.compute_causal_deity_v4_turn_rewards
+    for value in (-0.5, 1.25):
+        for apollo, expected in ((None, 0.0), (170, 0.04), (171, 0.0)):
+            tr = fn([170], value, reward_v6_event=True, truncated=True,
+                    cap_loss_turn=171, apollo_done_turn=apollo)
+            if abs(tr[170] - expected) > 1e-8:
+                reasons.append(f"singleton truncation paid {tr[170]} instead of {expected}")
+
+    capture = dict(reward_v6_event=True, end_turn=290, cap_loss_turn=240, official_win=False)
+    paid = worker.compute_deity_v4_monotone_episode_reward_components(dict(
+        capture, apollo_done_turn=200, ss_parts_added=2, ss_part_added_turns=[220, 240]))
+    if abs(paid["space_shaping"] - (0.04 + 0.05 + 0.0125)) > 1e-8:
+        reasons.append("pre-capture Space credit reversed or post-capture credit inflated")
+
+    returns = []
+    turns = list(range(321))
+    for win in (True, False):
+        cap = 125 if win else None
+        rows = _make_synthetic_seat_rows(320, peak_sci=300 if win else 1100,
+                                         cities_peak=4 if win else 7, cap_loss_turn=cap)
+        for t, row in rows.items():
+            row.update(military_units=6, improved_plots=min(40, t // 4))
+            if win and 75 <= t < 275:
+                row.update(gold=0, gold_per_turn=-2, happiness=-2 if t < 175 else 1)
+        events = dict(reward_v6_event=True, official_win=win, cap_loss_turn=cap,
+                      combat_kd_by_turn={t: -1 if win else 1 for t in range(90, 170, 2)})
+        if not win:
+            events.update(apollo_done_turn=210, space_tech_turns={
+                name: 180 + 15 * i for i, (name, _, _) in enumerate(worker.R6_SPACE_TECH_SPECS)})
+        parts = [] if win else [245, 250, 255, 260, 265]
+        game = dict(events, non_time_win=win, end_turn=320, ss_parts_added=len(parts),
+                    snapshots={f"t{t}": fc_eval._row_to_snapshot(rows[t]) for t in worker.R6_MILESTONE_TURNS},
+                    cities_captured=0 if win else 3, cities_lost=2 * win,
+                    bankrupt_turns=200 * win, unhappy_turns=100 * win)
+        total = worker.compute_deity_v4_monotone_episode_reward(game)
+        diag = {}
+        rewards = fn(turns, total, seat_rows=rows, ss_part_added_turns=parts, diag_out=diag, **events)
+        if abs(sum(rewards.values()) - total - diag.get("outcome_adjustment", 0.0)) > 1e-6:
+            reasons.append("unaccounted terminal reward adjustment")
+        returns.append(sum(DEFAULT_GAMMA_TURN ** t * rewards[t] for t in turns))
+    if not returns[0] > returns[1]:
+        reasons.append(f"stressed T320 win dominated by loss: {returns}")
+
+
 def check_reward_dominance_and_credit_assignment() -> Dict[str, Any]:
     """Audit discounted win dominance, capture-turn capital-loss placement, and zombie milestone gating."""
     reasons: List[str] = []
     r6_active = _has_r6_support()
     gamma = DEFAULT_GAMMA_TURN
+
+    if r6_active:
+        _check_r6_terminal_credit(reasons)
 
     # --- 3a: Winning T320 trajectory vs rich 300-sci, 330-turn losing trajectory ---
     win_game: Dict[str, Any] = {

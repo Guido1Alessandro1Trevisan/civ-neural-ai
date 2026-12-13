@@ -515,16 +515,16 @@ def certify_arm(
             single_env = dict(env_map)
             single_env.pop("CIV5_FC_ENSEMBLE_WEIGHTS", None)
             single_env.pop("CIV5_FC_ENSEMBLE_MODE", None)
-            single_fct1 = root / "parity_single.fct1"
+            single_fct1 = td / "parity_single.fct1"
             single_env["CIV5_FC_FCT1_PATH"] = str(single_fct1)
-            p_seed, p_map, _ = probes[0]
+            p_seed, p_map, p_turn = probes[-1]
             s_info = _run_local_game(
-                root / "parity_single_game",
+                td / "parity_single_game",
                 binary=binary,
                 checkpoint=checkpoint,
                 seed=p_seed,
                 map_name=p_map,
-                turns=25,
+                turns=p_turn + 1,
                 env_map=single_env,
             )
             if s_info != {"rc": 0, "cp_leak": 0, "unhandled": 0}:

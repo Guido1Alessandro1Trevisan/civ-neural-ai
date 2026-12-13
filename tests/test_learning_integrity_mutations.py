@@ -2280,3 +2280,42 @@ def test_invalid_es_summary_cannot_earn_survival_credit(monkeypatch):
 def test_equal_size_is_insufficient_for_registered_panel(monkeypatch):
     monkeypatch.setattr(fc_eval, "validate_matched_panel", lambda *args, **kwargs: None)
     assert "es_receipts" in gate.run_gate()["failed_checks"]
+
+
+@pytest.mark.parametrize("fault", ["singleton", "discount", "capture"])
+def test_r6_terminal_credit_mutations(monkeypatch, fault):
+    original = worker.compute_causal_deity_v4_turn_rewards
+    components = worker.compute_deity_v4_monotone_episode_reward_components
+
+    def broken_turns(turns, r_tot, **kwargs):
+        if fault == "singleton" and kwargs.get("truncated") and len(set(turns)) == 1:
+            return {turns[0]: r_tot}
+        if fault == "discount" and kwargs.get("cap_loss_turn") == 125:
+            kwargs["official_win"] = None
+        return original(turns, r_tot, **kwargs)
+
+    def broken_components(game):
+        comp = components(game)
+        if fault == "capture" and game.get("cap_loss_turn") == 240:
+            comp["space_shaping"] = 0.25 * (0.04 + 2 * 0.05)
+        return comp
+
+    monkeypatch.setattr(worker, "compute_causal_deity_v4_turn_rewards", broken_turns)
+    monkeypatch.setattr(worker, "compute_deity_v4_monotone_episode_reward_components", broken_components)
+    check = gate.check_reward_dominance_and_credit_assignment()
+    assert not check["ok"]
+    assert any({"singleton": "singleton truncation", "discount": "stressed T320",
+                "capture": "pre-capture Space"}[fault] in reason for reason in check["reasons"])
+
+
+def test_r6_adjustment_is_terminal_only_on_sparse_turns():
+    fn = worker.compute_causal_deity_v4_turn_rewards
+    turns = [10, 77, 110, 330]
+    kwargs = dict(reward_v6_event=True, cap_loss_turn=77, apollo_done_turn=110)
+    base = fn(turns, 1.0, **kwargs)
+    diag = {}
+    paid = fn(turns, 1.0, official_win=True, diag_out=diag, **kwargs)
+    assert [base[t] for t in turns[:-1]] == [paid[t] for t in turns[:-1]]
+    assert sum(paid.values()) == pytest.approx(1.0 + diag["outcome_adjustment"])
+    assert sum(worker.DEFAULT_GAMMA_TURN ** (t - 10) * paid[t] for t in turns) == pytest.approx(1.24)
+    assert fn(turns, 1.0, official_win=True, truncated=True, **kwargs)[330] == 0.0

@@ -321,6 +321,35 @@ def test_frontier_checkpoint_requires_explicit_candidate_pin(tmp_path):
         _frontier_checkpoint(env)
 
 
+def _frontier_ensemble(env):
+    spec = env.get("CIV5_FC_ENSEMBLE_WEIGHTS", "")
+    pins = env.get("CIV5_FOW_TEST_ENSEMBLE_SHA256", "")
+    if not spec and not pins:
+        return {}
+    paths = spec.split(":")
+    mode = env.get("CIV5_FC_ENSEMBLE_MODE", "prob")
+    if mode not in ("prob", "logit") or len(paths) > 7 or not all(paths):
+        raise ValueError("invalid frontier ensemble")
+    if [cert.sha_file(Path(p)) for p in paths] != pins.split(","):
+        raise ValueError("frontier ensemble differs from the expected SHA-256 list")
+    return {"CIV5_FC_ENSEMBLE_WEIGHTS": spec, "CIV5_FC_ENSEMBLE_MODE": mode}
+
+
+def test_frontier_ensemble_pins_order_and_mode(tmp_path):
+    members = [tmp_path / name for name in ("a", "b")]
+    for p in members:
+        p.write_text(p.name)
+    config = dict(CIV5_FC_ENSEMBLE_WEIGHTS=":".join(map(str, members)),
+                  CIV5_FC_ENSEMBLE_MODE="logit")
+    with pytest.raises(ValueError, match="SHA-256"):
+        _frontier_ensemble(config)
+    env = dict(config, CIV5_FOW_TEST_ENSEMBLE_SHA256=",".join(map(cert.sha_file, members)))
+    assert _frontier_ensemble(env) == config
+    env["CIV5_FC_ENSEMBLE_WEIGHTS"] = ":".join(map(str, reversed(members)))
+    with pytest.raises(ValueError, match="SHA-256"):
+        _frontier_ensemble(env)
+
+
 def test_live_unrevealed_water_invariance(monkeypatch):
     """Replay the frontier counterexample with G8 or an explicitly pinned candidate."""
     import os
@@ -330,6 +359,7 @@ def test_live_unrevealed_water_invariance(monkeypatch):
     if not binary:
         pytest.skip("Set CIV5_FOW_TEST_BINARY and CIV5_FOW_TEST_ELITE for live frontier replay")
     elite = _frontier_checkpoint(os.environ)
+    ensemble = _frontier_ensemble(os.environ)
     lua = """
 GameEvents.PlayerDoTurn.Add(function(pid)
   local turn = Game.GetElapsedGameTurns()
@@ -353,18 +383,26 @@ end)
         monkeypatch.setattr(cert.fc_eval, "_discover_lua_flags",
                             lambda p: discover(p) + ["--verbose", "--lua", str(script)])
         streams = []
-        for mode in ("false", "true"):
+        for mode in (("false", "true", "primary") if ensemble else ("false", "true")):
             work = root / mode
             path = root / (mode + ".fct1")
-            script.write_text(lua.replace("MUTATE", mode))
+            script.write_text(lua.replace("MUTATE", "true" if mode == "true" else "false"))
             env = dict(cert.BASE_ENV, CIV5_FC_PATH2_WORKERS="0", CIV5_FC_FCT1_PATH=str(path),
                        CIV5_FC_RECORD_BC_PATH=str(work / "choices.jsonl"))
+            if mode != "primary":
+                env.update(ensemble)
             result = cert._run_local_game(work, binary=Path(binary).resolve(), checkpoint=elite,
                                           seed=960050, map_name="Continents", turns=12, env_map=env)
             assert result == {"rc": 0, "cp_leak": 0, "unhandled": 0}
             log = (work / "stderr.log").read_text()
             assert all(f"frontier-verified-{t}" in log for t in (10, 11))
             streams.append(cert.read_cpp_fct1_stream(path))
+            if mode == "primary":
+                control = streams.pop()
+                assert control.decisions and streams[0].decisions
+                assert not cert._equal_objs(control.decisions, streams[0].decisions), (
+                    "no observable ensemble effect on frontier replay")
+                continue
             # The frontier site must actually reach the tokenizer. Offset
             # (55, 26) is axial (42, 26) in the recorded small map.
             assert any(w.turn == 11 and np.any(
@@ -502,3 +540,37 @@ int main() {
         with pytest.raises(RuntimeError, match="Unexpected returned-capital"):
             exec(patch, {"src": tmp_path})
         assert cpp.read_bytes() == drift
+
+
+def test_ensemble_cert_runs_primary_parity_in_workspace(monkeypatch, tmp_path):
+    members = [tmp_path / name for name in ("primary", "second")]
+    for p in members:
+        p.write_text(p.name)
+    probes = [(i, name, 50) for i, name in enumerate(("Pangaea", "Continents", "Archipelago", "Pangaea"))]
+
+    def probe(td, **kw):
+        assert kw["env_map"]["CIV5_FC_ENSEMBLE_WEIGHTS"] == str(members[1])
+        return dict(passed=True, active_major_war=True, city=[1, 1],
+                    visible_city_positive=True, why=None, map=kw["map_name"])
+
+    def game(work, **kw):
+        env = kw["env_map"]
+        assert "CIV5_FC_ENSEMBLE_WEIGHTS" not in env and "CIV5_FC_ENSEMBLE_MODE" not in env
+        path = Path(env["CIV5_FC_FCT1_PATH"])
+        assert path.parent == work.parent and kw["checkpoint"] == members[0]
+        path.touch()
+        return dict(rc=0, cp_leak=0, unhandled=0)
+
+    def parity(path, model, **kw):
+        assert path.is_file() and model == str(members[0])
+        return dict(n_checked=200, max_abs_diff=0.0, feat_dtype="fp32")
+
+    monkeypatch.setattr(cert, "run_probe", probe)
+    monkeypatch.setattr(cert, "_run_local_game", game)
+    monkeypatch.setattr(cert, "load_cvfc_binary", str)
+    monkeypatch.setattr(cert, "verify_live_fct1_logprob_parity", parity)
+    result = cert.certify_arm(key="ens", binary=members[0], checkpoint=members[0], probes=probes,
+                              env_overrides=dict(CIV5_FC_ENSEMBLE_WEIGHTS=str(members[1]),
+                                                 CIV5_FC_ENSEMBLE_MODE="prob"),
+                              out_json=tmp_path / "cert.json")
+    assert result["passed"] and result["ensemble_sha256"] == [cert.sha_file(members[1])]

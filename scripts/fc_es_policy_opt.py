@@ -144,7 +144,9 @@ def init_lm_ma_es_state(
                 raise ValueError(f"warm direction dim mismatch: {v.numel()} != {dim}")
             nrm = float(v.norm().item())
             if nrm > 1e-12:
-                M[n_active].copy_(v / nrm)
+                # Incoming weighted Gaussian paths have unit coordinate variance.
+                # Unit-length warm paths vanish against a step of norm sqrt(dim).
+                M[n_active].copy_(v * (math.sqrt(dim) / nrm))
                 n_active += 1
     return {
         "algo": "lm-ma-es",
@@ -185,7 +187,7 @@ def lm_ma_es_transform(
     *,
     c_d_scale: float = 0.25,
 ) -> torch.Tensor:
-    """Apply exact Loshchilov (2017) LM-MA-ES transform `d = M * z` in O(m * dim) with unit RMS.
+    """Apply a normalized limited-memory rank-one transform `d = M * z` in O(m * dim) with unit RMS.
 
     Each active direction `u_j = M[j] / ||M[j]||` gently boosts variance along the learned evolution
     path (`1 + c_d[j]` factor) while contracting orthogonal noise (`1 - c_d[j]`), without ever
@@ -205,7 +207,7 @@ def lm_ma_es_transform(
         cd = float(c_d_scale) / (1.5 ** j)
         cd = min(0.35, max(0.02, cd))
         proj = torch.dot(u, d)
-        # Exact rank-1 Loshchilov scaling: orthogonal *= (1 - cd), parallel *= (1 + cd)
+        # Rank-1 scaling: orthogonal *= (1 - cd), parallel *= (1 + cd)
         d = (1.0 - cd) * d + (2.0 * cd) * proj * u
     rms = max(float(d.pow(2).mean().sqrt().item()), 1e-8)
     return d / rms

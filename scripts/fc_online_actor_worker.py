@@ -1069,11 +1069,17 @@ def compute_deity_v4_monotone_episode_reward_components(g: Mapping[str, Any]) ->
         base_shaping_unclamped = r6_surv_cont + m50 + m100 + m150 + m200 + r6_solv + r6_late_scale + r6_nonspace_vc
         base_shaping_scaled = min(base_shaping_max_scaled, base_shaping_unclamped)
 
-        space_scaled = (R6_APOLLO_SCALED if apollo_done else 0.0) + min(
-            R6_SS_PARTS_CAP_SCALED, R6_SS_PART_SCALED * ss_parts
+        # Apply the capital gate at the event, preserving pre-capture credit.
+        # Count-only receipts retain the old conservative fallback for undated parts.
+        delivered = min(6, max(0, int(ss_parts)))
+        dated = sorted(int(t) for t in (g.get("ss_part_added_turns") or [])
+                       if fc_eval._opt_nonneg_int(t) is not None)[:delivered]
+        _, space_scaled = compute_r6_space_milestone_turn_deltas(
+            apollo_done_turn=g.get("apollo_done_turn"), ss_part_added_turns=dated,
+            cap_loss_turn=cap_loss_t, official_win=official_win,
         )
-        if cap_lost and not official_win:
-            space_scaled *= 0.25
+        fallback = 0.25 if cap_lost and not official_win else 1.0
+        space_scaled += (delivered - len(dated)) * R6_SS_PART_SCALED * fallback
         _st_deltas, space_tech_scaled = compute_r6_space_tech_turn_deltas(
             g,
             cap_loss_turn=cap_loss_t if cap_lost else None,
@@ -1177,13 +1183,13 @@ def compute_causal_deity_v4_turn_rewards(
     nc_turn: Optional[int] = None,
     edu_turn: Optional[int] = None,
     snapshots: Optional[Mapping[str, Any]] = None,
-    official_win: bool = False,
+    official_win: Optional[bool] = None,
     reward_v6_event: Optional[bool] = None,
     gamma_turn: float = DEFAULT_GAMMA_TURN,
     truncated: bool = False,
     diag_out: Optional[Dict[str, Any]] = None,
 ) -> Dict[int, float]:
-    """Pure-Python strictly causal per-turn rewards summing to `r_tot` with ZERO future outcome leakage.
+    """Causal per-turn rewards. Only completed, labelled R6 games get outcome reconciliation.
 
     Under R6 (`CIV5_FC_REWARD_V6_EVENT=1` / `reward_v6_event=True`):
     - Applies the `-0.36` scaled capital-loss penalty on the exact capture turn (`cap_loss_turn`,
@@ -1199,7 +1205,7 @@ def compute_causal_deity_v4_turn_rewards(
     - Pays symmetric major-civ non-civilian combat K/D shaping (running-capped to `[-0.10, +0.10]`)
       on exact `unit_killed` turns.
     - Terminal remainder `r_tot - sum_inter` automatically subtracts all already-paid event & milestone impulses
-      so `sum(turn_r.values()) == r_tot` with zero double-counting.
+      so the final sum is the base total plus any explicit terminal outcome adjustment.
     """
     r6_event = bool(reward_v6_event) if reward_v6_event is not None else _is_reward_v6_event_enabled()
     r5_surv = _is_reward_v5_surv_enabled() or r6_event
@@ -1208,7 +1214,7 @@ def compute_causal_deity_v4_turn_rewards(
         if diag_out is not None:
             diag_out.update({"cap_loss_pen_turn": None, "cap_loss_on_capture_turn": None})
         return {}
-    if len(uniq_t) == 1:
+    if len(uniq_t) == 1 and not truncated and not (r6_event and official_win is not None):
         if diag_out is not None:
             cap_t_i = int(cap_loss_turn) if cap_loss_turn is not None else None
             diag_out.update(
@@ -1262,6 +1268,8 @@ def compute_causal_deity_v4_turn_rewards(
 
     cap_pen_turn: Optional[int] = None
     cap_t_int: Optional[int] = int(cap_loss_turn) if (cap_loss_turn is not None and int(cap_loss_turn) >= 0) else None
+    if truncated and cap_t_int is not None and cap_t_int > uniq_t[-1]:
+        cap_t_int = None
     if r6_event and cap_t_int is not None:
         idx_cap = bisect.bisect_right(uniq_t, cap_t_int) - 1
         cap_pen_turn = uniq_t[idx_cap] if idx_cap >= 0 else uniq_t[0]
@@ -1312,6 +1320,8 @@ def compute_causal_deity_v4_turn_rewards(
         )
         for src_deltas in (st_deltas, kd_deltas, sp_ms_deltas):
             for ev_t, delta_v in src_deltas.items():
+                if truncated and ev_t > uniq_t[-1]:
+                    continue
                 idx_ev = bisect.bisect_right(uniq_t, int(ev_t)) - 1
                 target_t = uniq_t[idx_ev] if idx_ev >= 0 else uniq_t[0]
                 if truncated or target_t < uniq_t[-1]:
@@ -1452,6 +1462,17 @@ def compute_causal_deity_v4_turn_rewards(
     if not truncated:
         sum_inter = sum(turn_r[t_val] for t_val in uniq_t[:-1])
         turn_r[uniq_t[-1]] = float(r_tot - sum_inter)
+        if r6_event and official_win is not None:
+            # G0 = prefix + gamma**duration * terminal. Correct only the
+            # terminal payment, leaving every causal prefix byte-for-byte intact.
+            discount = g_turn ** (uniq_t[-1] - uniq_t[0])
+            g0 = math.fsum(g_turn ** (t - uniq_t[0]) * turn_r[t] for t in uniq_t)
+            ceiling = R6_MAX_SHAPING_SCALED + R6_SPACE_TECH_CAP_SCALED + R6_COMBAT_KD_CAP_SCALED
+            target = max(g0, ceiling + 0.01) if official_win else min(g0, ceiling)
+            adjustment = (target - g0) / discount
+            turn_r[uniq_t[-1]] += adjustment
+            if diag_out is not None:
+                diag_out["outcome_adjustment"] = adjustment
     if diag_out is not None:
         diag_out["space_tech_shaping"] = float(st_total_paid)
         diag_out["combat_kd_shaping"] = float(kd_total_paid)
@@ -2733,6 +2754,8 @@ def run_one_game_job(
         eff_siege_keep = _is_siege_keep_all_enabled(engine_profile=engine_profile)
 
         e_xray = e_info.get("xray") or {}
+        part_turns = (extract_space_milestone_turns_from_events_csv(ev)["ss_part_added_turns"]
+                      if eff_r6 and ev.is_file() else None)
         game_dict = {
             "end_turn": end_t,
             "cap_lost": cap_lost,
@@ -2755,6 +2778,7 @@ def run_one_game_job(
             "combat_kd_by_turn": combat_kd_by_turn,
             "ss_parts_picked": ss_parts,
             "ss_parts_added": ss_parts_added,
+            "ss_part_added_turns": part_turns,
             "bankrupt_turns": bkr,
             "unhappy_turns": unhap,
             "non_time_win": nt_win,
@@ -2827,6 +2851,7 @@ def run_one_game_job(
                     space_tech_turns=space_tech_turns,
                     combat_kd_by_turn=combat_kd_by_turn,
                     apollo_done_turn=sp_info.get("apollo_done_turn"),
+                    ss_part_added_turns=part_turns,
                     nc_turn=e_xray.get("nc_turn"),
                     edu_turn=e_xray.get("edu_turn"),
                     snapshots=snaps,
@@ -2837,6 +2862,12 @@ def run_one_game_job(
                     diag_out=turn_r_diag,
                 )
 
+                # Keep the reported components and counterfactual score consistent
+                # with the actual terminal payment used by the learner.
+                adjustment = turn_r_diag.get("outcome_adjustment", 0.0)
+                r_tot += adjustment
+                reward_comps["total"] = r_tot
+                reward_comps["win_bonus" if official_win else "shaping_total"] += adjustment
                 tr_uniq = np.array([turn_r_by_t[t_val] for t_val in uniq_t], dtype=np.float64)
                 ret_uniq = compute_discounted_turn_returns(tr_uniq, gamma=float(gamma_turn), turn_ids=uniq_t)
                 g_by_t = {int(t_val): float(ret_uniq[i_t]) for i_t, t_val in enumerate(uniq_t)}
@@ -2885,7 +2916,8 @@ def run_one_game_job(
             "end_turn": int(end_t),
             "cap_lost": bool(cap_lost),
             "cap_loss_turn": first_cap_loss_turn,
-            "reward_revision": "r6.1" if eff_r6 else None,
+            "outcome_adjustment": turn_r_diag.get("outcome_adjustment", 0.0),
+            "reward_revision": "r6.2" if eff_r6 else None,
             "cap_loss_pen_turn": turn_r_diag.get("cap_loss_pen_turn"),
             "cap_loss_on_capture_turn": turn_r_diag.get("cap_loss_on_capture_turn") if cap_lost else None,
             "reward_components": {

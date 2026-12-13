@@ -134,3 +134,16 @@ def test_lm_ma_es_checkpoint_update_matched_rms_and_warm_start(tmp_path: Path) -
     assert abs(meta["step_rms_real_mean"] - meta["step_rms_perm_mean"]) < 1e-6
     assert meta["algo"] == "lm-ma-es" and meta["lm_n_active"] == 2
     assert st_out.is_file()
+
+
+def test_warm_paths_survive_first_high_dimensional_update():
+    dim = 58906
+    warm = torch.eye(4, dim)
+    state = es.init_lm_ma_es_state({"head": warm[0]}, param_names=["head"],
+                                  warm_directions=list(warm))
+    noise = torch.randn(dim, generator=torch.Generator().manual_seed(1039))
+    step = es.lm_ma_es_transform(noise, state)
+    updated = es.lm_ma_es_update_state(state, [noise], [1.0], d_list=[step])
+    paths = torch.nn.functional.normalize(updated["M"][:4])
+    assert torch.all((paths @ warm.T).diag() > 0.45)
+    assert (paths @ paths.T).triu(1).max() < 0.85
