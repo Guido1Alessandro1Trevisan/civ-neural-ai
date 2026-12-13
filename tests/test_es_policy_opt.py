@@ -587,3 +587,40 @@ def test_es_fitness_v2_tempo_strict_win_dominance_and_anti_turtle():
     assert worst_win > best_non_win + 3.0
     assert active_contender > passive_turtle + 3.0
 
+
+def test_bug214_cumulative_perm_control_norm_matched_and_orthogonal(tmp_path):
+    """Bug #214: Cumulative multi-gen ES null must start from G8, match per-tensor L2 norm, and have ~0 cosine."""
+    import torch
+    from civ_ai.civ5.models.pure_civformer import PureCivFormer, export_cvfc_binary, load_cvfc_binary
+
+    torch.manual_seed(14)
+    m = PureCivFormer()
+    base = tmp_path / "base.cvfc"
+    export_cvfc_binary(m, str(base))
+    # Simulate a 3-gen head-only shift from base
+    real = tmp_path / "real.cvfc"
+    with torch.no_grad():
+        for n, p in m.named_parameters():
+            if n in es.ES_HEAD_NAMES:
+                p.add_(torch.randn_like(p) * 0.05)
+    export_cvfc_binary(m, str(real))
+
+    cum_null = tmp_path / "cum_null.cvfc"
+    meta = es.build_cumulative_perm_control(base, real, cum_null, seed=21401)
+    assert meta["changed_tensors"] == len(es.ES_HEAD_NAMES)
+    assert abs(meta["real_delta_l2"] - meta["null_delta_l2"]) < 1e-4
+    assert meta["max_per_tensor_norm_err"] < 1e-5
+    assert abs(meta["cos_real_vs_null"]) < 1e-4
+
+    mb = load_cvfc_binary(str(base)).state_dict()
+    mr = load_cvfc_binary(str(real)).state_dict()
+    mn = load_cvfc_binary(str(cum_null)).state_dict()
+    # Untouched trunk tensors remain bit-identical to base
+    assert torch.equal(mn["world_blocks.0.qkv.weight"], mb["world_blocks.0.qkv.weight"])
+    # Model soup midpoint check
+    soup = tmp_path / "soup.cvfc"
+    es.build_weight_soup([real, cum_null], soup)
+    ms = load_cvfc_binary(str(soup)).state_dict()
+    assert torch.allclose(ms["logit_hid.weight"], 0.5 * (mr["logit_hid.weight"] + mn["logit_hid.weight"]), atol=1e-5)
+
+

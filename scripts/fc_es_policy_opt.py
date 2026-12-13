@@ -631,6 +631,101 @@ def build_es_update_checkpoints(
     }
 
 
+def build_cumulative_perm_control(
+    base_ckpt: Path,
+    real_ckpt: Path,
+    out_path: Path,
+    *,
+    seed: int = 104901,
+) -> Dict[str, Any]:
+    """Bug #214 fix: Construct a true cumulative matched-norm orthogonal random walk from `base_ckpt`.
+
+    In a K-generation ES climb (K >= 2), last-gen `genK/es_perm.cvfc` starts from `gen(K-1)/es_real.cvfc`
+    and inherits (K-1) real ES generations (e.g., cos = +0.7302 on arb1046). This helper creates a
+    `base_ckpt`-rooted causal null whose per-tensor L2 delta matches `real_ckpt - base_ckpt` exactly
+    while remaining orthogonal (cos == 0 for numel > 1) to `real_ckpt - base_ckpt` and leaving all
+    untouched tensors bit-identical to `base_ckpt`.
+    """
+    m_base = load_cvfc_binary(str(base_ckpt))
+    m_real = load_cvfc_binary(str(real_ckpt))
+    sd_base = {n: p.detach().float().clone() for n, p in m_base.named_parameters() if not n.startswith("training_heads.")}
+    sd_real = {n: p.detach().float().clone() for n, p in m_real.named_parameters() if not n.startswith("training_heads.")}
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    changed_tensors = 0
+    real_vecs: List[torch.Tensor] = []
+    null_vecs: List[torch.Tensor] = []
+    max_norm_err = 0.0
+    with torch.no_grad():
+        for n, p in m_base.named_parameters():
+            if n not in sd_base or n not in sd_real:
+                continue
+            delta = sd_real[n] - sd_base[n]
+            d_norm = float(delta.norm().item())
+            if d_norm <= 1e-7:
+                continue
+            changed_tensors += 1
+            if delta.numel() > 1:
+                r = torch.randn(delta.shape, generator=gen, dtype=torch.float32)
+                # Project out component parallel to delta so cos(r_orth, delta) == 0.
+                proj = float(torch.dot(r.flatten(), delta.flatten()).item()) / (d_norm * d_norm)
+                r = r - proj * delta
+                r_norm = float(r.norm().item())
+                if r_norm <= 1e-12:
+                    r = torch.randn(delta.shape, generator=gen, dtype=torch.float32)
+                    r_norm = float(r.norm().item())
+                step = r * (d_norm / r_norm)
+            else:
+                sign = 1.0 if float(torch.randn((), generator=gen).item()) >= 0.0 else -1.0
+                step = torch.full_like(delta, sign * d_norm)
+            p.copy_(sd_base[n] + step.to(dtype=p.dtype))
+            err = abs(float(step.norm().item()) - d_norm)
+            max_norm_err = max(max_norm_err, err)
+            real_vecs.append(delta.flatten())
+            null_vecs.append(step.flatten())
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    export_cvfc_binary(m_base, str(out_path))
+    tot_real = torch.cat(real_vecs) if real_vecs else torch.zeros(1)
+    tot_null = torch.cat(null_vecs) if null_vecs else torch.zeros(1)
+    cos_sim = float(torch.dot(tot_real, tot_null).item() / (float(tot_real.norm().item()) * float(tot_null.norm().item()) + 1e-12))
+    return {
+        "base_ckpt": str(base_ckpt),
+        "real_ckpt": str(real_ckpt),
+        "out_path": str(out_path),
+        "seed": int(seed),
+        "changed_tensors": changed_tensors,
+        "real_delta_l2": round(float(tot_real.norm().item()), 6),
+        "null_delta_l2": round(float(tot_null.norm().item()), 6),
+        "max_per_tensor_norm_err": round(max_norm_err, 8),
+        "cos_real_vs_null": round(cos_sim, 6),
+    }
+
+
+def build_weight_soup(
+    ckpt_paths: Sequence[Path],
+    out_path: Path,
+    weights: Optional[Sequence[float]] = None,
+) -> Dict[str, Any]:
+    """Export an exact weighted average (model soup) of `.cvfc v1` checkpoints."""
+    assert len(ckpt_paths) >= 2, "need >=2 checkpoints for soup"
+    w = [1.0 / len(ckpt_paths)] * len(ckpt_paths) if weights is None else list(weights)
+    w_sum = sum(w)
+    w = [float(x) / w_sum for x in w]
+    models = [load_cvfc_binary(str(p)) for p in ckpt_paths]
+    base = models[0]
+    sds = [{n: p.detach().float() for n, p in m.named_parameters() if not n.startswith("training_heads.")} for m in models]
+    with torch.no_grad():
+        for n, p in base.named_parameters():
+            if n not in sds[0]:
+                continue
+            acc = torch.zeros_like(sds[0][n])
+            for wi, sd in zip(w, sds):
+                acc.add_(sd[n], alpha=wi)
+            p.copy_(acc.to(dtype=p.dtype))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    export_cvfc_binary(base, str(out_path))
+    return {"sources": [str(p) for p in ckpt_paths], "weights": w, "out_path": str(out_path)}
+
+
 def select_split_winner(generation: Path, *, engine_hash: str, difficulty: str) -> Tuple[Path, Dict[str, int]]:
     """Rank complete directions by first-half wins only, then pair index and plus before minus."""
     summary = json.loads((generation / "es_gen_summary.json").read_text())
