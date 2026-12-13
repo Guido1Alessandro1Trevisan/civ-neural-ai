@@ -135,3 +135,53 @@ def test_train_critic_awr_distill_end_to_end_varlen_l192(tmp_path):
     assert rep["final_val"]["holdout_causal_all"]["n_mixed_openings"] == 1
     assert np.isfinite(rep["final_val"]["mean_kl_vs_ens"])
 
+
+def test_bug238_pure_critic_mode_and_permute_outcomes_prevent_null_outcome_leakage():
+    """Bug #238 regression guard: pure-critic mode (`terminal_alpha=0.0, use_terminal_bootstrap=False`)
+    must be 100% invariant to `official_outcome` so a null critic cannot leak real episode outcomes;
+    and `permute_outcomes_seed` must break true outcome alignment when terminal terms are active."""
+    ep = np.array([1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4], dtype=np.int64)
+    tr = np.tile(np.array([50, 65, 80], dtype=np.int32), 4)
+    ss = np.full(12, 500, dtype=np.int64)
+    yo_a = np.array([1, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 0], dtype=np.int8)
+    yo_flipped = 1 - yo_a
+    # Identical flat/null critic outputs across all episodes
+    vp = np.full(12, 0.30, dtype=np.float32)
+    rp = np.full(12, 0.20, dtype=np.float32)
+
+    raw_a, w_a, st_a = cawr.compute_episode_critic_advantages(
+        ep, tr, ss, yo_a, vp, rp,
+        horizon_turns=15, risk_lambda=0.75, terminal_alpha=0.0,
+        use_terminal_bootstrap=False,
+    )
+    raw_b, w_b, st_b = cawr.compute_episode_critic_advantages(
+        ep, tr, ss, yo_flipped, vp, rp,
+        horizon_turns=15, risk_lambda=0.75, terminal_alpha=0.0,
+        use_terminal_bootstrap=False,
+    )
+    assert np.allclose(raw_a, 0.0) and np.allclose(raw_b, 0.0)
+    assert np.allclose(w_a, w_b)
+    assert st_a["use_terminal_bootstrap"] is False
+    assert st_a["raw_adv_win_mean"] == 0.0 and st_a["raw_adv_loss_mean"] == 0.0
+
+    # With non-zero terminal_alpha, permute_outcomes_seed must permute episode outcomes
+    raw_real, _, _ = cawr.compute_episode_critic_advantages(
+        ep, tr, ss, yo_a, vp, rp,
+        horizon_turns=15, risk_lambda=0.75, terminal_alpha=0.35,
+        use_terminal_bootstrap=True, permute_outcomes_seed=None,
+    )
+    # Find a seed that moves at least one episode's label
+    changed = False
+    for pseed in range(1, 20):
+        raw_perm, _, st_p = cawr.compute_episode_critic_advantages(
+            ep, tr, ss, yo_a, vp, rp,
+            horizon_turns=15, risk_lambda=0.75, terminal_alpha=0.35,
+            use_terminal_bootstrap=True, permute_outcomes_seed=pseed,
+        )
+        assert st_p["outcomes_permuted"] is True
+        if not np.allclose(raw_real, raw_perm):
+            changed = True
+            break
+    assert changed, "permute_outcomes_seed failed to permute episode outcomes within source_seed"
+
+

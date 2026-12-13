@@ -94,16 +94,26 @@ def compute_episode_critic_advantages(
     terminal_alpha: float = 0.35,
     awr_beta: float = 1.5,
     awr_w_max: float = 4.0,
+    use_terminal_bootstrap: bool = True,
+    permute_outcomes_seed: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
     """Compute dense k-turn critic-bootstrapped advantages and strictly non-negative AWR weights
     over deduplicated `(episode_id, turn)` snapshots.
+
+    Bug #238 safety guarantees:
+      - Setting `terminal_alpha=0.0` and `use_terminal_bootstrap=False` yields pure critic TD
+        advantages (`dV - risk_lambda * dR` on interior transitions, `0.0` on final `<h` tail)
+        with ZERO dependence on `official_outcome`.
+      - Setting `permute_outcomes_seed` deterministically shuffles episode-level `official_outcome`
+        within each `source_seed` opening before computing `y_res` or terminal bootstrap, so null
+        controls never leak true episode outcomes.
 
     Returns `(raw_adv, awr_weight, stats)` aligned 1-to-1 with the input snapshot arrays.
     """
     ep = np.asarray(episode_id, dtype=np.int64)
     tr = np.asarray(turn, dtype=np.int32)
     ss = np.asarray(source_seed, dtype=np.int64)
-    yo = (np.asarray(official_outcome, dtype=np.int8) > 0).astype(np.float64)
+    yo_true = (np.asarray(official_outcome, dtype=np.int8) > 0).astype(np.float64)
     vp = np.asarray(win_prob, dtype=np.float64)
     rp = np.asarray(cap_risk_prob, dtype=np.float64)
     n = int(ep.shape[0])
@@ -113,16 +123,30 @@ def compute_episode_critic_advantages(
     # Episode-level opening win baseline (1 vote per unique episode_id inside each source_seed)
     ep_to_ss: Dict[int, int] = {}
     ep_to_win: Dict[int, float] = {}
-    for e_i, s_i, y_i in zip(ep.tolist(), ss.tolist(), yo.tolist()):
+    for e_i, s_i, y_i in zip(ep.tolist(), ss.tolist(), yo_true.tolist()):
         if e_i not in ep_to_win:
             ep_to_ss[e_i] = s_i
             ep_to_win[e_i] = y_i
+
+    if permute_outcomes_seed is not None:
+        rng_perm = np.random.default_rng(int(permute_outcomes_seed))
+        by_ss_eps: Dict[int, List[int]] = {}
+        for e_i, s_i in sorted(ep_to_ss.items()):
+            by_ss_eps.setdefault(s_i, []).append(e_i)
+        for s_i in sorted(by_ss_eps):
+            eps_s = by_ss_eps[s_i]
+            ys_s = [ep_to_win[e_i] for e_i in eps_s]
+            perm = rng_perm.permutation(len(eps_s))
+            for idx_p, e_i in enumerate(eps_s):
+                ep_to_win[e_i] = ys_s[int(perm[idx_p])]
+
     ss_wins: Dict[int, List[float]] = {}
     for e_i, s_i in ep_to_ss.items():
         ss_wins.setdefault(s_i, []).append(ep_to_win[e_i])
     ss_mean_win = {s_i: float(np.mean(ws)) for s_i, ws in ss_wins.items()}
 
     raw_adv = np.zeros(n, dtype=np.float64)
+    critic_only_adv = np.zeros(n, dtype=np.float64)
     # Group indices by episode_id
     order = np.argsort(ep, kind="mergesort")
     ep_sorted = ep[order]
@@ -146,10 +170,16 @@ def compute_episode_critic_advantages(
             if j < m:
                 dv = v_ep[j] - v_ep[i]
                 dr = r_ep[j] - r_ep[i]
-            else:
+                critic_only_adv[idx[i]] = dv - float(risk_lambda) * dr
+            elif use_terminal_bootstrap:
                 dv = y_win - v_ep[i]
                 dr = (1.0 - y_win) - r_ep[i]
-            raw_adv[idx[i]] = dv - float(risk_lambda) * dr + float(terminal_alpha) * y_res
+                critic_only_adv[idx[i]] = 0.0
+            else:
+                dv = 0.0
+                dr = 0.0
+                critic_only_adv[idx[i]] = 0.0
+            raw_adv[idx[i]] = dv - float(risk_lambda) * dr + (float(terminal_alpha) * y_res if terminal_alpha != 0.0 else 0.0)
 
     mean_a = float(np.mean(raw_adv))
     std_a = max(1e-4, float(np.std(raw_adv)))
@@ -157,16 +187,20 @@ def compute_episode_critic_advantages(
     pos_z = np.maximum(0.0, z_adv)
     w_awr = np.clip(np.exp(float(awr_beta) * pos_z) - 1.0, 0.0, float(awr_w_max))
 
-    # Diagnostic: does raw_adv separate winning vs losing episodes?
-    win_mask = yo > 0.5
+    # Diagnostic: does raw_adv separate true winning vs losing episodes?
+    win_mask = yo_true > 0.5
     loss_mask = ~win_mask
     stats = {
         "n_snapshots": n,
         "n_episodes": len(ep_to_win),
+        "use_terminal_bootstrap": bool(use_terminal_bootstrap),
+        "outcomes_permuted": permute_outcomes_seed is not None,
         "raw_adv_mean": round(mean_a, 5),
         "raw_adv_std": round(std_a, 5),
         "raw_adv_win_mean": round(float(np.mean(raw_adv[win_mask])), 5) if np.any(win_mask) else None,
         "raw_adv_loss_mean": round(float(np.mean(raw_adv[loss_mask])), 5) if np.any(loss_mask) else None,
+        "critic_only_win_mean": round(float(np.mean(critic_only_adv[win_mask])), 5) if np.any(win_mask) else None,
+        "critic_only_loss_mean": round(float(np.mean(critic_only_adv[loss_mask])), 5) if np.any(loss_mask) else None,
         "awr_weight_mean": round(float(np.mean(w_awr)), 5),
         "awr_weight_pos_frac": round(float(np.mean(w_awr > 0.0)), 4),
         "awr_weight_p95": round(float(np.percentile(w_awr, 95)), 4),
@@ -186,6 +220,8 @@ def load_shard_with_critic_weights(
     terminal_alpha: float = 0.35,
     awr_beta: float = 1.5,
     awr_w_max: float = 4.0,
+    use_terminal_bootstrap: bool = True,
+    permute_outcomes_seed: Optional[int] = None,
     critic_batch_size: int = 512,
     use_bf16: bool = True,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
@@ -209,6 +245,8 @@ def load_shard_with_critic_weights(
         terminal_alpha=terminal_alpha,
         awr_beta=awr_beta,
         awr_w_max=awr_w_max,
+        use_terminal_bootstrap=use_terminal_bootstrap,
+        permute_outcomes_seed=permute_outcomes_seed,
     )
     key_snap = snaps["episode_id"].astype(np.int64) * 10000 + snaps["turn"].astype(np.int64)
     w_map = {int(k): float(w) for k, w in zip(key_snap.tolist(), w_awr_snap.tolist())}
@@ -399,6 +437,8 @@ def train_critic_awr_distill(
     awr_coef: float = 0.35,
     awr_beta: float = 1.5,
     awr_w_max: float = 4.0,
+    use_terminal_bootstrap: bool = True,
+    permute_outcomes_seed: Optional[int] = None,
     seed: int = 42,
     device_str: str = "auto",
 ) -> Dict[str, Any]:
@@ -457,6 +497,8 @@ def train_critic_awr_distill(
             terminal_alpha=terminal_alpha,
             awr_beta=awr_beta,
             awr_w_max=awr_w_max,
+            use_terminal_bootstrap=use_terminal_bootstrap,
+            permute_outcomes_seed=(int(permute_outcomes_seed) + s_i if permute_outcomes_seed is not None else None),
             use_bf16=use_bf16,
         )
         if b:
@@ -570,6 +612,8 @@ def train_critic_awr_distill(
             "awr_coef": awr_coef,
             "awr_beta": awr_beta,
             "awr_w_max": awr_w_max,
+            "use_terminal_bootstrap": bool(use_terminal_bootstrap),
+            "permute_outcomes_seed": permute_outcomes_seed,
             "lr": lr,
             "trunk_lr": trunk_lr,
             "epochs": epochs,
@@ -607,6 +651,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--awr-coef", type=float, default=0.35)
     ap.add_argument("--awr-beta", type=float, default=1.5)
     ap.add_argument("--awr-w-max", type=float, default=4.0)
+    ap.add_argument("--no-terminal-bootstrap", action="store_true", help="Disable terminal y_win bootstrap on final <h turns (100% pure-critic TD when terminal_alpha=0)")
+    ap.add_argument("--permute-outcomes-seed", type=int, default=None, help="Permute episode-level official_outcome within source_seed for airtight null controls")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--device", default="auto", choices=("auto", "cuda", "cpu"))
     args = ap.parse_args(argv)
@@ -635,6 +681,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         awr_coef=float(args.awr_coef),
         awr_beta=float(args.awr_beta),
         awr_w_max=float(args.awr_w_max),
+        use_terminal_bootstrap=not bool(args.no_terminal_bootstrap),
+        permute_outcomes_seed=args.permute_outcomes_seed,
         seed=int(args.seed),
         device_str=str(args.device),
     )
