@@ -1110,3 +1110,11 @@ Retained all original probes and added two. Five passed. At 991025 T90 the verif
 **Deployed, 0137 and 0138.** Claimed 44 workers for paired offline branches on King 1008565–1008924 with G8 and engine `ed7969ef4105`. Both tests share an unforced control. Include nontriggers in the denominator, audit the full original-command suffix, and treat any bad pair as confounding. No change to either reference or to the locked $282.
 
 **Tested, batch exposure.** Recomputing G₀ from the stored turn rewards and elapsed turns of the 72 AWR4 episodes gave maximum error 1.25×10⁻⁷ against the recorded initial return. The lowest of ten wins scored 2.043 and the highest of 62 losses scored 0.608. There were no inversions in 620 cross-outcome pairs. This falsifies exposure in that batch only. The synthetic failure does not explain the plateau. The G15 plan on G8 also failed to obtain a complete Continents probe and positive visibility control.
+
+## 2026-12-13 · Stage 3 · 1039 · Full-game counterfactuals
+
+**Tested, Space production, negligible.** 360 matched openings. The first 36 had 36 usable and +0/−0. The intervention triggered 11 times. Including unchanged nontriggers, official wins changed from 102 to 101. Paired +0/−1, exact p=1.0000, conservative 95% interval -1.76 to +1.21 pp. Six deliveries changed from 100 to 100 and diplomatic wins from 1 to 1.
+
+**Tested, City-state spy assignment, inconclusive.** 360 matched openings. The first 36 had 36 usable and +3/−1. The intervention triggered 190 times. Including unchanged nontriggers, official wins changed from 102 to 108. Paired +16/−10, exact p=0.3269, conservative 95% interval -3.05 to +6.33 pp. Six deliveries changed from 100 to 105 and diplomatic wins from 1 to 2.
+
+Catalog cost ceiling USD 7.52 across both tracks including setup and teardown. Worker status and zero claims verified. No promotion. Keep $282 locked.
