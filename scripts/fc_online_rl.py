@@ -5706,6 +5706,7 @@ class OnlineRLConfig:
     frozen_ref_cvfc: str = ""
     dual_anchor_sub12_coef: float = DEFAULT_DUAL_ANCHOR_SUB12_COEF
     dual_anchor_sub1_peace_coef: float = DEFAULT_DUAL_ANCHOR_SUB1_PEACE_COEF
+    plan_aux_coef: float = 0.08
     cap_risk_aux_coef: float = DEFAULT_CAP_RISK_AUX_COEF
     preserve_bank: str = ""
     space_bank: str = ""
@@ -5816,6 +5817,7 @@ class OnlineRLConfig:
                     self.frozen_ref_cvfc = str(arm_d_candidate)
         self.dual_anchor_sub12_coef = max(0.0, float(self.dual_anchor_sub12_coef))
         self.dual_anchor_sub1_peace_coef = max(0.0, float(self.dual_anchor_sub1_peace_coef))
+        self.plan_aux_coef = max(0.0, float(self.plan_aux_coef))
         self.cap_risk_aux_coef = max(0.0, float(self.cap_risk_aux_coef))
         explicit_profile = str(self.engine_profile or "").strip().lower()
         self.engine_profile = resolve_engine_profile(explicit_profile or None, binary=self.binary)
@@ -6362,6 +6364,7 @@ class OnlineRLLineage:
                 "val_frac": self.config.val_frac,
                 "dual_anchor_sub12_coef": self.config.dual_anchor_sub12_coef,
                 "dual_anchor_sub1_peace_coef": self.config.dual_anchor_sub1_peace_coef,
+                "plan_aux_coef": self.config.plan_aux_coef,
                 "cap_risk_aux_coef": self.config.cap_risk_aux_coef,
                 "preserve_bank": self.config.preserve_bank,
                 "space_bank": self.config.space_bank,
@@ -9328,6 +9331,7 @@ class OnlineRLLineage:
                 frozen_ref_cvfc=eff_frozen_ref_cvfc,
                 dual_anchor_sub12_coef=config.dual_anchor_sub12_coef,
                 dual_anchor_sub1_peace_coef=config.dual_anchor_sub1_peace_coef,
+                plan_aux_coef=config.plan_aux_coef,
                 cap_risk_aux_coef=config.cap_risk_aux_coef,
                 target_kl=config.target_kl,
                 sub12_kl_mult=config.sub12_kl_mult,
@@ -10519,6 +10523,7 @@ def build_lineage_plan(config: OnlineRLConfig) -> Dict[str, Any]:
             "val_frac": config.val_frac,
             "dual_anchor_sub12_coef": config.dual_anchor_sub12_coef,
             "dual_anchor_sub1_peace_coef": config.dual_anchor_sub1_peace_coef,
+            "plan_aux_coef": config.plan_aux_coef,
             "cap_risk_aux_coef": config.cap_risk_aux_coef,
             "gamma": config.gamma,
             "bptt_len": config.bptt_len,
@@ -10613,6 +10618,12 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         type=float,
         default=DEFAULT_DUAL_ANCHOR_SUB1_PEACE_COEF,
         help="Per-subsystem masked-mean frozen ref_cvfc peace-gated symmetric-KL weight on SUB 1 under --anchor-mode dual_anchor (default 0.20)",
+    )
+    parser.add_argument(
+        "--plan-aux-coef",
+        type=float,
+        default=0.08,
+        help="Auxiliary plan_fc distillation loss weight (default 0.08; set 0.0 for pure-outcome causal RL)",
     )
     parser.add_argument(
         "--cap-risk-aux-coef",
@@ -10837,6 +10848,7 @@ def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
         frozen_ref_cvfc=str(getattr(args, "frozen_ref_cvfc", "") or ""),
         dual_anchor_sub12_coef=float(getattr(args, "dual_anchor_sub12_coef", DEFAULT_DUAL_ANCHOR_SUB12_COEF)),
         dual_anchor_sub1_peace_coef=float(getattr(args, "dual_anchor_sub1_peace_coef", DEFAULT_DUAL_ANCHOR_SUB1_PEACE_COEF)),
+        plan_aux_coef=float(getattr(args, "plan_aux_coef", 0.08)),
         cap_risk_aux_coef=float(getattr(args, "cap_risk_aux_coef", DEFAULT_CAP_RISK_AUX_COEF)),
         preserve_bank=str(getattr(args, "preserve_bank", "") or ""),
         space_bank=str(getattr(args, "space_bank", "") or ""),

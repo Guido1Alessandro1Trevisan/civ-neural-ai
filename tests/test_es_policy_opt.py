@@ -360,9 +360,11 @@ def test_subpair_chunk_planning_and_merging_preserves_map_alignment(tmp_path: Pa
     from contextlib import nullcontext
     from types import SimpleNamespace
 
-    # Auto chunking: 48 seeds x 3 maps -> 2 chunks of 24 seeds each; 12 seeds -> 1 chunk
+    # Auto chunking: 48 seeds x 3 maps -> 2 chunks of 24 seeds each; 12 and 18 seeds -> 1 chunk (36 games < 56 vCPUs)
     a48 = SimpleNamespace(seeds_per_pair=48, maps="Pangaea,Continents,Archipelago", pair_chunks=0, seed_start=100, pair_seed_stride=48)
     assert es.resolve_es_pair_chunks(a48) == 2
+    a18 = SimpleNamespace(seeds_per_pair=18, maps="Pangaea,Continents,Archipelago", pair_chunks=0, seed_start=100, pair_seed_stride=18)
+    assert es.resolve_es_pair_chunks(a18) == 1
     a12 = SimpleNamespace(seeds_per_pair=12, maps="Pangaea,Continents,Archipelago", pair_chunks=0, seed_start=100, pair_seed_stride=12)
     assert es.resolve_es_pair_chunks(a12) == 1
     abad = SimpleNamespace(seeds_per_pair=10, maps="Pangaea,Continents,Archipelago", pair_chunks=2, seed_start=100, pair_seed_stride=10)

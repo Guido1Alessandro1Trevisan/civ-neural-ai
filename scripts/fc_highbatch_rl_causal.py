@@ -316,8 +316,10 @@ def train_arm_on_gpu(
         dual_anchor_sub1_peace_coef=0.10,
         ema_kl_coef=ema_kl_coef,
         max_sub_kl_stop=0.15,
+        plan_aux_coef=float(getattr(args, "plan_aux_coef", 0.08)),
         cap_risk_aux_coef=0.0,
-        bptt_len=1,
+        bptt_len=int(getattr(args, "bptt_len", 1) or 1),
+        bptt_burn_in=int(getattr(args, "bptt_burn_in", 0) or 0),
         min_decisions_per_update=200000,
         gpu_vm=gpu_vm_name,
         total_budget_usd=1350.0,
@@ -503,6 +505,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--loss", choices=("awr", "cispo", "ppo"), default="awr")
     ap.add_argument("--score-source", choices=("cf_score", "official_outcome"), default="cf_score")
     ap.add_argument("--ema-kl-coef", type=float, default=0.20)
+    ap.add_argument("--plan-aux-coef", type=float, default=0.08,
+                    help="Auxiliary plan_fc loss weight (default 0.08; set 0.0 for pure-outcome causal control)")
+    ap.add_argument("--bptt-len", type=int, default=1,
+                    help="Recurrent BPTT chunk length for mem_gru/plan_fc training (default 1)")
+    ap.add_argument("--bptt-burn-in", type=int, default=0,
+                    help="Recurrent BPTT burn-in steps (default 0)")
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--arm-prefix", default="gpu")
     ap.add_argument("--max-chunk-uncomp-gb", type=float, default=56.0,

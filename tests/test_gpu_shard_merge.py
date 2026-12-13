@@ -259,3 +259,38 @@ def test_bug226_validate_student_supports_multichunk_and_rejects_any_chunk_rollb
     (arm_dir / "iter_0001" / "metrics.json").write_text(json.dumps(m1_rb))
     with pytest.raises(RuntimeError, match="rolled back"):
         hbe.validate_student(base, student, epochs=1)
+
+
+def test_bug227_plan_aux_coef_and_bptt_forwarded_in_online_rl_and_highbatch():
+    import fc_online_rl as orl
+
+    cfg_zero = orl.OnlineRLConfig(
+        lineage_id="test_bug227_plan_aux_zero",
+        plan_aux_coef=0.0,
+        bptt_len=8,
+        bptt_burn_in=2,
+    )
+    assert cfg_zero.plan_aux_coef == 0.0
+    assert cfg_zero.bptt_len == 8
+    assert cfg_zero.bptt_burn_in == 2
+    cmd = orl.build_gpu_learner_command(
+        init_cvfc="/tmp/init.cvfc",
+        anchor_cvfc="/tmp/anchor.cvfc",
+        rl_batch="/tmp/batch.npz",
+        out_cvfc="/tmp/out.cvfc",
+        metrics_json="/tmp/m.json",
+        plan_aux_coef=cfg_zero.plan_aux_coef,
+        bptt_len=cfg_zero.bptt_len,
+        bptt_burn_in=cfg_zero.bptt_burn_in,
+    )
+    i_plan = cmd.index("--plan-aux-coef")
+    assert cmd[i_plan + 1] == "0"
+    i_bptt = cmd.index("--bptt-len")
+    assert cmd[i_bptt + 1] == "8"
+    i_burn = cmd.index("--bptt-burn-in")
+    assert cmd[i_burn + 1] == "2"
+
+    # Default backward compatibility preserved
+    cfg_def = orl.OnlineRLConfig(lineage_id="test_bug227_default")
+    assert cfg_def.plan_aux_coef == 0.08
+
