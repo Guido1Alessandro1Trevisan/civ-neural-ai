@@ -801,6 +801,8 @@ def test_bug44_cispo_and_awr_pg_row_behavior_temperature_invariance_and_ppo_step
             is_cispo["vtrace_clipped_ratio"],
             adv,
             lp_beh_cispo,
+            ratio=is_cispo["ratio"],
+            clip_eps=0.20,
             behavior_temp=bt,
         ).sum()
         loss_cispo.backward()
@@ -873,3 +875,111 @@ def test_sparse_plan_elapsed_trace_and_truncation_oracle():
     np.testing.assert_array_equal(m, [True, False, True, False])
     np.testing.assert_allclose(a, [a1, 0, a2, 0], atol=1e-6)
     np.testing.assert_allclose(r, [a1 + .1, 0, a2 + .3, 0], atol=1e-6)
+
+
+def test_bug223_cispo_lower_trust_region_prevents_neg_adv_kl_explosion():
+    """Bug #223 regression: CISPO with adv < 0 must zero out gradients once ratio < 1 - clip_eps,
+    preventing unbounded new_lp_beh -> -inf KL explosion across multi-step off-policy chunks,
+    while retaining CISPO's bounded upper-clipped gradient for adv > 0 when ratio > 1 + clip_eps.
+    """
+    from civ_ai.civ5.training.rl_methodology_fixes import compute_clipped_is_ratio
+
+    base_lg = torch.tensor([[1.0, 0.2, -0.3, -0.8, 0.0]], dtype=torch.float32)
+    mask = torch.tensor([[True, True, True, True, False]])
+    act = torch.tensor([0], dtype=torch.long)
+    bt = torch.tensor([0.22], dtype=torch.float32)
+    adv_neg = torch.tensor([-1.5], dtype=torch.float32)
+    clip_eps = 0.15
+
+    with torch.no_grad():
+        old_lp = real_rl.compute_behavior_log_probs(base_lg, mask, act, bt)
+        old_p = F.softmax((base_lg / bt.unsqueeze(1)).masked_fill(~mask, -1e9), dim=-1)
+
+    # 1. Negative advantage over 120 SGD steps must stop right at the lower trust region
+    #    (identical to PPO), whereas unfixed CISPO (without ratio/clip_eps) explodes KL.
+    lg = base_lg.clone().requires_grad_(True)
+    opt = torch.optim.SGD([lg], lr=0.02)
+    for _ in range(120):
+        opt.zero_grad()
+        new_lp = real_rl.compute_behavior_log_probs(lg, mask, act, bt)
+        is_out = compute_clipped_is_ratio(new_lp, old_lp, clip_eps=clip_eps, rho_bar=1.2)
+        loss = real_rl.compute_cispo_pg_row(
+            is_out["vtrace_clipped_ratio"],
+            adv_neg,
+            new_lp,
+            ratio=is_out["ratio"],
+            clip_eps=clip_eps,
+            behavior_temp=bt,
+        ).mean()
+        loss.backward()
+        opt.step()
+
+    with torch.no_grad():
+        final_lp = real_rl.compute_behavior_log_probs(lg, mask, act, bt)
+        final_logp = F.log_softmax((lg / bt.unsqueeze(1)).masked_fill(~mask, -1e9), dim=-1)
+        kl = float((old_p * (old_p.clamp(min=1e-12).log() - final_logp)).sum().item())
+        final_ratio = float(torch.exp(final_lp - old_lp).item())
+    assert kl < 0.15, f"Fixed CISPO KL exploded on adv<0: kl={kl:.4f}, ratio={final_ratio:.4f}"
+    assert final_ratio > 0.75, f"Fixed CISPO collapsed action prob: ratio={final_ratio:.4f}"
+
+    # 1b. Under Adam with large lr=0.05, fixed CISPO converges with zero further drift between
+    #     step 120 and step 240 (matching PPO), unlike unfixed CISPO which diverges linearly.
+    lg_adam = base_lg.clone().requires_grad_(True)
+    opt_adam = torch.optim.Adam([lg_adam], lr=0.05)
+    kl_120 = 0.0
+    for step in range(240):
+        opt_adam.zero_grad()
+        new_lp = real_rl.compute_behavior_log_probs(lg_adam, mask, act, bt)
+        is_out = compute_clipped_is_ratio(new_lp, old_lp, clip_eps=clip_eps, rho_bar=1.2)
+        loss = real_rl.compute_cispo_pg_row(
+            is_out["vtrace_clipped_ratio"],
+            adv_neg,
+            new_lp,
+            ratio=is_out["ratio"],
+            clip_eps=clip_eps,
+            behavior_temp=bt,
+        ).mean()
+        loss.backward()
+        opt_adam.step()
+        if step == 119:
+            with torch.no_grad():
+                flp = F.log_softmax((lg_adam / bt.unsqueeze(1)).masked_fill(~mask, -1e9), dim=-1)
+                kl_120 = float((old_p * (old_p.clamp(min=1e-12).log() - flp)).sum().item())
+    with torch.no_grad():
+        flp = F.log_softmax((lg_adam / bt.unsqueeze(1)).masked_fill(~mask, -1e9), dim=-1)
+        kl_240 = float((old_p * (old_p.clamp(min=1e-12).log() - flp)).sum().item())
+    assert abs(kl_240 - kl_120) < 1e-4, f"Fixed CISPO kept drifting under Adam: {kl_120:.4f} -> {kl_240:.4f}"
+
+    # 2. Exact zero gradient when adv < 0 and ratio < 1 - clip_eps.
+    lg_below = torch.tensor([[-0.5, 0.8, 0.2, -0.1, 0.0]], dtype=torch.float32, requires_grad=True)
+    lp_below = real_rl.compute_behavior_log_probs(lg_below, mask, act, bt)
+    is_below = compute_clipped_is_ratio(lp_below, old_lp, clip_eps=clip_eps, rho_bar=1.2)
+    assert float(is_below["ratio"].item()) < 1.0 - clip_eps
+    real_rl.compute_cispo_pg_row(
+        is_below["vtrace_clipped_ratio"],
+        adv_neg,
+        lp_below,
+        ratio=is_below["ratio"],
+        clip_eps=clip_eps,
+        behavior_temp=bt,
+    ).sum().backward()
+    assert float(lg_below.grad.abs().max().item()) == 0.0
+
+    # 3. Positive advantage when ratio > 1 + clip_eps retains CISPO's bounded non-zero gradient.
+    act_rare = torch.tensor([2], dtype=torch.long)
+    with torch.no_grad():
+        old_lp_rare = real_rl.compute_behavior_log_probs(base_lg, mask, act_rare, bt)
+    lg_above = torch.tensor([[0.6, 0.2, 0.4, -0.8, 0.0]], dtype=torch.float32, requires_grad=True)
+    lp_above = real_rl.compute_behavior_log_probs(lg_above, mask, act_rare, bt)
+    is_above = compute_clipped_is_ratio(lp_above, old_lp_rare, clip_eps=clip_eps, rho_bar=1.2)
+    assert float(is_above["ratio"].item()) > 1.0 + clip_eps
+    real_rl.compute_cispo_pg_row(
+        is_above["vtrace_clipped_ratio"],
+        torch.tensor([1.5], dtype=torch.float32),
+        lp_above,
+        ratio=is_above["ratio"],
+        clip_eps=clip_eps,
+        behavior_temp=bt,
+    ).sum().backward()
+    assert float(lg_above.grad[0, 2].item()) < -0.1, "Positive-adv CISPO gradient should remain active above 1+eps"
+

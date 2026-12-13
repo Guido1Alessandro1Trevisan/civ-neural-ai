@@ -654,7 +654,8 @@ def test_budget_floor_halts_cleanly_and_runs_finally_vm_teardown_and_lease_relea
 
 def test_preflight_budget_below_floor_never_starts_any_vm(tmp_path: Path) -> None:
     ledger_path = tmp_path / "ledger.jsonl"
-    ledger_path.write_text(json.dumps({"compute_usd": 730.0}) + "\n", encoding="utf-8")  # exactly $20 left -> halt!
+    halt_spend = float(online_rl.DEFAULT_TOTAL_BUDGET_USD) - float(online_rl.DEFAULT_BUDGET_RESERVE_USD)
+    ledger_path.write_text(json.dumps({"compute_usd": halt_spend}) + "\n", encoding="utf-8")  # exactly reserve left -> halt!
     started: List[str] = []
 
     fleet = online_rl.SpotFleetManager(
@@ -670,6 +671,8 @@ def test_preflight_budget_below_floor_never_starts_any_vm(tmp_path: Path) -> Non
         claims_dir=tmp_path / "claims",
         queue_path=tmp_path / "candidates.jsonl",
         ledger_path=ledger_path,
+        budget_state_path=tmp_path / "budget_state.json",
+        halt_lock_path=tmp_path / "BUDGET_HALT.lock",
         work_dir=tmp_path / "work",
         max_iterations=5,
     )

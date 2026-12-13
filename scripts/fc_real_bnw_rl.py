@@ -225,6 +225,8 @@ def compute_cispo_pg_row(
     adv_eff: Any,
     new_lp_beh: Any,
     *,
+    ratio: Optional[Any] = None,
+    clip_eps: Optional[float] = None,
     behavior_temp: Optional[Any] = None,
 ) -> Any:
     """Compute temperature-invariant, behavior-consistent CISPO surrogate per row.
@@ -233,8 +235,20 @@ def compute_cispo_pg_row(
     so the score function aligns with the behavior-policy IS ratio `r_clip_vt = clip(pi_T / mu_T)`,
     cancels `1/T` gradient amplification across `T in [0.15, 0.35]`, and vanishes cleanly on
     saturated decisions (`pi_T(top1) -> 1`) instead of injecting `T=1.0` ghost gradients.
+
+    Bug #223 fix: when `ratio` and `clip_eps` are supplied, enforce an exact lower trust-region
+    cutoff (`weight = 0` when `adv_eff < 0` and `ratio < 1 - clip_eps`) so negative-advantage rows
+    cannot push `new_lp_beh -> -inf` with a constant `1 - clip_eps` multiplier after leaving the
+    lower trust region, while retaining CISPO's bounded upper-clipped gradient for `adv_eff > 0`.
     """
-    pg_row = -(r_clip_vt.detach() * adv_eff.detach() * new_lp_beh)
+    import torch
+
+    w = r_clip_vt.detach()
+    if ratio is not None and clip_eps is not None:
+        r_lo = max(0.0, 1.0 - float(clip_eps))
+        neg_below_lo = (adv_eff.detach() < 0.0) & (ratio.detach() < r_lo)
+        w = torch.where(neg_below_lo, torch.zeros_like(w), w)
+    pg_row = -(w * adv_eff.detach() * new_lp_beh)
     if behavior_temp is not None:
         bt_scale = behavior_temp.detach().to(device=pg_row.device, dtype=pg_row.dtype).clamp(min=1e-3)
         pg_row = pg_row * bt_scale
@@ -6368,6 +6382,8 @@ def cmd_train(args: argparse.Namespace) -> int:
                             r_clip_vt,
                             adv_eff,
                             new_lp_beh,
+                            ratio=ratio,
+                            clip_eps=float(args.clip_eps),
                             behavior_temp=bt_idx,
                         )
                         pg_loss = (pg_row * w_pg).mean() if w_pg is not None else pg_row.mean()

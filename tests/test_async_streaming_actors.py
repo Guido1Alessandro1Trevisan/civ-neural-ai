@@ -783,6 +783,9 @@ def test_collect_batch_accumulates_partial_waves_without_discard(tmp_path: Path)
         claims_dir=claims_dir,
         work_dir=work_dir,
         remote_work_root=str(tmp_path / "remote_batch"),
+        ledger_path=tmp_path / "ledger.jsonl",
+        budget_state_path=tmp_path / "budget_state.json",
+        halt_lock_path=tmp_path / "BUDGET_HALT.lock",
         vgs_every=0,
         outer_gate_every=100,
     )
