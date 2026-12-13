@@ -717,7 +717,10 @@ def certify_arm(
         reasons.append("fewer than 3 maps")
     if not any(p["active_major_war"] and p["city"][1] > 0 for p in passing):
         reasons.append("no active-war hidden city probe")
-    if not any(p["visible_city_positive"] for p in passing):
+    # `visible_city_positive` compares mutate=0 vs mutate=2 (visible-city HP probe at turn start)
+    # independently of mutate=1 (hidden-state probe), so a `LEGIT_REVEAL` retry that passed its
+    # visible positive control before retrying an earlier turn still proves the probe is live.
+    if not any(p["visible_city_positive"] for p in (*passing, *explained)):
         reasons.append("no visible positive control")
     if not (par.get("n_checked") == 200 and float(par.get("max_abs_diff", 1.0)) < 5e-5 and par.get("feat_dtype") == "fp32"):
         reasons.append(f"parity failed: {par}")

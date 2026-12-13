@@ -350,9 +350,34 @@ def test_frontier_ensemble_pins_order_and_mode(tmp_path):
         _frontier_ensemble(env)
 
 
+_CANONICAL_FRONTIER_PAIR = (55, 26, 54, 25)
+
+
+def _select_frontier_water_pair(
+    cands_t10: set[tuple[int, int, int, int]],
+    cands_t11: set[tuple[int, int, int, int]],
+    t11_site_axials: set[tuple[int, int]],
+) -> tuple[int, int, int, int]:
+    """Select the canonical (55,26)->(54,25) frontier site if valid on both T10 & T11 and
+    present in the T11 tokenizer, else the deterministic first tokenizer-present frontier pair."""
+    valid = sorted(
+        pair
+        for pair in (cands_t10 & cands_t11)
+        if (pair[0] - (pair[1] // 2), pair[1]) in t11_site_axials
+    )
+    if _CANONICAL_FRONTIER_PAIR in valid:
+        return _CANONICAL_FRONTIER_PAIR
+    assert valid, (
+        f"no T10/T11 frontier settle-site present in T11 tokenizer "
+        f"(cands_t10={len(cands_t10)}, cands_t11={len(cands_t11)}, t11_sites={len(t11_site_axials)})"
+    )
+    return valid[0]
+
+
 def test_live_unrevealed_water_invariance(monkeypatch):
     """Replay the frontier counterexample with G8 or an explicitly pinned candidate."""
     import os
+    import re
     import tempfile
 
     binary = os.getenv("CIV5_FOW_TEST_BINARY")
@@ -360,12 +385,12 @@ def test_live_unrevealed_water_invariance(monkeypatch):
         pytest.skip("Set CIV5_FOW_TEST_BINARY and CIV5_FOW_TEST_ELITE for live frontier replay")
     elite = _frontier_checkpoint(os.environ)
     ensemble = _frontier_ensemble(os.environ)
-    lua = """
+    lua_template = """
 GameEvents.PlayerDoTurn.Add(function(pid)
   local turn = Game.GetElapsedGameTurns()
   if pid ~= 0 or (turn ~= 10 and turn ~= 11) then return end
   local team = Players[0]:GetTeam()
-  local site, hidden = Map.GetPlot(55,26), Map.GetPlot(54,25)
+  local site, hidden = Map.GetPlot(SX,SY), Map.GetPlot(HX,HY)
   if turn == 10 then
     assert(not hidden:IsRevealed(team,false) and not hidden:IsWater())
     assert(hidden:GetOwner()==-1 and hidden:GetNumUnits()==0 and hidden:GetResourceType(-1)==-1)
@@ -376,49 +401,119 @@ GameEvents.PlayerDoTurn.Add(function(pid)
   print("frontier-verified-" .. turn)
 end)
 """
+    discover_lua = """
+GameEvents.PlayerDoTurn.Add(function(pid)
+  local turn = Game.GetElapsedGameTurns()
+  if pid ~= 0 or (turn ~= 10 and turn ~= 11) then return end
+  local team = Players[0]:GetTeam()
+  local w, h = Map.GetGridSize()
+  for y = 0, h - 1 do
+    for x = 0, w - 1 do
+      local p = Map.GetPlot(x, y)
+      if p and p:IsRevealed(team, false) and not p:IsWater() and not p:IsMountain() then
+        for d = 0, 5 do
+          local n = Map.PlotDirection(x, y, d)
+          if n and not n:IsRevealed(team, false) and not n:IsWater()
+             and n:GetOwner() == -1 and n:GetNumUnits() == 0 and n:GetResourceType(-1) == -1 then
+            print(string.format("frontier-cand %d %d %d %d %d", turn, x, y, n:GetX(), n:GetY()))
+          end
+        end
+      end
+    end
+  end
+end)
+"""
     discover = cert.fc_eval._discover_lua_flags
     with tempfile.TemporaryDirectory(dir="/dev/shm") as tmp:
         root = Path(tmp)
         script = root / "probe.lua"
         monkeypatch.setattr(cert.fc_eval, "_discover_lua_flags",
                             lambda p: discover(p) + ["--verbose", "--lua", str(script)])
-        streams = []
-        for mode in (("false", "true", "primary") if ensemble else ("false", "true")):
-            work = root / mode
-            path = root / (mode + ".fct1")
-            script.write_text(lua.replace("MUTATE", "true" if mode == "true" else "false"))
-            env = dict(cert.BASE_ENV, CIV5_FC_PATH2_WORKERS="0", CIV5_FC_FCT1_PATH=str(path),
-                       CIV5_FC_RECORD_BC_PATH=str(work / "choices.jsonl"))
-            # Bug #197: the frontier probe must run the arm under test, not BASE_ENV defaults.
+
+        def _run_pair(sx: int, sy: int, hx: int, hy: int, sub_root: Path):
+            ax_q, ax_r = sx - (sy // 2), sy
+            streams = []
+            for mode in (("false", "true", "primary") if ensemble else ("false", "true")):
+                work = sub_root / mode
+                path = sub_root / (mode + ".fct1")
+                lua_src = (
+                    lua_template.replace("SX", str(sx))
+                    .replace("SY", str(sy))
+                    .replace("HX", str(hx))
+                    .replace("HY", str(hy))
+                    .replace("MUTATE", "true" if mode == "true" else "false")
+                )
+                script.write_text(lua_src)
+                env = dict(cert.BASE_ENV, CIV5_FC_PATH2_WORKERS="0", CIV5_FC_FCT1_PATH=str(path),
+                           CIV5_FC_RECORD_BC_PATH=str(work / "choices.jsonl"))
+                # Bug #197: the frontier probe must run the arm under test, not BASE_ENV defaults.
+                for knob in ("CIV5_FC_PATH2_TACTICS", "CIV5_FC_PATH2_DIPLO"):
+                    if os.environ.get(knob) is not None:
+                        env[knob] = os.environ[knob]
+                if mode != "primary":
+                    env.update(ensemble)
+                result = cert._run_local_game(work, binary=Path(binary).resolve(), checkpoint=elite,
+                                              seed=960050, map_name="Continents", turns=12, env_map=env)
+                assert result == {"rc": 0, "cp_leak": 0, "unhandled": 0}
+                log = (work / "stderr.log").read_text()
+                if not all(f"frontier-verified-{t}" in log for t in (10, 11)):
+                    return None
+                streams.append(cert.read_cpp_fct1_stream(path))
+                if mode == "primary":
+                    control = streams.pop()
+                    assert control.decisions and streams[0].decisions
+                    assert not cert._equal_objs(control.decisions, streams[0].decisions), (
+                        "no observable ensemble effect on frontier replay")
+                    continue
+                # The frontier site must actually reach the tokenizer.
+                assert any(w.turn == 11 and np.any(
+                    (w.mask > 0) & (w.type_id == 9) & (w.hex_qr == (ax_q, ax_r)).all(axis=1)
+                ) for w in streams[-1].worlds)
+            return streams
+
+        run_dir = root / "canonical"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        streams = _run_pair(*_CANONICAL_FRONTIER_PAIR, run_dir)
+        if streams is None:
+            # Bug #232: exploratory checkpoints may legitimately scout (54,25) before T10;
+            # dynamically select a live T10/T11 frontier settle-site present in T11 tokenizer.
+            disc_dir = root / "discover"
+            disc_dir.mkdir(parents=True, exist_ok=True)
+            disc_fct1 = disc_dir / "disc.fct1"
+            script.write_text(discover_lua)
+            env = dict(cert.BASE_ENV, CIV5_FC_PATH2_WORKERS="0", CIV5_FC_FCT1_PATH=str(disc_fct1),
+                       CIV5_FC_RECORD_BC_PATH=str(disc_dir / "choices.jsonl"))
             for knob in ("CIV5_FC_PATH2_TACTICS", "CIV5_FC_PATH2_DIPLO"):
                 if os.environ.get(knob) is not None:
                     env[knob] = os.environ[knob]
-            if mode != "primary":
-                env.update(ensemble)
-            result = cert._run_local_game(work, binary=Path(binary).resolve(), checkpoint=elite,
-                                          seed=960050, map_name="Continents", turns=12, env_map=env)
-            assert result == {"rc": 0, "cp_leak": 0, "unhandled": 0}
-            log = (work / "stderr.log").read_text()
-            assert all(f"frontier-verified-{t}" in log for t in (10, 11))
-            streams.append(cert.read_cpp_fct1_stream(path))
-            if mode == "primary":
-                control = streams.pop()
-                assert control.decisions and streams[0].decisions
-                assert not cert._equal_objs(control.decisions, streams[0].decisions), (
-                    "no observable ensemble effect on frontier replay")
-                continue
-            # The frontier site must actually reach the tokenizer. Offset
-            # (55, 26) is axial (42, 26) in the recorded small map.
-            assert any(w.turn == 11 and np.any(
-                (w.mask > 0) & (w.type_id == 9) & (w.hex_qr == (42, 26)).all(axis=1)
-            ) for w in streams[-1].worlds)
+            env.update(ensemble)
+            res_d = cert._run_local_game(disc_dir / "w", binary=Path(binary).resolve(), checkpoint=elite,
+                                         seed=960050, map_name="Continents", turns=12, env_map=env)
+            assert res_d == {"rc": 0, "cp_leak": 0, "unhandled": 0}
+            dlog = (disc_dir / "w" / "stderr.log").read_text()
+            c10, c11 = set(), set()
+            for m in re.finditer(r"frontier-cand (\d+) (\d+) (\d+) (\d+) (\d+)", dlog):
+                t_i, sx, sy, hx, hy = (int(m.group(k)) for k in range(1, 6))
+                (c10 if t_i == 10 else c11).add((sx, sy, hx, hy))
+            ds = cert.read_cpp_fct1_stream(disc_fct1)
+            t11_sites = {
+                (int(qr[0]), int(qr[1]))
+                for w in ds.worlds if w.turn == 11
+                for qr in w.hex_qr[(w.mask > 0) & (w.type_id == 9)]
+            }
+            chosen = _select_frontier_water_pair(c10, c11, t11_sites)
+            run_dir = root / "dynamic"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            streams = _run_pair(*chosen, run_dir)
+            assert streams is not None, f"dynamic frontier pair {chosen} failed verification"
+
         for kind in ("worlds", "decisions"):
             a, b = [[x for x in getattr(s, kind) if x.turn <= 11] for s in streams]
             assert any(x.turn == 11 for x in a)
             assert cert._equal_objs(a, b), kind
 
         def choices(mode):
-            rows = (root / mode / "choices.jsonl").read_text().splitlines()
+            rows = (run_dir / mode / "choices.jsonl").read_text().splitlines()
             return [row for row in rows if json.loads(row)["turn"] <= 11]
 
         assert choices("false") == choices("true")
@@ -847,6 +942,63 @@ def test_bug219_post_turn_incoming_deal_extends_retry_ladder_and_still_fails_clo
         assert res["passed"] is False
         assert s5_turns == [89, 88, 90, 84, 79, 74]
         assert any("no full passing probe on seed 5" in r for r in res["reasons"])
+
+
+@pytest.mark.parametrize("mode", ["explained_vis_pos_passes", "no_vis_pos_fails", "unexplained_still_fails"])
+def test_bug231_visible_city_positive_control_counts_explained_legit_reveal_probe(tmp_path, monkeypatch, mode):
+    """Bug #231: visible_city_positive tests mutate=0 vs mutate=2 independently of mutate=1;
+    a LEGIT_REVEAL probe whose retry passed at an earlier turn without a visible city still
+    proves the visible positive control is live, while missing vis_pos or unexplained diffs fail closed."""
+    import fc_local_fow_cert as cert
+
+    def fake_probe(td, *, seed, map_name, turn, **kw):
+        if seed == 3 and turn == 99:
+            return {
+                "seed": seed, "map": map_name, "t": turn, "passed": False,
+                "active_major_war": False, "city": [27, 0],
+                "visible_city_positive": mode != "no_vis_pos_fails",
+                "why": {"verdict": "UNEXPLAINED_WORLD_DIFF" if mode == "unexplained_still_fails" else "LEGIT_REVEAL"},
+            }
+        return {
+            "seed": seed, "map": map_name, "t": turn, "passed": True,
+            "active_major_war": seed == 1, "city": [10, 2 if seed == 1 else 0],
+            "visible_city_positive": False, "why": None,
+        }
+
+    monkeypatch.setattr(cert, "run_probe", fake_probe)
+    monkeypatch.setattr(cert, "load_cvfc_binary", lambda p: None)
+    monkeypatch.setattr(
+        cert, "verify_live_fct1_logprob_parity",
+        lambda *a, **k: {"n_checked": 200, "max_abs_diff": 0.0, "feat_dtype": "fp32"},
+    )
+    bin_p, ckpt = tmp_path / "b", tmp_path / "c.cvfc"
+    bin_p.write_bytes(b"b")
+    ckpt.write_bytes(b"c")
+    probes = [(1, "Pangaea", 50), (2, "Pangaea", 40), (3, "Continents", 99), (4, "Archipelago", 90)]
+    res = cert.certify_arm(
+        key="bug231", binary=bin_p, checkpoint=ckpt, env_overrides={},
+        out_json=tmp_path / "out.json", probes=probes,
+    )
+    if mode == "explained_vis_pos_passes":
+        assert res["passed"] is True
+        assert res["reasons"] == []
+    elif mode == "no_vis_pos_fails":
+        assert res["passed"] is False
+        assert "no visible positive control" in res["reasons"]
+    else:
+        assert res["passed"] is False
+        assert any("unexplained failure 3@99" in r for r in res["reasons"])
+
+
+def test_bug232_dynamic_frontier_pair_selection():
+    """Bug #232: frontier water test prefers canonical (55,26)->(54,25), falls back to first
+    tokenizer-present T10/T11 frontier pair when exploratory policies scout (54,25) early, and fails closed if none."""
+    canon = (55, 26, 54, 25)
+    alt = (52, 25, 53, 24)
+    assert _select_frontier_water_pair({canon, alt}, {canon, alt}, {(42, 26), (40, 25)}) == canon
+    assert _select_frontier_water_pair({alt, (53, 25, 54, 24)}, {alt, (53, 25, 54, 24)}, {(40, 25)}) == alt
+    with pytest.raises(AssertionError, match="no T10/T11 frontier settle-site"):
+        _select_frontier_water_pair({alt}, {alt}, {(41, 30)})
 
 
 
