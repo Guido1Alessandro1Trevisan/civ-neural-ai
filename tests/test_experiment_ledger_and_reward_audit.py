@@ -624,3 +624,29 @@ def test_first_deity_fleet_receipt_has_no_king_predecessor(tmp_path):
                                        fleet_used=["worker"], experiment_ledger_path=ledger)
     assert result["reward_quality_and_routing"]["win_rate_delta_pp"] is None
     assert fc_eval.load_experiment_ledger(ledger)[-1]["win_rate_delta_pp"] is None
+
+
+def test_bug208_counterfactual_verifier_requires_overall_paired_lift():
+    """Bug #208: conditioning McNemar solely on baseline losses forces n10=0 so two equal-strength
+    complementary policies mutually 'verify' each other. Require overall paired win-rate lift."""
+    base_rows, intv_rows = [], []
+    for s in range(24):
+        if s < 12:
+            base_rows.append({"difficulty": "king", "seed": s, "seat": 0, "official_win": False, "loss_cause": "military_collapse"})
+            intv_rows.append({"difficulty": "king", "seed": s, "seat": 0, "official_win": True, "loss_cause": "win"})
+        else:
+            base_rows.append({"difficulty": "king", "seed": s, "seat": 0, "official_win": True, "loss_cause": "win"})
+            intv_rows.append({"difficulty": "king", "seed": s, "seat": 0, "official_win": False, "loss_cause": "military_collapse"})
+
+    res_ab = fc_eval.verify_loss_cause_counterfactual(base_rows, intv_rows, target_cause="military_collapse", n_boot=500)
+    res_ba = fc_eval.verify_loss_cause_counterfactual(intv_rows, base_rows, target_cause="military_collapse", n_boot=500)
+    assert res_ab["status"] == fc_eval.LOSS_CAUSE_CONFIDENCE_REFUTED
+    assert res_ba["status"] == fc_eval.LOSS_CAUSE_CONFIDENCE_REFUTED
+    assert res_ab["overall_n_flipped_to_win"] == 12 and res_ab["overall_n_regressed_to_loss"] == 12
+    assert res_ab["overall_mcnemar_p"] == 1.0
+
+    # Genuine intervention rescuing 12 military_collapse losses with 0 regressions MUST still VERIFY
+    good_intv = [dict(r, official_win=True, loss_cause="win") for r in base_rows]
+    res_good = fc_eval.verify_loss_cause_counterfactual(base_rows, good_intv, target_cause="military_collapse", n_boot=500)
+    assert res_good["status"] == fc_eval.LOSS_CAUSE_CONFIDENCE_VERIFIED
+    assert res_good["overall_n_flipped_to_win"] == 12 and res_good["overall_n_regressed_to_loss"] == 0

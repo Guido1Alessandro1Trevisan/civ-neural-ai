@@ -1780,6 +1780,8 @@ def verify_loss_cause_counterfactual(
     n_target_pairs = 0
     n01 = 0
     n10 = 0
+    overall_n01 = 0
+    overall_n10 = 0
     n_cause_resolved = 0
     post_causes: Dict[str, int] = collections.Counter()
     per_seed_diffs: List[Dict[str, Any]] = []
@@ -1794,6 +1796,10 @@ def verify_loss_cause_counterfactual(
         i_win = 1.0 if bool(ir.get(metric, False)) else 0.0
         seed_base_all[sk].append(b_win)
         seed_intv_all[sk].append(i_win)
+        if b_win == 0.0 and i_win == 1.0:
+            overall_n01 += 1
+        elif b_win == 1.0 and i_win == 0.0:
+            overall_n10 += 1
 
         b_cause = str(br.get("loss_cause") or classify_loss_cause(br)).strip().lower()
         i_cause = str(ir.get("loss_cause") or classify_loss_cause(ir)).strip().lower()
@@ -1831,12 +1837,18 @@ def verify_loss_cause_counterfactual(
         seed_base_target, seed_intv_target, n_boot=n_boot, alpha=alpha, rng_seed=rng_seed
     )
     mcnemar_p = exact_mcnemar_pvalue(n01, n10)
+    overall_mcnemar_p = exact_mcnemar_pvalue(overall_n01, overall_n10)
     flip_rate = (float(n01) / float(n_target_pairs)) if n_target_pairs > 0 else 0.0
     cause_resolved_rate = (float(n_cause_resolved) / float(n_target_pairs)) if n_target_pairs > 0 else 0.0
 
     delta = float(target_paired_ci.get("delta", float("nan")))
     ci_lo = float(target_paired_ci.get("ci_lo", float("nan")))
+    overall_delta = float(overall_paired_ci.get("delta", float("nan")))
+    overall_ci_lo = float(overall_paired_ci.get("ci_lo", float("nan")))
 
+    # Bug #208: conditioning solely on baseline losses forces n10 == 0 inside the filtered subset,
+    # allowing two equal-strength policies with complementary outcomes to mutually "verify" each
+    # other. Require BOTH target-cause flip evidence AND unconditioned overall paired improvement.
     if n_target_pairs == 0:
         status = LOSS_CAUSE_CONFIDENCE_HYPOTHESIS
         reason = f"NO_PAIRED_GAMES_WITH_CAUSE({cause_norm})"
@@ -1848,18 +1860,26 @@ def verify_loss_cause_counterfactual(
         and delta > 0.0
         and math.isfinite(ci_lo)
         and ci_lo > 0.0
+        and overall_n01 > overall_n10
+        and overall_mcnemar_p < float(alpha)
+        and math.isfinite(overall_delta)
+        and overall_delta > 0.0
+        and math.isfinite(overall_ci_lo)
+        and overall_ci_lo > 0.0
     ):
         status = LOSS_CAUSE_CONFIDENCE_VERIFIED
         reason = (
             f"VERIFIED(flipped={n01}/{n_target_pairs}={flip_rate*100:.1f}%, "
-            f"mcnemar_p={mcnemar_p:.4g}, ci_lo={ci_lo:+.4f})"
+            f"overall={overall_n01:+d}/-{overall_n10}, overall_mcnemar_p={overall_mcnemar_p:.4g}, "
+            f"overall_ci_lo={overall_ci_lo:+.4f})"
         )
     else:
         status = LOSS_CAUSE_CONFIDENCE_REFUTED
         reason = (
             f"REFUTED(flipped={n01}/{n_target_pairs}={flip_rate*100:.1f}%, "
             f"cause_resolved={n_cause_resolved}/{n_target_pairs}, "
-            f"mcnemar_p={mcnemar_p:.4g}, ci_lo={ci_lo})"
+            f"overall={overall_n01:+d}/-{overall_n10}, overall_mcnemar_p={overall_mcnemar_p:.4g}, "
+            f"overall_ci_lo={overall_ci_lo})"
         )
 
     return {
@@ -1872,11 +1892,14 @@ def verify_loss_cause_counterfactual(
         "n_target_pairs": n_target_pairs,
         "n_flipped_to_win": n01,
         "n_regressed_to_loss": n10,
+        "overall_n_flipped_to_win": overall_n01,
+        "overall_n_regressed_to_loss": overall_n10,
         "outcome_flip_rate": round(flip_rate, 4),
         "outcome_flip_rate_pct": round(100.0 * flip_rate, 2),
         "cause_resolved_count": n_cause_resolved,
         "cause_resolved_rate": round(cause_resolved_rate, 4),
         "mcnemar_p": round(float(mcnemar_p), 6),
+        "overall_mcnemar_p": round(float(overall_mcnemar_p), 6),
         "alpha": float(alpha),
         "min_flip_rate": float(min_flip_rate),
         "paired_win_rate_ci": target_paired_ci,

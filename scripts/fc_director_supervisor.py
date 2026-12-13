@@ -447,6 +447,8 @@ def summarize_progress_self_awareness(registry_db: Path) -> Dict[str, Any]:
             )
             rows = [dict(row) for row in rows if lab_mem._is_comparable_production_wave(dict(row))][:20]
             consec_np = 0
+            streak_open = True
+            excluded_non_promo = 0
             best_wr_all: Optional[float] = None
             best_wr_powered: Optional[float] = None
             best_wr_powered_n: Optional[int] = None
@@ -465,11 +467,20 @@ def summarize_progress_self_awareness(registry_db: Path) -> Dict[str, Any]:
                     if best_wr_powered is None or wr > best_wr_powered:
                         best_wr_powered = wr
                         best_wr_powered_n = n_games
-                if str(r["verdict"] or "").upper() != "PROMOTE":
-                    consec_np += 1
-                else:
-                    break
+                if streak_open:
+                    verdict_u = str(r["verdict"] or "").strip().upper()
+                    pg_reasons = lab_mem._experiment_promotion_gate_reasons(r)
+                    # Bug #207: standalone baseline/eval arms (NO_CHAMPION_BASELINE) and non-promotion
+                    # diagnostics (PASS_SCREEN, TESTED) are incapable of receiving PROMOTE and must
+                    # not inflate consecutive_no_promote.
+                    if "NO_CHAMPION_BASELINE" in pg_reasons or verdict_u in ("PASS_SCREEN", "TESTED"):
+                        excluded_non_promo += 1
+                    elif verdict_u != "PROMOTE":
+                        consec_np += 1
+                    else:
+                        streak_open = False
             out["consecutive_no_promote"] = consec_np
+            out["excluded_non_promotion_evals"] = excluded_non_promo
             chosen_best = best_wr_powered if best_wr_powered is not None else best_wr_all
             out["best_recent_wr_pct"] = round(chosen_best, 2) if chosen_best is not None else None
             if best_wr_powered_n is not None:

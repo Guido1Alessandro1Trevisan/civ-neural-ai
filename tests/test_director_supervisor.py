@@ -750,3 +750,71 @@ def test_provider_health_demotion_skips_timed_out_provider_and_recovers(tmp_path
     )
     assert r3["provider"] == "codex"
     assert calls == ["codex"]
+
+
+def test_bug207_stagnation_alarm_excludes_standalone_baselines_and_invalid_panels(tmp_path: Path) -> None:
+    """Bug #207: standalone NO_CHAMPION_BASELINE baselines and invalid CP_LEAK_FAIL panels
+    must not inflate consecutive_no_promote or cohort_stagnation_detected."""
+    db_path = tmp_path / "reg.db"
+    mem.init_db(db_path)
+
+    # 1. Standalone baseline evals (eval_summary.json has NO_CHAMPION_BASELINE)
+    for i in range(4):
+        od = tmp_path / f"base_{i}"
+        od.mkdir()
+        (od / "eval_summary.json").write_text(
+            json.dumps({"promotion_gate": {"verdict": "NO-PROMOTE", "reasons": ["NO_CHAMPION_BASELINE"]}}),
+            encoding="utf-8",
+        )
+        mem.record_experiment(
+            tag=f"baseline_emperor_{i}",
+            win_rate_pct=13.33,
+            verdict="NO-PROMOTE",
+            config={"mode": "sealed", "difficulties": ["emperor"], "out_dir": str(od), "total_games": 360},
+            db_path=db_path,
+        )
+
+    # 2. Invalid panel (CP_LEAK_FAIL / failed_games > 0) must be excluded from comparable waves
+    od_bad = tmp_path / "bad_deity"
+    od_bad.mkdir()
+    (od_bad / "eval_summary.json").write_text(
+        json.dumps(
+            {
+                "promotion_gate": {
+                    "verdict": "NO-PROMOTE",
+                    "reasons": ["CP_LEAK_FAIL(total_cp_leak=0, missing_audit=14, invalid_games=14)", "NO_CHAMPION_BASELINE"],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    mem.record_experiment(
+        tag="deity_invalid_panel",
+        win_rate_pct=0.0,
+        verdict="NO-PROMOTE",
+        config={"mode": "sealed", "difficulties": ["deity"], "out_dir": str(od_bad), "total_games": 360},
+        db_path=db_path,
+    )
+
+    pa = sup.summarize_progress_self_awareness(db_path)
+    assert pa["consecutive_no_promote"] == 0, f"Standalone baselines inflated streak: {pa}"
+    assert pa["excluded_non_promotion_evals"] == 4
+
+    # 3. Genuine paired promotion failures (with champion baseline) MUST still trigger the alarm
+    for i in range(3):
+        od = tmp_path / f"paired_{i}"
+        od.mkdir()
+        (od / "eval_summary.json").write_text(
+            json.dumps({"promotion_gate": {"verdict": "NO-PROMOTE", "reasons": ["PAIRED_CI_NOT_POSITIVE"]}}),
+            encoding="utf-8",
+        )
+        mem.record_experiment(
+            tag=f"paired_cand_{i}",
+            win_rate_pct=14.0,
+            verdict="NO-PROMOTE",
+            config={"mode": "sealed", "difficulties": ["emperor"], "out_dir": str(od), "total_games": 360},
+            db_path=db_path,
+        )
+    pa2 = sup.summarize_progress_self_awareness(db_path)
+    assert pa2["consecutive_no_promote"] == 3
+    assert pa2["stagnation_alarm"] is True

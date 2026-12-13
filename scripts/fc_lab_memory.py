@@ -776,9 +776,63 @@ def is_recovery_shard(exp: Mapping[str, Any]) -> bool:
                 or re.match(r"recovery(?:$|[_-]|\d)", directory))
 
 
+def _load_eval_summary_meta(exp: Mapping[str, Any]) -> Dict[str, Any]:
+    """Read optional `eval_summary.json` metadata for an experiment if `out_dir` is present."""
+    cfg = _parse_exp_config(exp)
+    out_dir = str(exp.get("out_dir") or cfg.get("out_dir") or "").strip()
+    if not out_dir:
+        return {}
+    p = Path(out_dir) / "eval_summary.json"
+    if not p.is_file():
+        return {}
+    try:
+        obj = json.loads(p.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def _experiment_promotion_gate_reasons(exp: Mapping[str, Any]) -> List[str]:
+    """Return promotion-gate reason strings from `config_json` or `out_dir/eval_summary.json`."""
+    cfg = _parse_exp_config(exp)
+    raw = cfg.get("promotion_gate_reasons")
+    if isinstance(raw, list):
+        return [str(x) for x in raw]
+    pg = cfg.get("promotion_gate")
+    if isinstance(pg, Mapping) and isinstance(pg.get("reasons"), list):
+        return [str(x) for x in pg["reasons"]]
+    summary = _load_eval_summary_meta(exp)
+    pg_s = summary.get("promotion_gate")
+    if isinstance(pg_s, Mapping) and isinstance(pg_s.get("reasons"), list):
+        return [str(x) for x in pg_s["reasons"]]
+    return []
+
+
+def _is_invalid_or_confounded_wave(exp: Mapping[str, Any]) -> bool:
+    """Return True if an experiment panel has invalid/confounded receipts (e.g., leaks, timeouts, missing audits)."""
+    verdict = str(exp.get("verdict") or "").strip().upper()
+    if verdict in ("CONFOUNDED", "INVALID"):
+        return True
+    cfg = _parse_exp_config(exp)
+    for key in ("failed_games", "invalid_games", "missing_audit", "cp_leak"):
+        val = cfg.get(key)
+        if val is not None:
+            try:
+                if int(val) > 0:
+                    return True
+            except (ValueError, TypeError):
+                pass
+    reasons = _experiment_promotion_gate_reasons(exp)
+    if any(r.startswith("CP_LEAK_FAIL") for r in reasons):
+        return True
+    return False
+
+
 def _is_comparable_production_wave(exp: Mapping[str, Any]) -> bool:
-    """Return True iff `exp` is a scored production eval wave eligible for stagnation comparison."""
+    """Return True iff `exp` is a valid, scored production eval wave eligible for stagnation comparison."""
     if exp.get("win_rate_pct") is None or is_recovery_shard(exp):
+        return False
+    if _is_invalid_or_confounded_wave(exp):
         return False
     tag = str(exp.get("tag") or "").strip().lower()
     if not tag:
