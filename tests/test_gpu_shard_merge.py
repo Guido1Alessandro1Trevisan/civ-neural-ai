@@ -462,5 +462,21 @@ def test_bug236_actor_worker_preserves_ensemble_env_and_immortal_and_failclosed_
     )
 
 
+def test_bug237_highbatch_keep_warm_stops_tuple_started_vms_without_typeerror():
+    """Bug #237 regression: fc_highbatch_rl_causal.collect_shards tracks started_vms as (name, zone)
+    tuples; keep-warm teardown must filter tuples cleanly without TypeError."""
+    import fc_highbatch_rl_causal as hb
+
+    started = [
+        ("civ5-rl-a", "us-central1-a"),
+        ("civ5-rl-b", "us-east1-b"),
+        {"name": "civ5-rl-c", "zone": "us-west1-b"},
+    ]
+    to_stop = hb.filter_started_vms_to_stop(started, {"civ5-rl-a"})
+    assert to_stop == [("civ5-rl-b", "us-east1-b"), ("civ5-rl-c", "us-west1-b")]
+    assert hb.filter_started_vms_to_stop(started, {"civ5-rl-a", "civ5-rl-b", "civ5-rl-c"}) == []
+
+
+
 
 

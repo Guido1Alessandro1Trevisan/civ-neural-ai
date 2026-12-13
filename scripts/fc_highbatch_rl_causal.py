@@ -166,6 +166,27 @@ def _collect_shard_on_vm(
     return local_npz
 
 
+def filter_started_vms_to_stop(
+    started_vms: Sequence[Any],
+    warm_keep_names: Sequence[str] | set[str],
+) -> List[Tuple[str, str]]:
+    """Return `(name, zone)` pairs from `started_vms` that should be stopped (Bug #237 fix).
+
+    `started_vms` is a list of `(name, zone)` tuples from `select_and_claim_vms` /
+    `_boot_fleet_with_backfill` (though dict entries with `name`/`zone` are also accepted).
+    """
+    keep = set(warm_keep_names)
+    out: List[Tuple[str, str]] = []
+    for item in started_vms:
+        if isinstance(item, dict):
+            name, zone = str(item["name"]), str(item["zone"])
+        else:
+            name, zone = str(item[0]), str(item[1])
+        if name not in keep:
+            out.append((name, zone))
+    return out
+
+
 def collect_shards(args: argparse.Namespace, shards_dir: Path) -> List[Path]:
     fc_eval_fleet.assert_no_stop_on_seat0_dead()
     shards_dir.mkdir(parents=True, exist_ok=True)
@@ -234,31 +255,33 @@ def collect_shards(args: argparse.Namespace, shards_dir: Path) -> List[Path]:
                         fut.result()
                 run_succeeded = len(out_paths) == n_vms
     finally:
-        if ready_vms:
-            fc_eval_fleet._cleanup_remote_run_dirs(ready_vms, run_id=run_id)
-        if started_vms:
-            warm_keep_names = set()
-            if run_succeeded and eff_keep_warm_sec > 0.0 and ready_vms:
-                warm_keep_pairs = [(v["name"], v["zone"]) for v in ready_vms]
-                warm_keep_names = {n for n, _z in warm_keep_pairs}
-                fc_eval_fleet.mark_vms_warm(
-                    warm_keep_pairs,
-                    keep_warm_sec=eff_keep_warm_sec,
-                    ips={v["name"]: str(v.get("ip", "")) for v in ready_vms},
-                    machine_types={v["name"]: str(v.get("machine_type", "")) for v in ready_vms},
-                )
-                print(
-                    f"[hb-rl] Keeping {len(warm_keep_pairs)} healthy Spot CPU VMs warm for "
-                    f"{eff_keep_warm_sec:.0f}s for back-to-back handoff.",
-                    flush=True,
-                )
-            vms_to_stop = [v for v in started_vms if v["name"] not in warm_keep_names]
-            if vms_to_stop:
-                print(f"[hb-rl] Unconditionally stopping {len(vms_to_stop)} Spot CPU VMs...", flush=True)
-                stopped_ok, _failed = fc_eval_fleet._stop_vms_checked(vms_to_stop)
-                fc_eval_fleet.clear_warm_vms([n for n, _z in stopped_ok])
-        if claimed_vms:
-            fc_eval_fleet.release_vm_claims(claimed_vms, claims_dir=claims_dir, owner=claim_owner)
+        try:
+            if ready_vms:
+                fc_eval_fleet._cleanup_remote_run_dirs(ready_vms, run_id=run_id)
+            if started_vms:
+                warm_keep_names: set[str] = set()
+                if run_succeeded and eff_keep_warm_sec > 0.0 and ready_vms:
+                    warm_keep_pairs = [(v["name"], v["zone"]) for v in ready_vms]
+                    warm_keep_names = {n for n, _z in warm_keep_pairs}
+                    fc_eval_fleet.mark_vms_warm(
+                        warm_keep_pairs,
+                        keep_warm_sec=eff_keep_warm_sec,
+                        ips={v["name"]: str(v.get("ip", "")) for v in ready_vms},
+                        machine_types={v["name"]: str(v.get("machine_type", "")) for v in ready_vms},
+                    )
+                    print(
+                        f"[hb-rl] Keeping {len(warm_keep_pairs)} healthy Spot CPU VMs warm for "
+                        f"{eff_keep_warm_sec:.0f}s for back-to-back handoff.",
+                        flush=True,
+                    )
+                vms_to_stop = filter_started_vms_to_stop(started_vms, warm_keep_names)
+                if vms_to_stop:
+                    print(f"[hb-rl] Unconditionally stopping {len(vms_to_stop)} Spot CPU VMs...", flush=True)
+                    stopped_ok, _failed = fc_eval_fleet._stop_vms_checked(vms_to_stop)
+                    fc_eval_fleet.clear_warm_vms([n for n, _z in stopped_ok])
+        finally:
+            if claimed_vms:
+                fc_eval_fleet.release_vm_claims(claimed_vms, claims_dir=claims_dir, owner=claim_owner)
 
     return [out_paths[i] for i in sorted(out_paths)]
 
