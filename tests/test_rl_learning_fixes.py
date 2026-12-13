@@ -4264,6 +4264,33 @@ def test_bug213_eval_fleet_passes_valid_timeout_flag_to_fc_eval() -> None:
     assert "--game-timeout" in proc.stdout
 
 
+def test_bug230_a100_40gb_bptt_large_minibatch_vram_guard() -> None:
+    """Bug #230 regression: 40 GiB A100 GPUs running BPTT (bptt_len>1) with large minibatch_size (>1536)
+    must enable L>=128 activation checkpointing and L=128/192 bucket scaling to avoid L=192 VRAM OOM
+    while leaving default mb<=1536 and bptt_len=1 untouched."""
+    import fc_real_bnw_rl as bnw_rl
+
+    # Default mb=1024 on 40 GB A100 stays uncheckpointed/unscaled
+    assert bnw_rl.resolve_bptt_bucket_target_scales(39.49, bptt_len=8, minibatch_size=1024) is None
+    cfg_default = bnw_rl.resolve_vram_checkpoint_config(39.49, bptt_len=8, minibatch_size=1024)
+    assert cfg_default["checkpoint_world"] is False and cfg_default["max_score_rows"] == {}
+
+    # Large mb=3072 on 40 GB A100 with bptt_len=8 enables L>=128 checkpointing & bucket scaling
+    scales_a100_lg = bnw_rl.resolve_bptt_bucket_target_scales(39.49, bptt_len=8, minibatch_size=3072)
+    assert scales_a100_lg == {128: 0.75, 192: 0.50}
+    cfg_a100_lg = bnw_rl.resolve_vram_checkpoint_config(39.49, bptt_len=8, minibatch_size=3072)
+    assert cfg_a100_lg["checkpoint_world"] is True
+    assert cfg_a100_lg["checkpoint_world_min_l"] == 128
+    assert cfg_a100_lg["max_score_rows"] == {128: 1024, 192: 512}
+
+    # bptt_len=1 or 80 GB A100 stays untouched
+    assert bnw_rl.resolve_bptt_bucket_target_scales(39.49, bptt_len=1, minibatch_size=3072) is None
+    assert bnw_rl.resolve_vram_checkpoint_config(39.49, bptt_len=1, minibatch_size=3072)["checkpoint_world"] is False
+    assert bnw_rl.resolve_bptt_bucket_target_scales(79.2, bptt_len=8, minibatch_size=3072) is None
+    assert bnw_rl.resolve_vram_checkpoint_config(79.2, bptt_len=8, minibatch_size=3072)["checkpoint_world"] is False
+
+
+
 
 
 

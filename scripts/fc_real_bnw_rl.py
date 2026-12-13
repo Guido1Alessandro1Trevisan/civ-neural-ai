@@ -2006,16 +2006,22 @@ def compute_bptt_chunk_world_buckets(
 def resolve_bptt_bucket_target_scales(
     total_vram_gb: Optional[float],
     bptt_len: int,
+    minibatch_size: int = 1024,
 ) -> Optional[Dict[int, float]]:
-    """Return VRAM-safe per-bucket BPTT minibatch decision scale factors for <=28 GiB GPUs (e.g. 22 GB L4).
+    """Return VRAM-safe per-bucket BPTT minibatch decision scale factors.
 
     Bug #20 fix: on 22 GB L4 GPUs with `bptt_len > 1`, `L=192` BPTT chunks require ~3x the
     attention/hex-bias activation memory of `L=64` and OOM at `minibatch_size=1024`. Scaling
-    `L=128 -> 0.75x` and `L=192 -> 0.50x` keeps peak VRAM safely under 18 GiB without affecting A100s.
+    `L=128 -> 0.75x` and `L=192 -> 0.50x` keeps peak VRAM safely under 18 GiB.
+    Bug #230 fix: on 40 GB A100 GPUs (`total_vram_gb < 48.0`) with `bptt_len > 1` and large
+    `minibatch_size > 1536` (e.g. `mb=3072`), unscaled `L=192` chunks exceed 39.5 GiB VRAM;
+    applying `{128: 0.75, 192: 0.50}` keeps `L=64/96` at full throughput while preventing OOM.
     """
     if int(bptt_len) <= 1 or total_vram_gb is None:
         return None
     if float(total_vram_gb) < 28.0:
+        return {128: 0.75, 192: 0.50}
+    if float(total_vram_gb) < 48.0 and int(minibatch_size) > 1536:
         return {128: 0.75, 192: 0.50}
     return None
 
@@ -2023,13 +2029,17 @@ def resolve_bptt_bucket_target_scales(
 def resolve_vram_checkpoint_config(
     total_vram_gb: Optional[float],
     bptt_len: int,
+    minibatch_size: int = 1024,
 ) -> Dict[str, Any]:
-    """Return VRAM-safe activation checkpointing & score_actions chunking config for <=28 GiB GPUs (Bug #34).
+    """Return VRAM-safe activation checkpointing & score_actions chunking config (Bugs #34, #230).
 
     On 22 GiB L4 GPUs with `bptt_len > 1`, a single late-game 8-turn `L=192` chunk can hold 1,000-1,500
     decisions (unsplittable across minibatches without breaking BPTT). Checkpointing `encode_world` per
-    turn-phase and chunking `score_actions` into <=256-row checkpointed slices preserves 100% mathematically
-    identical forward logits and backward gradients while cutting peak VRAM from >22 GiB to <8 GiB.
+    turn-phase and chunking `score_actions` preserves 100% mathematically identical forward logits and
+    backward gradients while cutting peak VRAM dramatically.
+    Bug #230: on 40 GiB A100 GPUs (`total_vram_gb < 48.0`) with `bptt_len > 1` and `minibatch_size > 1536`,
+    checkpoint `encode_world` on `L>=128` (~18% of rows) and chunk `score_actions` on `L>=128` so `L=192`
+    never OOMs while `L=64/96` (~82% of rows) run uncheckpointed at full speed.
     """
     if total_vram_gb is not None and float(total_vram_gb) < 28.0:
         return {
@@ -2038,6 +2048,17 @@ def resolve_vram_checkpoint_config(
             # L=64/96 fit comfortably in VRAM and skipping redundant recompute cuts L4 BPTT wall time ~30-35%.
             "checkpoint_world_min_l": 128,
             "max_score_rows": {64: 512, 96: 512, 128: 384, 192: 256},
+        }
+    if (
+        total_vram_gb is not None
+        and float(total_vram_gb) < 48.0
+        and int(bptt_len) > 1
+        and int(minibatch_size) > 1536
+    ):
+        return {
+            "checkpoint_world": True,
+            "checkpoint_world_min_l": 128,
+            "max_score_rows": {128: 1024, 192: 512},
         }
     return {"checkpoint_world": False, "checkpoint_world_min_l": 0, "max_score_rows": {}}
 
@@ -6189,8 +6210,12 @@ def cmd_train(args: argparse.Namespace) -> int:
         try:
             _gpu_vram_gb = float(torch.cuda.get_device_properties(dev).total_memory) / float(1024 ** 3)
             if bptt_len > 1:
-                bptt_bucket_scales = resolve_bptt_bucket_target_scales(_gpu_vram_gb, bptt_len)
-            vram_ckpt_cfg = resolve_vram_checkpoint_config(_gpu_vram_gb, bptt_len)
+                bptt_bucket_scales = resolve_bptt_bucket_target_scales(
+                    _gpu_vram_gb, bptt_len, minibatch_size=int(args.minibatch_size)
+                )
+            vram_ckpt_cfg = resolve_vram_checkpoint_config(
+                _gpu_vram_gb, bptt_len, minibatch_size=int(args.minibatch_size)
+            )
             if vram_ckpt_cfg.get("checkpoint_world") or vram_ckpt_cfg.get("max_score_rows"):
                 print(
                     f"[bnw-rl-train] VRAM-safe checkpointing enabled (gpu_vram_gb={_gpu_vram_gb:.2f}, "
