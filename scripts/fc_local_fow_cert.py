@@ -636,9 +636,22 @@ def certify_arm(
                 p_list.append(res)
             elif res.get("why", {}).get("verdict") == "LEGIT_REVEAL":
                 e_list.append(res)
-                # Retry neighboring turn so this seed still gets a full passing probe
-                for alt_t in dict.fromkeys((turn - 1, turn + 1, max(15, turn - 5),
-                                            max(15, turn - 10), max(15, turn - 15))):
+                # Retry neighboring turn so this seed still gets a full passing probe.
+                # For post-turn rival incoming deals (Seat 0's entire turn T was bit-identical,
+                # then a rival at war reacted to its own mutated city during the rival's turn),
+                # prolonged wars can span >15 turns; extend the search further back ONLY when
+                # every attempt on this seed so far is post_turn_incoming_deal. Still requires
+                # a 100% bit-exact passing probe and fails closed on any unexplained diff.
+                retry_turns = list(dict.fromkeys((
+                    turn - 1, turn + 1, max(15, turn - 5),
+                    max(15, turn - 10), max(15, turn - 15),
+                )))
+                all_post_turn_deal = (res.get("why", {}).get("kind") == "post_turn_incoming_deal")
+                idx_r = 0
+                extended = False
+                while idx_r < len(retry_turns):
+                    alt_t = retry_turns[idx_r]
+                    idx_r += 1
                     res2 = run_probe(td, binary=binary, checkpoint=checkpoint, env_map=env_map, seed=seed, map_name=mp, turn=alt_t)
                     print(f"[fow-cert:{key}] retry {seed} {mp} T{alt_t} passed={res2['passed']} war={res2['active_major_war']} city={res2['city']} vis_pos={res2['visible_city_positive']}", flush=True)
                     if res2["passed"]:
@@ -646,6 +659,13 @@ def certify_arm(
                         break
                     elif res2.get("why", {}).get("verdict") == "LEGIT_REVEAL":
                         e_list.append(res2)
+                        if res2.get("why", {}).get("kind") != "post_turn_incoming_deal":
+                            all_post_turn_deal = False
+                        if idx_r == len(retry_turns) and all_post_turn_deal and not extended:
+                            extended = True
+                            for extra_t in (max(15, turn - 25), max(15, turn - 35), max(15, turn - 45)):
+                                if extra_t != turn and extra_t not in retry_turns:
+                                    retry_turns.append(extra_t)
                     else:
                         r_list.append(f"unexplained failure {seed}@{alt_t}: {res2.get('why')}")
                         break

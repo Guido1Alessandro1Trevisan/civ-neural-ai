@@ -777,3 +777,76 @@ def test_bug215_post_turn_incoming_world_diff_and_same_hex_enemy_swap_fail_close
         assert (got["verdict"] == "LEGIT_REVEAL") == ok, (case, x, y, got)
 
 
+@pytest.mark.parametrize("mode", ["pass_at_t44", "still_exhausted", "unexplained_fails_closed", "non_deal_does_not_extend"])
+def test_bug219_post_turn_incoming_deal_extends_retry_ladder_and_still_fails_closed(tmp_path, monkeypatch, mode):
+    """Bug #219: prolonged-war post_turn_incoming_deal extends retry window (t-25, t-35, t-45)
+    only when every prior attempt on the seed was post_turn_incoming_deal; still requires a
+    100% bit-exact pass and fails closed immediately on any unexplained diff or exhaustion."""
+    import fc_local_fow_cert as cert
+
+    seen = []
+
+    def fake_probe(td, *, seed, map_name, turn, **kw):
+        seen.append((seed, turn))
+        if seed != 5:
+            return {
+                "seed": seed, "map": map_name, "t": turn, "passed": True,
+                "active_major_war": seed == 1, "city": [5, 1 if seed == 1 else 0],
+                "visible_city_positive": seed == 4, "why": None,
+            }
+        if mode == "pass_at_t44" and turn == 44:
+            return {
+                "seed": seed, "map": map_name, "t": turn, "passed": True,
+                "active_major_war": True, "city": [13, 3],
+                "visible_city_positive": False, "why": None,
+            }
+        if mode == "unexplained_fails_closed" and turn == 64:
+            why = {"verdict": "UNEXPLAINED_WORLD_DIFF", "epoch": 381}
+        elif mode == "non_deal_does_not_extend" and turn == 74:
+            why = {"verdict": "LEGIT_REVEAL", "kind": "enemy_unit_presence"}
+        else:
+            why = {"verdict": "LEGIT_REVEAL", "kind": "post_turn_incoming_deal"}
+        return {
+            "seed": seed, "map": map_name, "t": turn, "passed": False,
+            "active_major_war": True, "city": [19, 3],
+            "visible_city_positive": False, "why": why,
+        }
+
+    monkeypatch.setattr(cert, "run_probe", fake_probe)
+    monkeypatch.setattr(cert, "load_cvfc_binary", lambda p: None)
+    monkeypatch.setattr(
+        cert, "verify_live_fct1_logprob_parity",
+        lambda *a, **k: {"n_checked": 200, "max_abs_diff": 0.0, "feat_dtype": "fp32"},
+    )
+    bin_p = tmp_path / "b"
+    ckpt = tmp_path / "c.cvfc"
+    bin_p.write_bytes(b"b")
+    ckpt.write_bytes(b"c")
+    probes = [
+        (1, "Pangaea", 50), (2, "Pangaea", 40),
+        (3, "Continents", 99), (4, "Archipelago", 90),
+        (5, "Pangaea", 89),
+    ]
+    res = cert.certify_arm(
+        key="bug219", binary=bin_p, checkpoint=ckpt, env_overrides={},
+        out_json=tmp_path / "out.json", probes=probes,
+    )
+    s5_turns = [t for s, t in seen if s == 5]
+    if mode == "pass_at_t44":
+        assert res["passed"] is True
+        assert s5_turns == [89, 88, 90, 84, 79, 74, 64, 54, 44]
+    elif mode == "still_exhausted":
+        assert res["passed"] is False
+        assert s5_turns == [89, 88, 90, 84, 79, 74, 64, 54, 44]
+        assert any("no full passing probe on seed 5" in r for r in res["reasons"])
+    elif mode == "unexplained_fails_closed":
+        assert res["passed"] is False
+        assert s5_turns == [89, 88, 90, 84, 79, 74, 64]
+        assert any("unexplained failure 5@64" in r for r in res["reasons"])
+    else:
+        assert res["passed"] is False
+        assert s5_turns == [89, 88, 90, 84, 79, 74]
+        assert any("no full passing probe on seed 5" in r for r in res["reasons"])
+
+
+

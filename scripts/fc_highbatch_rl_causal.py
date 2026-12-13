@@ -85,7 +85,7 @@ def _collect_shard_on_vm(
         f"CIV5_FC_V23_INTERFACE=1 CIV5_FC_V24_PLAN_PERSIST=1 CIV5_FC_V24_PLAN_EMA=0.15 "
         f"CIV5_FC_V24_RIVAL_OBS=1 CIV5_FC_V25_NAVAL_ECON=1 CIV5_FC_V25_SAFE_EMERG_SS=0 "
         f"CIV5_FC_VARLEN_WORLD=1 CIV5_FC_V26_SPACE_CONV=1 CIV5_FC_STRICT_AUDIT=1 "
-        f"CIV5_FC_PATH2_SPACE=0 CIV5_FC_PATH2_MACRO=0 CIV5_FC_PATH2_TACTICS=0 CIV5_FC_PATH2_DIPLO=0 "
+        f"CIV5_FC_PATH2_SPACE=0 CIV5_FC_PATH2_MACRO=0 CIV5_FC_PATH2_TACTICS=0 CIV5_FC_PATH2_DIPLO=0 CIV5_FC_PATH2_WORKERS=0 "
         f"python3 {rr}/scripts/fc_online_actor_worker.py "
         f"--mode collect-batch "
         f"--checkpoint {rr}/weights/{Path(args.base_checkpoint).name} "
@@ -238,8 +238,8 @@ def train_arm_on_gpu(
         bptt_len=1,
         min_decisions_per_update=200000,
         gpu_vm=gpu_vm_name,
-        total_budget_usd=1050.0,
-        budget_reserve_usd=285.0,
+        total_budget_usd=1350.0,
+        budget_reserve_usd=300.0,
     )
     lineage = fc_online_rl.OnlineRLLineage(cfg)
     student_out = arm_dir / f"student_{arm}.cvfc"
