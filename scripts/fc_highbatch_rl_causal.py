@@ -38,15 +38,30 @@ import fc_online_rl  # noqa: E402
 from fc_highbatch_eval import validate_student
 
 
+DIFF_TO_ID = {"prince": 0, "king": 1, "emperor": 2, "immortal": 3, "deity": 4}
 KING_MIX = {"difficulty_weights": {"king": 1.0}, "peaceful_anchor": {"share": 0.0},
             "map_weights": {"Pangaea": 1/3, "Continents": 1/3, "Archipelago": 1/3}}
 
 
-def validate_actor_telemetry(meta: Dict[str, Any], games: int) -> None:
+def build_difficulty_mix(difficulty: str = "king") -> Dict[str, Any]:
+    diff = str(difficulty or "king").strip().lower()
+    if diff not in DIFF_TO_ID:
+        raise ValueError(f"Unsupported difficulty {difficulty!r}; expected one of {sorted(DIFF_TO_ID)}")
+    return {
+        "difficulty_weights": {diff: 1.0},
+        "peaceful_anchor": {"share": 0.0},
+        "map_weights": {"Pangaea": 1 / 3, "Continents": 1 / 3, "Archipelago": 1 / 3},
+    }
+
+
+def validate_actor_telemetry(meta: Dict[str, Any], games: int, difficulty: str = "king") -> None:
     if meta.get("cp_leak") != 0:
         raise RuntimeError(f"missing or nonzero actor cp_leak: {meta.get('cp_leak')}")
-    if any(meta.get(k) != games for k in ("games_attempted", "games_completed", "king_n")):
-        raise RuntimeError("incomplete or off-difficulty actor shard")
+    diff = str(difficulty or "king").strip().lower()
+    diff_key = f"{diff}_n"
+    required = ("games_attempted", "games_completed") + ((diff_key,) if diff_key in meta or diff in ("king", "emperor") else ())
+    if any(meta.get(k) != games for k in required):
+        raise RuntimeError(f"incomplete or off-difficulty actor shard (diff={diff}, required={required})")
 
 
 def _collect_shard_on_vm(
@@ -79,7 +94,16 @@ def _collect_shard_on_vm(
         f"{rr}/scripts",
     )
     remote_out = f"{rr}/rl_shard_{vm_idx:02d}"
-    mix_spec = json.dumps(KING_MIX)
+    diff = str(getattr(args, "difficulty", "king") or "king").strip().lower()
+    mix_spec = json.dumps(build_difficulty_mix(diff))
+    ens_env = ""
+    ens_path_raw = str(getattr(args, "ensemble_weights", "") or "").strip()
+    if ens_path_raw:
+        ens_local = Path(ens_path_raw).resolve()
+        ens_remote = f"{rr}/weights/ens_member_{ens_local.name}"
+        fc_eval_fleet._scp_to([ens_local], ip, ens_remote)
+        ens_mode = str(getattr(args, "ensemble_mode", "prob") or "prob").strip()
+        ens_env = f"CIV5_FC_ENSEMBLE_WEIGHTS={shlex.quote(ens_remote)} CIV5_FC_ENSEMBLE_MODE={shlex.quote(ens_mode)} "
     cmd = (
         f"set -euo pipefail && unset CIV5_STOP_ON_SEAT0_DEAD && mkdir -p {remote_out} && "
         f"PYTHONPATH={rr}/src:{rr}/scripts "
@@ -87,6 +111,7 @@ def _collect_shard_on_vm(
         f"CIV5_FC_V24_RIVAL_OBS=1 CIV5_FC_V25_NAVAL_ECON=1 CIV5_FC_V25_SAFE_EMERG_SS=0 "
         f"CIV5_FC_VARLEN_WORLD=1 CIV5_FC_V26_SPACE_CONV=1 CIV5_FC_STRICT_AUDIT=1 "
         f"CIV5_FC_PATH2_SPACE=0 CIV5_FC_PATH2_MACRO=0 CIV5_FC_PATH2_TACTICS=0 CIV5_FC_PATH2_DIPLO=0 CIV5_FC_PATH2_WORKERS=0 "
+        f"{ens_env}"
         f"python3 {rr}/scripts/fc_online_actor_worker.py "
         f"--mode collect-batch "
         f"--checkpoint {rr}/weights/{Path(args.base_checkpoint).name} "
@@ -123,7 +148,7 @@ def _collect_shard_on_vm(
         f"{meta.get('decisions')} rows, cp_leak={meta.get('cp_leak')}) done in {dt:.1f}s",
         flush=True,
     )
-    validate_actor_telemetry(meta, int(args.games_per_vm))
+    validate_actor_telemetry(meta, int(args.games_per_vm), difficulty=diff)
     fc_eval_fleet._scp_from(ip, f"{remote_out}/batch.npz", local_npz)
     return local_npz
 
@@ -152,6 +177,8 @@ def collect_shards(args: argparse.Namespace, shards_dir: Path) -> List[Path]:
     started_vms = list(primary_vms)
     ready_vms: List[Dict[str, Any]] = []
     out_paths: Dict[int, Path] = {}
+    run_succeeded = False
+    eff_keep_warm_sec = max(0.0, min(float(getattr(args, "keep_warm_sec", 0.0) or 0.0), fc_eval_fleet.MAX_KEEP_WARM_SEC))
     try:
         with fc_eval_fleet._termination_signal_guard("hb-rl"):
             with fc_eval_fleet._claim_heartbeat(
@@ -192,12 +219,31 @@ def collect_shards(args: argparse.Namespace, shards_dir: Path) -> List[Path]:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=len(ready_vms)) as ex:
                     for fut in concurrent.futures.as_completed([ex.submit(_w, vm) for vm in ready_vms]):
                         fut.result()
+                run_succeeded = len(out_paths) == n_vms
     finally:
         if ready_vms:
             fc_eval_fleet._cleanup_remote_run_dirs(ready_vms, run_id=run_id)
         if started_vms:
-            print(f"[hb-rl] Unconditionally stopping {len(started_vms)} Spot CPU VMs...", flush=True)
-            fc_eval_fleet._stop_vms_checked(started_vms)
+            warm_keep_names = set()
+            if run_succeeded and eff_keep_warm_sec > 0.0 and ready_vms:
+                warm_keep_pairs = [(v["name"], v["zone"]) for v in ready_vms]
+                warm_keep_names = {n for n, _z in warm_keep_pairs}
+                fc_eval_fleet.mark_vms_warm(
+                    warm_keep_pairs,
+                    keep_warm_sec=eff_keep_warm_sec,
+                    ips={v["name"]: str(v.get("ip", "")) for v in ready_vms},
+                    machine_types={v["name"]: str(v.get("machine_type", "")) for v in ready_vms},
+                )
+                print(
+                    f"[hb-rl] Keeping {len(warm_keep_pairs)} healthy Spot CPU VMs warm for "
+                    f"{eff_keep_warm_sec:.0f}s for back-to-back handoff.",
+                    flush=True,
+                )
+            vms_to_stop = [v for v in started_vms if v["name"] not in warm_keep_names]
+            if vms_to_stop:
+                print(f"[hb-rl] Unconditionally stopping {len(vms_to_stop)} Spot CPU VMs...", flush=True)
+                stopped_ok, _failed = fc_eval_fleet._stop_vms_checked(vms_to_stop)
+                fc_eval_fleet.clear_warm_vms([n for n, _z in stopped_ok])
         if claimed_vms:
             fc_eval_fleet.release_vm_claims(claimed_vms, claims_dir=claims_dir, owner=claim_owner)
 
@@ -523,6 +569,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--max-spot-retries", type=int, default=2,
                     help="Max automatic Spot A100 preemption retries per chunk")
     ap.add_argument("--tag", default="hbrl_1007")
+    ap.add_argument("--difficulty", choices=("prince", "king", "emperor", "immortal", "deity"), default="king",
+                    help="Difficulty for shard collection & validation (default: king)")
+    ap.add_argument("--ensemble-weights", default="",
+                    help="Optional second .cvfc path for prob-mode ensemble collection (sets CIV5_FC_ENSEMBLE_WEIGHTS)")
+    ap.add_argument("--ensemble-mode", default="prob", choices=("prob", "logit"),
+                    help="Ensemble combination mode when --ensemble-weights is set (default: prob)")
+    ap.add_argument("--keep-warm-sec", type=float, default=0.0,
+                    help="Keep healthy Spot CPU VMs warm for back-to-back handoff after successful collection")
     ap.add_argument("--collect-only", action="store_true")
     args = ap.parse_args(argv)
 
@@ -530,6 +584,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         ap.error("require complete K=4 groups and disjoint training/holdout shards")
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    diff = str(args.difficulty or "king").strip().lower()
+    expected_diff_id = DIFF_TO_ID[diff]
     if args.shards_dir:
         shards_dir = Path(args.shards_dir).resolve()
         shards = sorted(shards_dir.glob("shard_*.npz"))
@@ -537,7 +593,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             raise RuntimeError(f"Expected {args.n_shards} existing shards in {shards_dir}, found {len(shards)}")
         for sp in shards:
             meta = json.loads(sp.with_suffix(".json").read_text(encoding="utf-8"))
-            validate_actor_telemetry(meta, int(args.games_per_vm))
+            validate_actor_telemetry(meta, int(args.games_per_vm), difficulty=diff)
         print(f"[hb-rl] Reusing {len(shards)} verified zero-leak shards from {shards_dir} (zero CPU cost)", flush=True)
     else:
         shards_dir = out_dir / "shards"
@@ -549,7 +605,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             ids, first = np.unique(z["episode_id"], return_index=True)
             seeds, counts = np.unique(z["seed"][first], return_counts=True)
             if (len(ids) != args.games_per_vm or not np.all(counts == args.group_k)
-                    or not np.all(z["diff_id"] == 1) or seen.intersection(seeds)
+                    or not np.all(z["diff_id"] == expected_diff_id) or seen.intersection(seeds)
                     or "cf_score" not in z.files or "official_outcome" not in z.files):
                 raise RuntimeError(f"incomplete, overlapping or off-difficulty shard {path}")
             seen.update(seeds)

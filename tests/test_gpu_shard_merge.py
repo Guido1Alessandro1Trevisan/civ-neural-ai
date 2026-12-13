@@ -321,3 +321,84 @@ def test_bug229_minibatch_size_and_a100_bptt_timeout_forwarded():
     assert orl.resolve_gpu_train_timeout_sec("civ5-rl-l4", bptt_len=8, machine_type="g2-standard-12") >= 3600.0
 
 
+def test_highbatch_emperor_difficulty_and_ensemble_non_colliding_upload(tmp_path, monkeypatch):
+    import json
+    import types
+    import pytest
+    import fc_highbatch_rl_causal as hb
+
+    mix = hb.build_difficulty_mix("emperor")
+    assert mix["difficulty_weights"] == {"emperor": 1.0}
+    hb.validate_actor_telemetry(
+        {"cp_leak": 0, "games_attempted": 32, "games_completed": 32, "emperor_n": 32},
+        32,
+        difficulty="emperor",
+    )
+    with pytest.raises(RuntimeError, match="incomplete or off-difficulty"):
+        hb.validate_actor_telemetry(
+            {"cp_leak": 0, "games_attempted": 32, "games_completed": 32, "king_n": 32, "emperor_n": 0},
+            32,
+            difficulty="emperor",
+        )
+
+    # Verify ensemble upload path does not collide with base checkpoint of identical basename
+    a_dir = tmp_path / "a"
+    b_dir = tmp_path / "b"
+    a_dir.mkdir(); b_dir.mkdir()
+    base_ckpt = a_dir / "es_real.cvfc"; base_ckpt.write_bytes(b"A")
+    ens_ckpt = b_dir / "es_real.cvfc"; ens_ckpt.write_bytes(b"B")
+
+    scp_calls = []
+    ssh_cmds = []
+
+    def fake_scp_to(paths, ip, remote_dest, **kw):
+        scp_calls.append((list(paths), remote_dest))
+
+    def fake_scp_from(ip, src, dst, **kw):
+        if str(src).endswith("telemetry.json"):
+            Path(dst).write_text(json.dumps({
+                "cp_leak": 0, "games_attempted": 32, "games_completed": 32,
+                "emperor_n": 32, "decisions": 100,
+            }))
+        else:
+            Path(dst).write_bytes(b"NPZ")
+
+    def fake_run(cmd, **kw):
+        ssh_cmds.append(cmd[-1])
+        return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(hb.fc_eval_fleet, "_scp_to", fake_scp_to)
+    monkeypatch.setattr(hb.fc_eval_fleet, "_scp_from", fake_scp_from)
+    monkeypatch.setattr(hb.subprocess, "run", fake_run)
+
+    args = types.SimpleNamespace(
+        binary="/bin/true",
+        base_checkpoint=str(base_ckpt),
+        db_path="/tmp/db",
+        lua_root="/tmp/lua",
+        workers_per_vm=96,
+        games_per_vm=32,
+        group_k=4,
+        seed_base=2300001,
+        turns=330,
+        temp=0.20,
+        difficulty="emperor",
+        ensemble_weights=str(ens_ckpt),
+        ensemble_mode="prob",
+    )
+    shards_dir = tmp_path / "shards"
+    shards_dir.mkdir(parents=True, exist_ok=True)
+    out_npz = hb._collect_shard_on_vm(
+        {"name": "vm0", "ip": "10.0.0.1", "remote_root": "/tmp/rr", "vcpus": 96},
+        vm_idx=0,
+        args=args,
+        shards_dir=shards_dir,
+    )
+    assert out_npz.name == "shard_00.npz"
+    assert any(dest == "/tmp/rr/weights/ens_member_es_real.cvfc" for _, dest in scp_calls)
+    assert "CIV5_FC_ENSEMBLE_WEIGHTS=/tmp/rr/weights/ens_member_es_real.cvfc" in ssh_cmds[0]
+    assert "CIV5_FC_ENSEMBLE_MODE=prob" in ssh_cmds[0]
+    assert '"emperor": 1.0' in ssh_cmds[0]
+
+
+
