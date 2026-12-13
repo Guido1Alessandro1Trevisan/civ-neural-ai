@@ -320,6 +320,7 @@ def train_arm_on_gpu(
         cap_risk_aux_coef=0.0,
         bptt_len=int(getattr(args, "bptt_len", 1) or 1),
         bptt_burn_in=int(getattr(args, "bptt_burn_in", 0) or 0),
+        minibatch_size=int(getattr(args, "minibatch_size", 1024) or 1024),
         min_decisions_per_update=200000,
         gpu_vm=gpu_vm_name,
         total_budget_usd=1350.0,
@@ -511,6 +512,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="Recurrent BPTT chunk length for mem_gru/plan_fc training (default 1)")
     ap.add_argument("--bptt-burn-in", type=int, default=0,
                     help="Recurrent BPTT burn-in steps (default 0)")
+    ap.add_argument("--minibatch-size", type=int, default=1024,
+                    help="PPO minibatch decision target (default 1024; use 3072 on 40GB A100 for fast BPTT=8)")
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--arm-prefix", default="gpu")
     ap.add_argument("--max-chunk-uncomp-gb", type=float, default=56.0,

@@ -358,14 +358,12 @@ def resolve_gpu_train_timeout_sec(
     bptt_len: int = 1,
     machine_type: str = "",
 ) -> float:
-    """Return dynamic SSH training timeout (Bug #35) so L4 BPTT=8 is never killed at 900s."""
+    """Return dynamic SSH training timeout (Bug #35 + Bug #229) so BPTT=8 on 2.4M-row chunks is never killed prematurely."""
     nm = str(gpu_name or "").strip().lower()
     mt = str(machine_type or "").strip().lower()
     is_l4 = ("l4" in nm) or ("gpu-v2" in nm) or mt.startswith("g2-")
     if int(bptt_len or 1) > 1:
-        if is_l4:
-            return 2700.0
-        return 1800.0
+        return 3600.0
     if is_l4:
         return 1800.0
     return float(SSH_TRAIN_TIMEOUT_SEC)
@@ -5763,6 +5761,7 @@ class OnlineRLConfig:
     v_win_max: float = DEFAULT_RL_V_WIN_MAX
     bptt_len: int = 1
     bptt_burn_in: int = 0
+    minibatch_size: int = 1024
     actor_mode: str = "batch"
     max_policy_lag: int = DEFAULT_MAX_POLICY_LAG
     stream_flush_games: int = DEFAULT_STREAM_FLUSH_GAMES
@@ -5858,10 +5857,13 @@ class OnlineRLConfig:
             raise ValueError(f"Invalid v_win range: [{self.v_win_min}, {self.v_win_max}]")
         self.bptt_len = int(self.bptt_len)
         self.bptt_burn_in = int(self.bptt_burn_in)
+        self.minibatch_size = int(self.minibatch_size)
         if self.bptt_len < 1:
             raise ValueError(f"Invalid bptt_len: {self.bptt_len}; expected >= 1")
         if self.bptt_burn_in < 0:
             raise ValueError(f"Invalid bptt_burn_in: {self.bptt_burn_in}; expected >= 0")
+        if self.minibatch_size < 64:
+            raise ValueError(f"Invalid minibatch_size: {self.minibatch_size}; expected >= 64")
         self.ema_kl_coef = max(0.0, float(self.ema_kl_coef))
         self.threat_kl_peace_mult = max(0.0, float(self.threat_kl_peace_mult))
         self.val_frac = float(self.val_frac)
@@ -9357,6 +9359,7 @@ class OnlineRLLineage:
                 v_win_max=config.v_win_max,
                 bptt_len=config.bptt_len,
                 bptt_burn_in=config.bptt_burn_in,
+                minibatch_size=config.minibatch_size,
                 python_exe=gpu_py,
                 script_path=f"{config.remote_repo_dir}/scripts/fc_real_bnw_rl.py",
             )

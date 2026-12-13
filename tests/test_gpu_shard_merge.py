@@ -294,3 +294,30 @@ def test_bug227_plan_aux_coef_and_bptt_forwarded_in_online_rl_and_highbatch():
     cfg_def = orl.OnlineRLConfig(lineage_id="test_bug227_default")
     assert cfg_def.plan_aux_coef == 0.08
 
+
+def test_bug229_minibatch_size_and_a100_bptt_timeout_forwarded():
+    import fc_online_rl as orl
+
+    cfg = orl.OnlineRLConfig(
+        lineage_id="test_bug229_bptt_mb",
+        bptt_len=8,
+        bptt_burn_in=2,
+        minibatch_size=3072,
+    )
+    assert cfg.minibatch_size == 3072
+    cmd = orl.build_gpu_learner_command(
+        init_cvfc="/tmp/init.cvfc",
+        anchor_cvfc="/tmp/anchor.cvfc",
+        rl_batch="/tmp/batch.npz",
+        out_cvfc="/tmp/out.cvfc",
+        metrics_json="/tmp/m.json",
+        bptt_len=cfg.bptt_len,
+        bptt_burn_in=cfg.bptt_burn_in,
+        minibatch_size=cfg.minibatch_size,
+    )
+    i_mb = cmd.index("--minibatch-size")
+    assert cmd[i_mb + 1] == "3072"
+    assert orl.resolve_gpu_train_timeout_sec("civ5-rl-learner", bptt_len=8, machine_type="a2-highgpu-1g") >= 3600.0
+    assert orl.resolve_gpu_train_timeout_sec("civ5-rl-l4", bptt_len=8, machine_type="g2-standard-12") >= 3600.0
+
+
