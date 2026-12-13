@@ -574,3 +574,37 @@ def test_ensemble_cert_runs_primary_parity_in_workspace(monkeypatch, tmp_path):
                                                  CIV5_FC_ENSEMBLE_MODE="prob"),
                               out_json=tmp_path / "cert.json")
     assert result["passed"] and result["ensemble_sha256"] == [cert.sha_file(members[1])]
+
+
+@pytest.mark.parametrize("mutation", ["none", "changed", "missing", "late", "other", "prefix"])
+def test_incoming_after_identical_scripted_choices(tmp_path, mutation):
+    # Script matches appear in choices.jsonl but skip neural FCT1 recording.
+    step = SimpleNamespace(seat=0, turn=81, world_epoch_id=1, sub_id=11, chosen_idx=0)
+    request = SimpleNamespace(seat=0, turn=81, world_epoch_id=2, sub_id=12, chosen_idx=1)
+    frame = SimpleNamespace(seat=0, turn=81, world_epoch_id=1)
+    a = SimpleNamespace(decisions=[step], worlds=[frame])
+    b = SimpleNamespace(decisions=[step, request], worlds=[frame])
+    action = dict(seat=0, turn=81, sub_id=11, origin="neural", chosen_idx=0, candidates=[dict(tag="move")])
+    script = dict(copy.deepcopy(action), origin="replay_script", sub_id=1)
+    deal = dict(action, sub_id=12, chosen_idx=1,
+                candidates=[dict(tag="incoming_reject"), dict(tag="incoming_accept")])
+    left = [script, action]
+    right = copy.deepcopy(left) + [deal]
+    if mutation == "changed":
+        right[0]["candidates"][0]["tag"] = "other"
+    if mutation == "missing":
+        right.pop(0)
+    if mutation == "late":
+        right.append(script)
+        left.append(script)
+    if mutation == "other":
+        right[0]["origin"] = "unknown"
+    if mutation == "prefix":
+        right[1]["candidates"][0]["tag"] = "other"
+    for key, rows in (("a", left), ("b", right)):
+        (tmp_path / key).mkdir()
+        (tmp_path / key / "choices.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    paths = [tmp_path / f"{k}.fct1" for k in ("a", "b")]
+    for x, y, p, q in ((a, b, *paths), (b, a, *reversed(paths))):
+        result = cert._classify_post_turn_incoming(x, y, 81, p, q)
+        assert (result["verdict"] == "LEGIT_REVEAL") == (mutation == "none")

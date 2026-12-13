@@ -250,6 +250,33 @@ def _load_choice_tags(fct1_path: Path) -> List[Tuple[int, int, Tuple[str, ...]]]
     return rows
 
 
+def _align_scripted_prefix(paths: Sequence[Path], turn: int, common: int) -> Optional[List[List[Any]]]:
+    """Align BC records with neural decisions only after comparing the entire common prefix.
+
+    ScriptedReplayBrain records matching commands in BC but does not score them in FCT1.
+    Never discard a script difference or explain a command after an incoming request.
+    """
+    prefixes, aligned = [], []
+    for path in paths:
+        prefix, tags = [], []
+        with (path.with_suffix("") / "choices.jsonl").open(encoding="utf-8") as source:
+            for line in source:
+                row = json.loads(line)
+                scripted = row.get("origin") == "replay_script"
+                if row.get("seat") != 0 or row.get("origin") not in ("neural", "replay_script"):
+                    return None
+                if row["turn"] <= turn:
+                    if scripted and len(tags) > common:
+                        return None
+                    if scripted or len(tags) < common:
+                        prefix.append(line)
+                if not scripted:
+                    tags.append((row["turn"], row["sub_id"], tuple(c["tag"] for c in row["candidates"])))
+        prefixes.append(prefix)
+        aligned.append(tags)
+    return aligned if prefixes[0] == prefixes[1] else None
+
+
 def _classify_post_turn_incoming(s0: Any, s1: Any, turn: int, f0: Path, f1: Path) -> Dict[str, Any]:
     """Explain a divergence made only of rival-initiated deal requests after the seat's turn.
 
@@ -261,12 +288,17 @@ def _classify_post_turn_incoming(s0: Any, s1: Any, turn: int, f0: Path, f1: Path
     reject = {"verdict": "NON_WORLD_DIFF"}
     full = [[d for d in s.decisions if d.seat == 0] for s in (s0, s1)]
     tags = [_load_choice_tags(f) for f in (f0, f1)]
-    for ds_all, tg in zip(full, tags):
-        if len(tg) != len(ds_all) or any((int(d.turn), int(d.sub_id)) != t[:2] for d, t in zip(ds_all, tg)):
-            return reject
     ds = [[d for d in x if d.turn <= turn] for x in full]
     n = min(len(ds[0]), len(ds[1]))
     i = next((j for j in range(n) if not _equal_objs([ds[0][j]], [ds[1][j]])), n)
+    if any(len(tg) > len(decisions) for decisions, tg in zip(full, tags)):
+        aligned = _align_scripted_prefix((f0, f1), turn, i)
+        if aligned is None:
+            return reject
+        tags = aligned
+    for ds_all, tg in zip(full, tags):
+        if len(tg) != len(ds_all) or any((int(d.turn), int(d.sub_id)) != t[:2] for d, t in zip(ds_all, tg)):
+            return reject
     tail = [(d, tags[k][i + j]) for k in (0, 1) for j, d in enumerate(ds[k][i:])]
     if not tail or not any(d.turn == turn for d in ds[0][:i]):
         return reject
