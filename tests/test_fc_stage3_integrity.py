@@ -608,3 +608,89 @@ def test_incoming_after_identical_scripted_choices(tmp_path, mutation):
     for x, y, p, q in ((a, b, *paths), (b, a, *reversed(paths))):
         result = cert._classify_post_turn_incoming(x, y, 81, p, q)
         assert (result["verdict"] == "LEGIT_REVEAL") == (mutation == "none")
+
+
+@pytest.mark.parametrize(
+    "case,ok,expected_kind",
+    [
+        ("stacked_2", True, "enemy_unit_presence"),
+        ("cosighted_2", True, "enemy_unit_presence"),
+        ("stacked_2_plus_city_hp", True, "enemy_unit_and_city_hp"),
+        ("plan_emergency_enemy_unit", True, "enemy_unit_presence"),
+        ("plan_emergency_rival_contact", False, None),
+        ("mem_diff_enemy_unit", False, None),
+        ("far_second_unit", False, None),
+        ("seen_second_unit", False, None),
+        ("five_units_over_cap", False, None),
+        ("city_plus_unrelated_feat", False, None),
+    ],
+)
+def test_bug190_multi_enemy_sighting_and_plan_emergency_fail_closed(monkeypatch, case, ok, expected_kind):
+    """Bug #190 regression: stacked/co-sighted nearby enemy units and DIRTY_ENEMY_REVEALED_4 plan_probs refresh."""
+    def world(epoch, rows, *, plan=None):
+        n = len(rows)
+        w = SimpleNamespace(
+            seat=0, turn=88, world_epoch_id=epoch, n_active=n,
+            mask=np.zeros(12, dtype=np.uint8), type_id=np.zeros(12, dtype=np.uint8),
+            hex_qr=np.full((12, 2), -1, dtype=np.int16), feat=np.zeros((12, 24), dtype=np.float32),
+            rel_id=np.zeros((12, 12), dtype=np.uint8), mem=np.zeros(4, dtype=np.float32),
+            plan_probs=np.full(10, 0.1, dtype=np.float32) if plan is None else np.array(plan, dtype=np.float32),
+        )
+        for i, (t, h, f0) in enumerate(rows):
+            w.mask[i], w.type_id[i], w.hex_qr[i] = 1, t, h
+            w.feat[i, 0] = f0
+        return w
+
+    base = [(0, (-1, -1), 0.1), (4, (5, 6), 0.2), (7, (5, 5), 0.3)]
+    if case == "stacked_2":
+        extra = base + [(8, (5, 7), 0.8), (8, (5, 7), 0.9)]
+    elif case == "cosighted_2":
+        extra = base + [(8, (5, 7), 0.8), (8, (6, 6), 0.9)]
+    elif case == "stacked_2_plus_city_hp":
+        extra = base + [(8, (5, 7), 0.8), (8, (5, 7), 0.9)]
+    elif case == "plan_emergency_enemy_unit":
+        extra = base + [(8, (5, 7), 0.8)]
+    elif case == "plan_emergency_rival_contact":
+        extra = base[:1] + [(5, (-1, -1), 0.9)] + base[1:]
+    elif case == "mem_diff_enemy_unit":
+        extra = base + [(8, (5, 7), 0.8)]
+    elif case == "far_second_unit":
+        extra = base + [(8, (5, 7), 0.8), (8, (11, 11), 0.9)]
+    elif case == "seen_second_unit":
+        extra = base + [(8, (5, 7), 0.8), (8, (6, 6), 0.9)]
+    elif case == "five_units_over_cap":
+        extra = base + [(8, (5, 7), 0.8)] * 5
+    elif case == "city_plus_unrelated_feat":
+        extra = base + [(8, (5, 7), 0.8), (8, (5, 7), 0.9)]
+    else:
+        raise AssertionError(case)
+
+    d = SimpleNamespace(seat=0, turn=88, world_epoch_id=1, chosen_idx=0)
+    w0_base = world(1, base)
+    w1_a = world(2, extra)
+    w1_b = world(2, base)
+    if case in ("stacked_2_plus_city_hp", "city_plus_unrelated_feat"):
+        for w in (w1_a, w1_b):
+            w.feat[1, 8] = 1.0  # newly visible at epoch 2 (not visible at epoch 1)
+            w.feat[1, 9] = 0.0  # major city
+        w1_a.feat[1, 2] = 1.0
+        w1_b.feat[1, 2] = 0.5
+        if case == "city_plus_unrelated_feat":
+            w1_a.feat[0, 5] = 0.7
+    if case in ("plan_emergency_enemy_unit", "plan_emergency_rival_contact"):
+        w1_a.plan_probs[0] = 0.25
+        w1_a.plan_probs[1] = 0.05
+    if case == "mem_diff_enemy_unit":
+        w1_a.mem[0] = 0.5
+    if case == "seen_second_unit":
+        w0_base = world(1, base + [(8, (6, 6), 0.9)])
+
+    a = SimpleNamespace(worlds=[copy.deepcopy(w0_base), w1_a], decisions=[copy.deepcopy(d)])
+    b = SimpleNamespace(worlds=[copy.deepcopy(w0_base), w1_b], decisions=[copy.deepcopy(d)])
+    monkeypatch.setattr(cert, "read_cpp_fct1_stream", lambda p, **kw: {"a": a, "b": b}[p])
+    for x, y in (("a", "b"), ("b", "a")):
+        got = cert._classify_mid_turn_reveal(x, y, 88)
+        assert (got["verdict"] == "LEGIT_REVEAL") == ok, (case, x, y, got)
+        if ok:
+            assert got["kind"] == expected_kind
+

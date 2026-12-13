@@ -556,6 +556,29 @@ def pair_seed_start(args: argparse.Namespace, pair_idx: int) -> int:
     return int(args.seed_start) + int(pair_idx) * stride
 
 
+def effective_es_vm_workers(requested_workers: int, vm: Mapping[str, Any]) -> int:
+    """Compute per-VM worker concurrency capped to actual vCPUs (prevents Bug #191 oversubscription)."""
+    eff = fc_eval_fleet.compute_vm_workers(
+        requested_workers,
+        physical_cores=False,
+        machine_type=vm.get("machine_type"),
+        vm_name=vm.get("name"),
+        vcpus=vm.get("vcpus"),
+    )
+    vm_vcpus = vm.get("vcpus")
+    if vm_vcpus is not None and int(vm_vcpus) > 0:
+        eff = min(eff, int(vm_vcpus))
+    return max(1, int(eff))
+
+
+def effective_es_game_timeout(args: argparse.Namespace) -> int:
+    """Per-game timeout forwarded to fc_eval.py (auto-raised to 1500s on Immortal/Deity, Bug #191)."""
+    raw = int(getattr(args, "game_timeout", 0) or 0)
+    if raw > 0:
+        return raw
+    return 1500 if es_difficulty(args) in ("immortal", "deity") else 900
+
+
 def _run_pair_on_vm(
     vm: Dict[str, Any],
     *,
@@ -570,14 +593,9 @@ def _run_pair_on_vm(
     rr = vm["remote_root"]
     fc_eval_fleet._scp_to([plus_ckpt, minus_ckpt], ip, f"{rr}/weights")
 
+    eff_workers = effective_es_vm_workers(args.workers_per_vm, vm)
+    game_timeout = effective_es_game_timeout(args)
     eff_binary = vm.get("binary") or args.binary
-    eff_workers = fc_eval_fleet.compute_vm_workers(
-        args.workers_per_vm,
-        physical_cores=False,
-        machine_type=vm.get("machine_type"),
-        vm_name=vm.get("name"),
-        vcpus=vm.get("vcpus"),
-    )
     remote_out = f"{rr}/out_pair_{pair_idx:02d}"
     remote_work_fallback = f"/tmp/fc_es_work_{pair_idx:02d}"
     remote_work_shm = f"/dev/shm/fc_es_work_{pair_idx:02d}_$$"
@@ -602,6 +620,7 @@ def _run_pair_on_vm(
         f"--global-seed-start {pair_seed_start(args, pair_idx)}",
         f"--n-seeds {args.seeds_per_pair}",
         f"--turns {args.turns}",
+        f"--timeout {game_timeout}",
         "--temp 0.0",
         "--feat-schema 2",
         f"--workers {eff_workers}",
@@ -884,6 +903,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--step-scale", type=float, default=0.22)
     ap.add_argument("--noise-seed-base", type=int, default=50001)
     ap.add_argument("--turns", type=int, default=330)
+    ap.add_argument("--game-timeout", type=int, default=0,
+                    help="Per-game timeout sec forwarded to fc_eval.py (0 = auto: 1500 for immortal/deity, 900 else)")
     ap.add_argument("--difficulty", default="king", choices=ES_DIFFICULTIES,
                     help="Opponent difficulty for training openings (neural seat stays Prince)")
     ap.add_argument("--vms", type=int, default=20)

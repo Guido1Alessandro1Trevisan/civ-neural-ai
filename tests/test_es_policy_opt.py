@@ -206,3 +206,19 @@ def test_selection_control_survives_certification_and_ignores_second_half(tmp_pa
     (tmp_path / "pair_00_games.jsonl").write_text("\n".join(reversed(rows)))
     ck, info = es.select_split_winner(tmp_path, engine_hash="pinned", difficulty="king")
     assert ck.name == "pair_00_plus.cvfc" and info["total_wins"] == 0
+
+
+def test_bug191_es_vm_workers_capped_to_vcpus_and_deity_timeout():
+    import argparse
+
+    assert es.effective_es_vm_workers(96, {"name": "c2", "machine_type": "c2-standard-60", "vcpus": 60}) == 60
+    assert es.effective_es_vm_workers(96, {"name": "c2d", "machine_type": "c2d-highcpu-56", "vcpus": 56}) == 56
+    assert es.effective_es_vm_workers(96, {"name": "n2d64", "machine_type": "n2d-highcpu-64", "vcpus": 64}) == 64
+    assert es.effective_es_vm_workers(96, {"name": "n296", "machine_type": "n2-highcpu-96", "vcpus": 96}) == 96
+    assert es.effective_es_vm_workers(96, {"name": "n2d128", "machine_type": "n2d-highcpu-128", "vcpus": 128}) == 96
+
+    assert es.effective_es_game_timeout(argparse.Namespace(difficulty="deity", game_timeout=0)) == 1500
+    assert es.effective_es_game_timeout(argparse.Namespace(difficulty="immortal", game_timeout=0)) == 1500
+    assert es.effective_es_game_timeout(argparse.Namespace(difficulty="king", game_timeout=0)) == 900
+    assert es.effective_es_game_timeout(argparse.Namespace(difficulty="deity", game_timeout=1800)) == 1800
+

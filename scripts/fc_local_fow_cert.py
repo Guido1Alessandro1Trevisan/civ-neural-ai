@@ -162,77 +162,163 @@ def _hex_distance(world: Any, a: Sequence[int], b: Sequence[int]) -> int:
     return min(max(abs(dq + dx), abs(dr), abs(dq + dx + dr)) for dx in offsets)
 
 
-def _classify_token_presence(a: Any, b: Any, prefix: Sequence[Any], seen: set) -> Optional[Dict[str, Any]]:
-    """Explain a first divergence where exactly one world token exists in one run only.
+def _find_extra_enemy_rows(
+    big: Any, small: Any, na: int, nb: int, seen: set, own: Sequence[Tuple[int, int]]
+) -> Optional[List[int]]:
+    """Find exact subsequence alignment removing 1..4 newly-visible nearby enemy-unit rows.
 
-    The hidden-unit probe hops a unit one hex. Two rule-driven consequences are possible
-    once the seat acts: (1) the hop moves the unit into or out of a hex the seat sees,
-    so a visible enemy-unit token exists in one run only, and (2) BNW contact rules flip
-    `isHasMet`, the sole gate for rival-civ tokens. A newly visible major city adjacent
-    to the extra unit can simultaneously expose the hidden HP intervention.
+    Returns dropped row indices in `big` only when every dropped row is a newly sighted
+    enemy unit (`type_id == 8`, hex not in `seen`, hex distance <= 3 from an own unit/city)
+    and the remaining rows match `small` identically in `type_id`, `hex_qr`, and `rel_id`.
+    """
+    from collections import Counter
+    from itertools import combinations, product
+
+    k = na - nb
+    if k < 1 or k > 4:
+        return None
+    big_keys = [(int(big.type_id[r]), tuple(int(v) for v in big.hex_qr[r])) for r in range(na)]
+    small_keys = [(int(small.type_id[r]), tuple(int(v) for v in small.hex_qr[r])) for r in range(nb)]
+    c_big, c_small = Counter(big_keys), Counter(small_keys)
+    if c_small - c_big:
+        return None
+    extra_counts = c_big - c_small
+    if sum(extra_counts.values()) != k:
+        return None
+    # Every extra token must be a newly-sighted nearby enemy unit.
+    per_key_choices: List[List[Tuple[int, ...]]] = []
+    for (tok, hx), cnt in extra_counts.items():
+        if tok != _TOK_ENEMY_UNIT or hx in seen:
+            return None
+        if not any(_hex_distance(big, hx, o) <= 3 for o in own):
+            return None
+        matching_rows = [r for r, key in enumerate(big_keys) if key == (tok, hx)]
+        per_key_choices.append(list(combinations(matching_rows, cnt)))
+
+    for choice_groups in product(*per_key_choices):
+        drop = sorted(r for grp in choice_groups for r in grp)
+        drop_set = set(drop)
+        keep = [r for r in range(na) if r not in drop_set]
+        if not (
+            np.array_equal(big.type_id[keep], small.type_id[:nb])
+            and np.array_equal(big.hex_qr[keep], small.hex_qr[:nb])
+        ):
+            continue
+        if hasattr(big, "rel_id") and np.ndim(big.rel_id) == 2:
+            if not np.array_equal(big.rel_id[np.ix_(keep, keep)], small.rel_id[:nb, :nb]):
+                continue
+        return drop
+    return None
+
+
+def _classify_token_presence(a: Any, b: Any, prefix: Sequence[Any], seen: set) -> Optional[Dict[str, Any]]:
+    """Explain a first divergence where 1..4 world tokens exist in one run only.
+
+    The hidden-unit probe hops hidden enemy units one hex. Two rule-driven consequences are
+    possible once the seat acts:
+      1. One or more newly sighted nearby enemy units (up to 4, e.g. a stacked combat+civilian
+         pair or two co-sighted hexes) exist in one run only, optionally triggering C++
+         `DIRTY_ENEMY_REVEALED_4` (`plan_probs` fresh recompute while `mem` stays identical)
+         and/or revealing an adjacent newly-sighted major city's mutated HP.
+      2. For a single extra token, BNW contact rules flip `isHasMet`, adding one rival-civ
+         token and updating only `_MET_DERIVED_EMP_COLS` (with `plan_probs` and `mem` identical).
     Returns None (fail closed) on anything else.
     """
     ra, rb = np.flatnonzero(a.mask), np.flatnonzero(b.mask)
-    if abs(len(ra) - len(rb)) != 1:
+    delta = abs(len(ra) - len(rb))
+    if delta < 1 or delta > 4:
         return None
     big, small = (a, b) if len(ra) > len(rb) else (b, a)
-    n = max(len(ra), len(rb))
-    if not (np.array_equal(np.flatnonzero(big.mask), np.arange(n))
-            and np.array_equal(np.flatnonzero(small.mask), np.arange(n - 1))):
+    na, nb = max(len(ra), len(rb)), min(len(ra), len(rb))
+    if not (np.array_equal(np.flatnonzero(big.mask), np.arange(na))
+            and np.array_equal(np.flatnonzero(small.mask), np.arange(nb))):
         return None
-    for k, v in vars(big).items():
-        if k not in _PER_TOKEN and not np.array_equal(v, getattr(small, k)):
-            return None
-    if hasattr(big, "n_active") and (int(big.n_active) != n or int(small.n_active) != n - 1):
+    non_pt_diffs = [
+        k for k, v in vars(big).items()
+        if k not in _PER_TOKEN and not np.array_equal(v, getattr(small, k))
+    ]
+    # `plan_probs` is the model's own output computed during EncodeWorld and legitimately
+    # recomputes on `DIRTY_ENEMY_REVEALED_4` (enemy revealed within 4 hexes). `mem` and all
+    # other metadata are pre-frame inputs and must always match bit-identically.
+    plan_only_meta_diff = (non_pt_diffs == ["plan_probs"])
+    if non_pt_diffs and not plan_only_meta_diff:
+        return None
+    if hasattr(big, "n_active") and (int(big.n_active) != na or int(small.n_active) != nb):
         return None
     # Padding rows must match. Masked-out type ids keep stale values and are ignored.
     for f in ("hex_qr", "feat"):
         x, y = getattr(big, f), getattr(small, f)
-        if not np.array_equal(x[n:], y[n:]) or (n < len(x) and not np.array_equal(x[n], y[n - 1])):
+        if not np.array_equal(x[na:], y[na:]):
             return None
-    rows = [k for k in range(n)
-            if np.array_equal(np.delete(big.type_id[:n], k), small.type_id[:n - 1])
-            and np.array_equal(np.delete(big.hex_qr[:n], k, axis=0), small.hex_qr[:n - 1])]
+        if na < len(x):
+            for pad_r in range(nb, na):
+                if not np.array_equal(x[na], y[pad_r]):
+                    return None
+
+    extra = "unmutated" if big is a else "mutated"
+    own = [tuple(int(v) for v in small.hex_qr[r]) for r in range(nb)
+           if small.type_id[r] in (_TOK_OWN_CITY, _TOK_OWN_UNIT)]
+
+    # Path 1: 1..4 newly visible nearby enemy-unit tokens (handles stacked/co-sighted units
+    # and DIRTY_ENEMY_REVEALED_4 plan_probs refresh).
+    drop = _find_extra_enemy_rows(big, small, na, nb, seen, own)
+    if drop is not None:
+        drop_set = set(drop)
+        keep = [r for r in range(na) if r not in drop_set]
+        diff = big.feat[keep] != small.feat[:nb]
+        dropped_hexes = [tuple(int(v) for v in big.hex_qr[r]) for r in drop]
+        if diff.any():
+            # After removing the extra enemy units, only newly seen major city HP
+            # adjacent to a dropped unit (or newly revealed by the same own move) may differ.
+            changes = np.argwhere(diff)
+            ok_city = True
+            for r, col in changes:
+                city = tuple(int(v) for v in small.hex_qr[r])
+                if (int(col) != 2 or int(small.type_id[r]) != 4 or small.feat[r, 8] != 1
+                        or small.feat[r, 9] != 0 or city in seen
+                        or not any(_hex_distance(small, h, city) == 1 for h in dropped_hexes)):
+                    ok_city = False
+                    break
+            if ok_city:
+                return {
+                    "kind": "enemy_unit_and_city_hp",
+                    "extra_in": extra,
+                    "extra_count": len(drop),
+                    "plan_emergency": plan_only_meta_diff,
+                    "diff_types": [4, 8],
+                }
+        else:
+            return {
+                "kind": "enemy_unit_presence",
+                "extra_in": extra,
+                "extra_count": len(drop),
+                "plan_emergency": plan_only_meta_diff,
+                "diff_types": [_TOK_ENEMY_UNIT],
+            }
+
+    # Path 2: Single newly met rival-civ token (strictly requires bit-identical plan_probs).
+    if delta != 1 or plan_only_meta_diff:
+        return None
+    rows = [k for k in range(na)
+            if np.array_equal(np.delete(big.type_id[:na], k), small.type_id[:nb])
+            and np.array_equal(np.delete(big.hex_qr[:na], k, axis=0), small.hex_qr[:nb])]
     for k in rows:
         if hasattr(big, "rel_id") and np.ndim(big.rel_id) == 2:
-            rel = np.delete(np.delete(big.rel_id[:n, :n], k, axis=0), k, axis=1)
-            if not np.array_equal(rel, small.rel_id[:n - 1, :n - 1]):
+            rel = np.delete(np.delete(big.rel_id[:na, :na], k, axis=0), k, axis=1)
+            if not np.array_equal(rel, small.rel_id[:nb, :nb]):
                 continue
-        diff = np.delete(big.feat[:n], k, axis=0) != small.feat[:n - 1]
-        kept_types = np.delete(big.type_id[:n], k)
-        extra = "unmutated" if big is a else "mutated"
-        tok = int(big.type_id[k])
-        if tok == _TOK_ENEMY_UNIT:
-            h = tuple(int(v) for v in big.hex_qr[k])
-            own = [tuple(int(v) for v in big.hex_qr[r]) for r in range(n)
-                   if big.type_id[r] in (_TOK_OWN_CITY, _TOK_OWN_UNIT)]
-            near = any(_hex_distance(big, h, o) <= 3
-                       for o in own)
-            if h in seen or not near:
-                continue
-            if diff.any():
-                # After removing the extra unit, only one newly seen major
-                # city's HP may differ. This probe still cannot count as a pass.
-                changes = np.argwhere(diff)
-                if changes.shape != (1, 2):
-                    continue
-                r, col = changes[0]
-                city = tuple(small.hex_qr[r])
-                if (col != 2 or kept_types[r] != 4 or small.feat[r, 8] != 1
-                        or small.feat[r, 9] != 0 or city in seen
-                        or _hex_distance(small, h, city) != 1):
-                    continue
-                return {"kind": "enemy_unit_and_city_hp", "extra_in": extra, "diff_types": [4, 8]}
-            return {"kind": "enemy_unit_presence", "extra_in": extra, "diff_types": [tok]}
-        if tok == _TOK_OPP_CIV:
-            n_met = int(np.sum(small.type_id[:n - 1] == _TOK_OPP_CIV))
-            stable = all(int(np.sum((w.type_id == _TOK_OPP_CIV) & (w.mask > 0))) == n_met for w in prefix)
-            bad_rows = [r for r in np.flatnonzero(diff.any(axis=1))
-                        if kept_types[r] != _TOK_EMP
-                        or not set(np.flatnonzero(diff[r]).tolist()) <= _MET_DERIVED_EMP_COLS]
-            if bad_rows or not stable:
-                continue
-            return {"kind": "rival_contact", "extra_in": extra, "diff_types": [tok]}
+        if int(big.type_id[k]) != _TOK_OPP_CIV:
+            continue
+        diff = np.delete(big.feat[:na], k, axis=0) != small.feat[:nb]
+        kept_types = np.delete(big.type_id[:na], k)
+        n_met = int(np.sum(small.type_id[:nb] == _TOK_OPP_CIV))
+        stable = all(int(np.sum((w.type_id == _TOK_OPP_CIV) & (w.mask > 0))) == n_met for w in prefix)
+        bad_rows = [r for r in np.flatnonzero(diff.any(axis=1))
+                    if kept_types[r] != _TOK_EMP
+                    or not set(np.flatnonzero(diff[r]).tolist()) <= _MET_DERIVED_EMP_COLS]
+        if bad_rows or not stable:
+            continue
+        return {"kind": "rival_contact", "extra_in": extra, "diff_types": [_TOK_OPP_CIV]}
     return None
 
 
