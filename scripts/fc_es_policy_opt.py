@@ -103,18 +103,188 @@ def _tensor_rms(t: torch.Tensor) -> float:
     return max(float(t.detach().float().pow(2).mean().sqrt().item()), 0.05)
 
 
+def _flatten_params(
+    tensors: Mapping[str, torch.Tensor],
+    param_names: Sequence[str] = ES_HEAD_NAMES,
+) -> torch.Tensor:
+    return torch.cat([tensors[n].detach().float().reshape(-1) for n in param_names])
+
+
+def _unflatten_params(
+    vec: torch.Tensor,
+    base_state: Mapping[str, torch.Tensor],
+    param_names: Sequence[str] = ES_HEAD_NAMES,
+) -> Dict[str, torch.Tensor]:
+    out: Dict[str, torch.Tensor] = {}
+    offset = 0
+    for n in param_names:
+        numel = int(base_state[n].numel())
+        out[n] = vec[offset : offset + numel].reshape(base_state[n].shape).clone()
+        offset += numel
+    return out
+
+
+def init_lm_ma_es_state(
+    base_state: Mapping[str, torch.Tensor],
+    *,
+    sigma: float = 0.22,
+    memory: int = 10,
+    param_names: Sequence[str] = ES_HEAD_NAMES,
+    warm_directions: Optional[Sequence[torch.Tensor]] = None,
+) -> Dict[str, Any]:
+    """Initialize Limited-Memory Matrix Adaptation ES (Loshchilov et al. 2017, arXiv:1705.06693) state."""
+    dim = sum(int(base_state[n].numel()) for n in param_names)
+    m = max(1, int(memory))
+    M = torch.zeros((m, dim), dtype=torch.float32)
+    n_active = 0
+    if warm_directions:
+        for d in warm_directions[:m]:
+            v = d.detach().float().reshape(-1)
+            if int(v.numel()) != dim:
+                raise ValueError(f"warm direction dim mismatch: {v.numel()} != {dim}")
+            nrm = float(v.norm().item())
+            if nrm > 1e-12:
+                M[n_active].copy_(v / nrm)
+                n_active += 1
+    return {
+        "algo": "lm-ma-es",
+        "dim": dim,
+        "m": m,
+        "gen": int(n_active),
+        "n_active": int(n_active),
+        "sigma": float(sigma),
+        "sigma_init": float(sigma),
+        "p_sigma": torch.zeros(dim, dtype=torch.float32),
+        "M": M,
+        "param_names": list(param_names),
+    }
+
+
+def warm_directions_from_checkpoints(
+    checkpoint_pairs: Sequence[Tuple[Path, Path]],
+    param_names: Sequence[str] = ES_HEAD_NAMES,
+) -> List[torch.Tensor]:
+    """Extract RMS-whitened step directions `(ckpt_b - ckpt_a) / rms(ckpt_a)` for LM-MA-ES warm start."""
+    dirs: List[torch.Tensor] = []
+    for pa, pb in checkpoint_pairs:
+        ma = load_cvfc_binary(str(pa))
+        mb = load_cvfc_binary(str(pb))
+        sda = {k: v.detach().float() for k, v in ma.state_dict().items()}
+        sdb = {k: v.detach().float() for k, v in mb.state_dict().items()}
+        parts = [(sdb[n] - sda[n]).reshape(-1) / _tensor_rms(sda[n]) for n in param_names]
+        v = torch.cat(parts)
+        nrm = float(v.norm().item())
+        if nrm > 1e-12:
+            dirs.append(v / nrm)
+    return dirs
+
+
+def lm_ma_es_transform(
+    z: torch.Tensor,
+    state: Mapping[str, Any],
+    *,
+    c_d_scale: float = 0.25,
+) -> torch.Tensor:
+    """Apply exact Loshchilov (2017) LM-MA-ES transform `d = M * z` in O(m * dim) with unit RMS.
+
+    Each active direction `u_j = M[j] / ||M[j]||` gently boosts variance along the learned evolution
+    path (`1 + c_d[j]` factor) while contracting orthogonal noise (`1 - c_d[j]`), without ever
+    collapsing the search distribution onto a 1D line.
+    """
+    n_active = min(int(state.get("n_active", 0)), int(state["m"]))
+    if n_active <= 0:
+        return z.clone()
+    M: torch.Tensor = state["M"]
+    d = z.clone()
+    for j in range(n_active):
+        mj = M[j]
+        nrm = float(mj.norm().item())
+        if nrm <= 1e-12:
+            continue
+        u = mj / nrm
+        cd = float(c_d_scale) / (1.5 ** j)
+        cd = min(0.35, max(0.02, cd))
+        proj = torch.dot(u, d)
+        # Exact rank-1 Loshchilov scaling: orthogonal *= (1 - cd), parallel *= (1 + cd)
+        d = (1.0 - cd) * d + (2.0 * cd) * proj * u
+    rms = max(float(d.pow(2).mean().sqrt().item()), 1e-8)
+    return d / rms
+
+
+def lm_ma_es_update_state(
+    state: Mapping[str, Any],
+    z_list: Sequence[torch.Tensor],
+    weights: Sequence[float],
+    *,
+    c_sigma: float = 0.25,
+    d_sigma: float = 1.5,
+    d_list: Optional[Sequence[torch.Tensor]] = None,
+) -> Dict[str, Any]:
+    """Update LM-MA-ES evolution path `p_sigma`, m low-rank directions `M`, and CSA step size `sigma`."""
+    w = np.asarray(weights, dtype=np.float64)
+    w_norm = float(np.linalg.norm(w))
+    if w_norm < 1e-12:
+        return dict(state)
+    w_unit = w / w_norm
+
+    dim = int(state["dim"])
+    m = int(state["m"])
+    z_w = torch.zeros(dim, dtype=torch.float32)
+    for zi, wi in zip(z_list, w_unit):
+        z_w.add_(zi.float(), alpha=float(wi))
+    d_w = z_w
+    if d_list is not None:
+        d_w = torch.zeros(dim, dtype=torch.float32)
+        for di, wi in zip(d_list, w_unit):
+            d_w.add_(di.float(), alpha=float(wi))
+
+    p_sigma = (1.0 - c_sigma) * state["p_sigma"].float() + math.sqrt(c_sigma * (2.0 - c_sigma)) * z_w
+    M_new = state["M"].float().clone()
+    for j in range(m):
+        cc = 0.5 / (1.8 ** j)
+        cc = min(0.5, max(0.03, cc))
+        M_new[j] = (1.0 - cc) * M_new[j] + math.sqrt(cc * (2.0 - cc)) * d_w
+
+    # CSA step-size update relative to expected chi_n norm sqrt(dim)
+    chi_n = math.sqrt(float(dim)) * (1.0 - 1.0 / (4.0 * dim) + 1.0 / (21.0 * dim * dim))
+    p_norm = float(p_sigma.norm().item())
+    sigma_0 = float(state.get("sigma_init", state["sigma"]))
+    sigma_raw = float(state["sigma"]) * math.exp((c_sigma / d_sigma) * (p_norm / chi_n - 1.0))
+    sigma_new = max(0.5 * sigma_0, min(1.8 * sigma_0, sigma_raw))
+
+    gen_next = int(state.get("gen", 0)) + 1
+    return {
+        "algo": "lm-ma-es",
+        "dim": dim,
+        "m": m,
+        "gen": gen_next,
+        "n_active": min(m, int(state.get("n_active", 0)) + 1),
+        "sigma": sigma_new,
+        "sigma_init": sigma_0,
+        "p_sigma": p_sigma,
+        "M": M_new,
+        "param_names": list(state.get("param_names", ES_HEAD_NAMES)),
+        "last_p_sigma_ratio": round(p_norm / chi_n, 5),
+    }
+
+
 def make_perturbation(
     base_state: Mapping[str, torch.Tensor],
     seed: int,
     param_names: Sequence[str] = ES_HEAD_NAMES,
+    lm_state: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, torch.Tensor]:
-    """Deterministically generate unit-Gaussian noise tensors keyed by param name."""
+    """Deterministically generate unit-Gaussian (or LM-MA-ES transformed) noise tensors keyed by param name."""
     g = torch.Generator().manual_seed(int(seed))
     eps: Dict[str, torch.Tensor] = {}
     for name in param_names:
         if name not in base_state:
             raise KeyError(f"ES parameter {name!r} missing from PureCivFormer state_dict")
         eps[name] = torch.randn(base_state[name].shape, generator=g, dtype=torch.float32)
+    if lm_state is not None:
+        z_flat = _flatten_params(eps, param_names=param_names)
+        d_flat = lm_ma_es_transform(z_flat, lm_state)
+        return _unflatten_params(d_flat, base_state, param_names=param_names)
     return eps
 
 
@@ -125,12 +295,13 @@ def export_perturbed_pair(
     noise_seed: int,
     sigma: float,
     param_names: Sequence[str] = ES_HEAD_NAMES,
+    lm_state: Optional[Mapping[str, Any]] = None,
 ) -> Tuple[Path, Path]:
     """Export antithetic `(theta + sigma*rms*eps, theta - sigma*rms*eps)` `.cvfc` checkpoints."""
     out_dir.mkdir(parents=True, exist_ok=True)
     m_base = load_cvfc_binary(str(base_ckpt))
     base_sd = {k: v.detach().clone() for k, v in m_base.state_dict().items()}
-    eps = make_perturbation(base_sd, noise_seed, param_names=param_names)
+    eps = make_perturbation(base_sd, noise_seed, param_names=param_names, lm_state=lm_state)
 
     paths: List[Path] = []
     for label, sign in (("plus", +1.0), ("minus", -1.0)):
@@ -170,6 +341,8 @@ def build_es_update_checkpoints(
     out_perm: Path,
     perm_seed: int = 99991,
     param_names: Sequence[str] = ES_HEAD_NAMES,
+    lm_state: Optional[Mapping[str, Any]] = None,
+    lm_state_out: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Construct `es_real.cvfc` and `es_perm.cvfc` with IDENTICAL per-tensor RMS step norm."""
     if len(pair_noise_seeds) != len(pair_deltas) or not pair_deltas:
@@ -193,7 +366,7 @@ def build_es_update_checkpoints(
         for nseed, w in zip(pair_noise_seeds, weights):
             if abs(float(w)) < 1e-12:
                 continue
-            eps = make_perturbation(base_sd, int(nseed), param_names=param_names)
+            eps = make_perturbation(base_sd, int(nseed), param_names=param_names, lm_state=lm_state)
             for n in param_names:
                 accum[n].add_(eps[n], alpha=float(w))
 
@@ -218,6 +391,24 @@ def build_es_update_checkpoints(
 
     norms_real = _apply(w_real, out_real)
     norms_perm = _apply(w_perm, out_perm)
+    lm_meta: Dict[str, Any] = {}
+    if lm_state is not None:
+        z_list = [
+            _flatten_params(make_perturbation(base_sd, int(ns), param_names=param_names, lm_state=None), param_names=param_names)
+            for ns in pair_noise_seeds
+        ]
+        d_list = [lm_ma_es_transform(zi, lm_state) for zi in z_list]
+        next_state = lm_ma_es_update_state(lm_state, z_list, w_real, d_list=d_list)
+        if lm_state_out is not None:
+            lm_state_out.parent.mkdir(parents=True, exist_ok=True)
+            torch.save(next_state, lm_state_out)
+        lm_meta = {
+            "algo": "lm-ma-es",
+            "lm_gen_next": int(next_state["gen"]),
+            "lm_n_active": int(next_state["n_active"]),
+            "lm_sigma_next": round(float(next_state["sigma"]), 6),
+            "lm_p_sigma_ratio": next_state.get("last_p_sigma_ratio"),
+        }
     return {
         "n_pairs": len(pair_deltas),
         "delta_mean": round(float(np.mean(deltas)), 5),
@@ -227,6 +418,7 @@ def build_es_update_checkpoints(
         "step_scale": float(step_scale),
         "step_rms_real_mean": round(float(np.mean(list(norms_real.values()))), 6),
         "step_rms_perm_mean": round(float(np.mean(list(norms_perm.values()))), 6),
+        **lm_meta,
     }
 
 
@@ -458,16 +650,48 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
     pairs_dir.mkdir(parents=True, exist_ok=True)
 
     n_pairs = int(args.n_pairs)
+    algo = str(getattr(args, "algo", "crn-es") or "crn-es").strip().lower()
+    lm_state: Optional[Dict[str, Any]] = None
+    lm_state_out: Optional[Path] = None
+    if algo == "lm-ma-es":
+        lm_in = str(getattr(args, "lm_state_in", "") or "").strip()
+        if lm_in:
+            lm_state = torch.load(lm_in, map_location="cpu", weights_only=False)
+        else:
+            m_b = load_cvfc_binary(str(base_ckpt))
+            base_sd = {k: v.detach().clone() for k, v in m_b.state_dict().items()}
+            warm_dirs: List[torch.Tensor] = []
+            warm_spec = str(getattr(args, "lm_warm_pairs", "") or "").strip()
+            if warm_spec:
+                pairs_list = []
+                for item in warm_spec.split(","):
+                    if not item.strip():
+                        continue
+                    a_p, b_p = item.split(":", 1)
+                    pairs_list.append((Path(a_p.strip()), Path(b_p.strip())))
+                warm_dirs = warm_directions_from_checkpoints(pairs_list)
+            lm_state = init_lm_ma_es_state(
+                base_sd,
+                sigma=float(args.sigma),
+                memory=int(getattr(args, "lm_memory", 10) or 10),
+                warm_directions=warm_dirs,
+            )
+        lm_out_arg = str(getattr(args, "lm_state_out", "") or "").strip()
+        lm_state_out = Path(lm_out_arg).resolve() if lm_out_arg else (out_dir / "lm_ma_es_state.pt")
+        eff_sigma = float(lm_state["sigma"]) if getattr(args, "lm_use_csa_sigma", False) else float(args.sigma)
+    else:
+        eff_sigma = float(args.sigma)
+
     print(
-        f"[crn-es] Exporting {n_pairs} antithetic pairs (sigma={args.sigma}, "
-        f"noise_seed_base={args.noise_seed_base}) from {base_ckpt}...",
+        f"[{algo}] Exporting {n_pairs} antithetic pairs (sigma={eff_sigma}, "
+        f"noise_seed_base={args.noise_seed_base}, lm_active={lm_state['n_active'] if lm_state else 0}) from {base_ckpt}...",
         flush=True,
     )
     pair_specs: List[Tuple[int, int, Path, Path]] = []
     for k in range(n_pairs):
         nseed = int(args.noise_seed_base) + k
         p_plus, p_minus = export_perturbed_pair(
-            base_ckpt, pairs_dir, k, nseed, sigma=float(args.sigma)
+            base_ckpt, pairs_dir, k, nseed, sigma=eff_sigma, lm_state=lm_state
         )
         pair_specs.append((k, nseed, p_plus, p_minus))
 
@@ -611,6 +835,8 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
         out_real=out_real,
         out_perm=out_perm,
         perm_seed=int(args.noise_seed_base) + 77777,
+        lm_state=lm_state,
+        lm_state_out=lm_state_out,
     )
 
     summary = {
@@ -663,6 +889,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--workers-per-vm", type=int, default=96)
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--tag", default="crn_es_g1")
+    ap.add_argument("--algo", default="crn-es", choices=("crn-es", "lm-ma-es"),
+                    help="Evolution strategy: isotropic crn-es or limited-memory covariance lm-ma-es")
+    ap.add_argument("--lm-state-in", default="", help="Optional prior LM-MA-ES state .pt file")
+    ap.add_argument("--lm-state-out", default="", help="Optional output LM-MA-ES state .pt path")
+    ap.add_argument("--lm-memory", type=int, default=10, help="Number of LM-MA-ES low-rank direction vectors m")
+    ap.add_argument("--lm-warm-pairs", default="", help="Comma-separated ckptA:ckptB pairs to warm-start LM-MA-ES M")
+    ap.add_argument("--lm-use-csa-sigma", action="store_true", help="Use CSA-adapted sigma from LM-MA-ES state")
     args = ap.parse_args(argv)
     run_es_generation(args)
     return 0
