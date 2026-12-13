@@ -2531,6 +2531,25 @@ def _complete_official_panel(rows: Sequence[Mapping[str, Any]]) -> bool:
     return True
 
 
+def validate_matched_panel(
+    arms: Mapping[str, Sequence[Mapping[str, Any]]], *, seeds: range, difficulty: str,
+    engine_hash: str, seat: int = 0,
+) -> None:
+    """Validate raw rows before indexing. Equal arm sizes alone cannot establish pairing."""
+    if len(arms) < 2 or not seeds or not engine_hash:
+        raise ValueError("missing contrast, openings or engine pin")
+    reference = next(iter(arms.values()))
+    for name, rows in arms.items():
+        if (not _complete_official_panel(rows)
+                or sorted(r["seed"] for r in rows) != list(seeds)
+                or any(r["difficulty"] != difficulty or r["seat"] != seat
+                       or r["engine_hash"] != engine_hash or r.get("rc") != 0
+                       or r.get("cp_leak") != 0 or type(r.get("cap_lost")) is not bool
+                       or r.get("engine_env") != reference[0].get("engine_env") for r in rows)
+                or len(_pair_rows_by_key(rows, reference)) != len(seeds)):
+            raise ValueError(f"{name}: incomplete, invalid or unmatched official panel")
+
+
 def _pair_rows_by_key(
     challenger_rows: Sequence[Mapping[str, Any]],
     champion_rows: Sequence[Mapping[str, Any]],

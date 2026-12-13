@@ -301,3 +301,121 @@ int main() {
         hidden, visible = out[:3], out[3:]
         assert visible == ["0.0/3", "1.0/0", "1.8/0"]
         assert len(set(hidden)) == 1, (folder, hidden)
+
+
+def test_move_audit_accepts_partial_progress_and_queued_orders_only(tmp_path):
+    for root in (ROOT.parent / "policy", ROOT / "wave13-path2-arch-v15"):
+        units = (root / "CivFullControlUnits.h").read_text()
+        move = units.split("case ACT_MOVE:")[1].split("case ACT_AIR_REBASE:")[0]
+        audit = units.split("case ACT_AIR_REBASE:")[1].split("audit.RecordOrderExecution(")[1].split(";")[0]
+        code = """
+#include <cstdio>
+struct CvTypes { static int getMISSION_MOVE_TO() {return 1;} };
+struct Unit {
+    int mode, x=53, moves=2, queue=0;
+    void PushMission(int,int,int,int) {
+        if (mode==1) ++x;
+        if (mode==2) --moves;
+        if (mode==3) ++queue;
+    }
+    int getX() const {return x;}
+    int getY() const {return 29;}
+    int getMoves() const {return moves;}
+    int GetLengthMissionQueue() const {return queue;}
+};
+using CvUnit = Unit;
+struct Player { Unit u; Unit* getUnit(int) {return &u;} };
+struct Audit { void RecordOrderExecution(int,int,int,bool ok,int) {std::printf("%d",ok);} };
+int main() {
+    for(int i=0; i<4; ++i) {
+        Player kPlayer; Audit audit;
+        Unit* pUnit=&kPlayer.u;
+        pUnit->mode=i;
+        int prevX=53, prevY=29, prevMoves=2, uid=0, ePlayer=0, SUB_UNIT_ORDER=0, iTurn=1;
+        struct {int x,y,tag;} chosen={55,29,0};
+        bool ok=true;
+        do { """ + move + """ } while(false);
+        audit.RecordOrderExecution(""" + audit + """;
+    }
+}
+"""
+        exe = tmp_path / "move"
+        subprocess.run(["c++", "-std=c++11", "-x", "c++", "-", "-o", exe],
+                       input=code, text=True, check=True)
+        assert subprocess.check_output([exe], text=True) == "0111"
+
+
+def test_worker_remote_slots_count_distinct_executable_moves(tmp_path):
+    for root in (ROOT.parent / "policy", ROOT / "wave13-path2-arch-v15"):
+        units = (root / "CivFullControlUnits.h").read_text()
+        loop = units.split("std::sort(remoteTargets.begin()", 1)[1].split("});", 1)[1]
+        loop = loop.split("Candidate cRemote =", 1)[0]
+        code = """
+#include <vector>
+#include <cstdio>
+#include <algorithm>
+struct Plot { int x; int getX() const{return x;} int getY() const{return 2;} };
+struct Candidate {int id,x,y;};
+struct RemoteCityTarget { Plot* plot; };
+int main() {
+    enum {WRK_MOVE_WORK=1};
+    std::vector<Candidate> cands{{1,1,2},{2,2,2}};
+    Plot a{1},b{2},c{3},d{4};
+    std::vector<RemoteCityTarget> remoteTargets{{&a},{&b},{&b},{&c},{&d}};
+    """ + loop + """
+        cands.push_back({1,rt.plot->getX(),rt.plot->getY()});
+    }
+    for (auto c : cands) if(c.id==1) std::printf("%d", c.x);
+}
+"""
+        exe = tmp_path / "worker"
+        subprocess.run(["c++", "-std=c++11", "-x", "c++", "-", "-o", exe],
+                       input=code, text=True, check=True)
+        assert subprocess.check_output([exe], text=True) == "123"
+
+
+def test_scripted_decision_preserves_later_temperature_zero_tie(tmp_path):
+    # Opening 1005109, forced the original T246 choice at index 7135.
+    # At index 7259 the last two T252 research logits were bit-identical.
+    for root in (ROOT.parent / "policy", ROOT / "wave13-path2-arch-v15"):
+        core = (root / "CivFullControlCore.h").read_text()
+        splitmix = core[core.index("inline uint64_t SplitMix64("):].split("\n}", 1)[0] + "\n}"
+        seq = core[core.index("const uint64_t stepSeq = ++m_rngCounter;"):].split("float maxScore", 1)[0]
+        tie = core[core.index("float bestVal = scores[0];"):].split("\n        }", 1)[0]
+        matched = core.split("if (matchedCandIdx >= 0) {", 1)[1].split("if (recordAuditBC", 1)[0]
+        impl = core.split("class DefaultBootstrapBrain :", 1)[1]
+        hook = impl[impl.index("virtual void AdvanceReplayStep()"):].split("\n    }", 1)[0] + "\n    }"
+        code = """
+#include <cstdint>
+#include <cmath>
+#include <cstdio>
+#include <mutex>
+namespace detail { """ + splitmix + """ }
+struct Config { uint64_t seed=0x5EEDFC01ULL; };
+Config GetConfig() {return Config();}
+struct Brain {
+    std::mutex m_mtx;
+    uint64_t m_rngCounter=7135;
+    """ + hook + """
+    int select() {
+        struct { int turn,seat,sub,actor_id; } ctx={252,0,0,0};
+        const float scores[]={-0.74f,-0.74f,-0.52928f,-0.52928f};
+        int n=4,bestIdx=0;
+        """ + seq + tie + """
+        return bestIdx;
+    }
+};
+int main() {
+    Brain a, b;
+    Brain* fallback=&b;
+    ++a.m_rngCounter;
+    """ + matched + """
+    a.m_rngCounter+=123;
+    b.m_rngCounter+=123;
+    std::printf("%d %d",a.select(),b.select());
+}
+"""
+        exe = tmp_path / "tie"
+        subprocess.run(["c++", "-std=c++11", "-x", "c++", "-", "-o", exe],
+                       input=code, text=True, check=True)
+        assert subprocess.check_output([exe], text=True) == "2 2"

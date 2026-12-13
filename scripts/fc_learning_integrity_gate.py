@@ -2187,6 +2187,38 @@ def check_credit_boundaries() -> Dict[str, Any]:
     return {"ok": not reasons, "reasons": reasons, "metrics": {"ppo_grad": x.grad.tolist()}}
 
 
+def check_es_receipts() -> Dict[str, Any]:
+    import fc_es_policy_opt as es
+
+    row = dict(seed=1, arm="challenger", rc=0, cp_leak=0, unhandled=0, summary_valid=True,
+               official_ended=True, missing_audit=False, neural_ownership_pct=100,
+               official_win=False, cap_lost=False)
+    other = dict(row, arm="champion", cap_lost=True, cap_loss_turn=100)
+    errors = []
+    if es.summarize_antithetic_pair([row, other])["n_paired"] != 1:
+        errors.append("clean pair rejected")
+    for field, value in (("summary_valid", False), ("official_ended", False),
+                         ("missing_audit", True), ("neural_ownership_pct", 99)):
+        result = es.summarize_antithetic_pair([dict(row, **{field: value}), other])
+        if result["n_paired"] or result["bad_rows"] != 1 or result["delta_fitness_mean"]:
+            errors.append(f"invalid ES fitness accepted for {field}")
+    receipt = dict(row, **dict.fromkeys(fc_eval._PAIR_CONTEXT, "pinned"),
+                   seat=0, difficulty="king", non_time_win=False)
+    for seed in (1, 2):
+        try:
+            fc_eval.validate_matched_panel(
+                {"parent": [receipt], "variant": [dict(receipt, seed=seed)]},
+                seeds=range(1, 2), difficulty="king", engine_hash="pinned",
+            )
+        except ValueError:
+            if seed == 1:
+                errors.append("clean paired panel rejected")
+        else:
+            if seed != 1:
+                errors.append("mismatched openings accepted")
+    return {"ok": not errors, "reasons": errors}
+
+
 def run_gate(
     *,
     engine_profile: str = "v26_space_conv_r6",
@@ -2196,6 +2228,7 @@ def run_gate(
     """Execute all Learning Integrity & Mutation Gate checks and return structured report."""
     t0 = time.monotonic()
     checks: Dict[str, Dict[str, Any]] = {
+        "es_receipts": check_es_receipts(),
         "credit_boundaries": check_credit_boundaries(),
         "online_partitions": check_online_partitions(),
         "highbatch_control": check_highbatch_control(),

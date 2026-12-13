@@ -3716,8 +3716,17 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                               return a.urgencyScore > b.urgencyScore;
                           });
 
-                for (size_t i = 0; i < remoteTargets.size() && i < 2; ++i) {
+                size_t remoteMoves = 0;
+                for (size_t i = 0; i < remoteTargets.size() && remoteMoves < 2; ++i) {
                     const RemoteCityTarget& rt = remoteTargets[i];
+                    // Both generators execute SafeStepToward. The build is chosen on arrival.
+                    if (std::any_of(cands.begin(), cands.end(), [&rt](const Candidate& c) {
+                            return c.id == static_cast<int>(WRK_MOVE_WORK) &&
+                                   c.x == rt.plot->getX() && c.y == rt.plot->getY();
+                        })) {
+                        continue;
+                    }
+                    ++remoteMoves;
                     Candidate cRemote = MakeCandidate(static_cast<int>(WRK_MOVE_WORK),
                                                       static_cast<int>(rt.bestBuild),
                                                       rt.plot->getX(), rt.plot->getY(),
@@ -6190,7 +6199,16 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                 case ACT_MOVE:
                     // Human UI flag (0): strictly FoW-safe (never sets MOVEFLAG_PRETEND_ALL_REVEALED)
                     // and allows Scouts/Cavalry/Ships to explore & cross non-visible revealed hexes!
-                    pUnit->PushMission(CvTypes::getMISSION_MOVE_TO(), chosen.x, chosen.y, 0);
+                    {
+                        const int queued = pUnit->GetLengthMissionQueue();
+                        pUnit->PushMission(CvTypes::getMISSION_MOVE_TO(), chosen.x, chosen.y, 0);
+                        // Audit before the loop guard can consume remaining moves.
+                        // Partial progress and pending orders need not reach the target this turn.
+                        CvUnit* after = kPlayer.getUnit(uid);
+                        ok = after == NULL || after->getMoves() < prevMoves ||
+                             after->getX() != prevX || after->getY() != prevY ||
+                             after->GetLengthMissionQueue() > queued;
+                    }
                     break;
                 case ACT_AIR_REBASE:
                     pUnit->PushMission(CvTypes::getMISSION_REBASE(), chosen.x, chosen.y, 0);

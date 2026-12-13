@@ -2,7 +2,6 @@
 
 > **Compact, living distillation of scientific judgment — NOT a chronological log.**
 > Keep under ~120 lines. Every principle carries **Evidence, Confidence, Applicability Conditions, and When to Reconsider** so experience sharpens judgment without turning into dogma. Original evidence stays in [`docs/LAB_BOOK.md`](LAB_BOOK.md) and `runs/scientific_registry.db`.
-
 ---
 
 ## 1. Causal World Model — Why Our Civ V AI Currently Wins or Loses
@@ -118,3 +117,4 @@ Measured across `960001..960072` (72 fresh King seeds) and paired diagnostics (`
 - Check that both students retained a learned update before interpreting causal controls. In 0113 three successful exports matched the parent after rollback. A random frozen risk head reached 0.848 AUROC. Require provenance and independent intervention tests. In 0119 observational ranking beat shuffle overall but early ordering was inconclusive. Revisit action ranking only with matched continuations from the same legal decision.
 - **Test what a certificate can miss.** The G8 search-free elite won 565/1,800 historical King games, but an unrevealed water mutation changed a decision despite six passed probes and zero ownership leaks. Confidence is high in that counterexample and unknown in the size or sign of any win bias. Require topology tests with a frontier site actually present. Re-estimate both benchmarks on the same corrected binary. Compare selection, averaged weights and action ensembles using disjoint confirmation openings. Reconsider scaling only after reproducible gains over the corrected incumbent.
 - **Compare like difficulties, then match opponents and openings.** A King write-up without a difficulty label supplied a spurious −14.48 pp predecessor for a first Deity receipt. High confidence from fleet replay. Even within a difficulty, adjacent control and candidate receipts can reverse the sign. Count scientific tests by frozen contrast. Revisit trends when paired replications accumulate.
+- **Count executable alternatives and verify the denominator on the current policy.** In 498 worker menus, 137 repeated a destination. The proposed T20–35 first-Settler branch had no eligible decline in six corrected G8 traces. Confidence is high in those counts and low in their population impact. Revisit on independent trajectories. Freeze ties before observing validation outcomes, and require the exact opening set before estimating lift.

@@ -88,6 +88,8 @@ def test_summarize_antithetic_pair_filters_bad_and_pairs_exact():
         {"arm": "challenger", "seed": 2, "rc": 0, "cp_leak": 0, "unhandled": 0, "official_win": False, "cap_lost": False},
         {"arm": "champion", "seed": 2, "rc": 1, "cp_leak": 0, "unhandled": 0, "official_win": False, "cap_lost": True},
     ]
+    for row in rows:
+        row.update(summary_valid=True, official_ended=True, missing_audit=False, neural_ownership_pct=100)
     st = es.summarize_antithetic_pair(rows)
     assert st["n_paired"] == 1
     assert st["bad_rows"] == 1
@@ -157,3 +159,50 @@ def test_es_difficulty_defaults_to_king_and_rejects_unknown():
         es.es_difficulty(argparse.Namespace(difficulty="settler"))
     src = Path(es.__file__).read_text()
     assert '"--difficulties king"' not in src and "--difficulties {es_difficulty(args)}" in src
+
+
+def test_registered_panel_rejects_partial_or_mismatched_receipts():
+    import pytest
+    row = dict.fromkeys(es.fc_eval._PAIR_CONTEXT, "pinned")
+    row.update(seed=100, seat=0, difficulty="king", rc=0, cp_leak=0, unhandled=0,
+               official_ended=True, summary_valid=True, missing_audit=False, official_win=False,
+               non_time_win=False, cap_lost=True, neural_ownership_pct=100)
+    first = [row, dict(row, seed=101)]
+    def check(second):
+        es.fc_eval.validate_matched_panel({"parent": first, "child": second},
+                                        seeds=range(100, 102), difficulty="king", engine_hash="pinned")
+    check(first[::-1])
+    for changes in (dict(seed=102), dict(seed=101), dict(map="other"), dict(seat=1),
+                    dict(major_civs="other"), dict(engine_hash="other"), dict(official_ended=False),
+                    dict(cp_leak=1), dict(missing_audit=True), dict(engine_env={"foo": "1"})):
+        with pytest.raises(ValueError):
+            check([dict(row, **changes), first[1]])
+    with pytest.raises(ValueError):
+        check(first + [row])
+
+
+def test_selection_control_survives_certification_and_ignores_second_half(tmp_path):
+    import json
+    arms = ["elite_g8", "emp_latest", "emp_measured", "emp_top", "one_shot"]
+    fleet = [str(i) for i in range(44)]
+    jobs = es.allocate_eval_arms(arms, fleet)
+    assert set(jobs) == set(arms) and all(jobs.values())
+    assert sorted(sum(jobs.values(), [])) == sorted(fleet)
+    (tmp_path / "es_gen_summary.json").write_text(json.dumps(dict(
+        pairs=[dict(pair_idx=0)], seeds_per_pair=6, seed_start=100, pair_seed_stride=6)))
+    (tmp_path / "pairs").mkdir()
+    for label in ("plus", "minus"):
+        (tmp_path / "pairs" / f"pair_00_{label}.cvfc").touch()
+    rows = []
+    for i in range(6):
+        for arm in ("challenger", "champion"):
+            win = i >= 3 and arm == "champion"
+            row = dict.fromkeys(es.fc_eval._PAIR_CONTEXT, "pinned")
+            row.update(seed=100+i, map=("Pangaea", "Continents", "Archipelago")[i % 3],
+                       arm=arm, seat=0, difficulty="king", rc=0, cp_leak=0, unhandled=0,
+                       official_ended=True, summary_valid=True, missing_audit=False, official_win=win,
+                       non_time_win=win, cap_lost=False, neural_ownership_pct=100)
+            rows.append(json.dumps(row))
+    (tmp_path / "pair_00_games.jsonl").write_text("\n".join(reversed(rows)))
+    ck, info = es.select_split_winner(tmp_path, engine_hash="pinned", difficulty="king")
+    assert ck.name == "pair_00_plus.cvfc" and info["total_wins"] == 0

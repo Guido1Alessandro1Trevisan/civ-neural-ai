@@ -2264,3 +2264,19 @@ def test_gate_rejects_int8_rl_trajectory_pointer_overflow(monkeypatch):
     result = gate.check_varlen_fct1_space_signal()
     assert not result["ok"]
     assert any("L192: RL trajectory mismatch compact=True" in r for r in result["reasons"])
+
+
+def test_invalid_es_summary_cannot_earn_survival_credit(monkeypatch):
+    import fc_es_policy_opt as es
+    score = es.summarize_antithetic_pair
+
+    def ignore_invalid_summary(rows):
+        return score([dict(r, summary_valid=True) for r in rows])
+
+    monkeypatch.setattr(es, "summarize_antithetic_pair", ignore_invalid_summary)
+    assert "es_receipts" in gate.run_gate()["failed_checks"]
+
+
+def test_equal_size_is_insufficient_for_registered_panel(monkeypatch):
+    monkeypatch.setattr(fc_eval, "validate_matched_panel", lambda *args, **kwargs: None)
+    assert "es_receipts" in gate.run_gate()["failed_checks"]

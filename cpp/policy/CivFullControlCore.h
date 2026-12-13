@@ -1958,6 +1958,9 @@ class IPlayerBrain {
 public:
     virtual ~IPlayerBrain() {}
 
+    // A scripted command replaces one decision in the fallback policy's sequence.
+    virtual void AdvanceReplayStep() {}
+
     virtual int SelectCandidate(const DecisionContext& ctx,
                                 const std::vector<Candidate>& cands) = 0;
 
@@ -2156,6 +2159,11 @@ public:
 
     void SetAuditAndBCRecording(bool enabled) {
         m_recordAuditAndBC = enabled;
+    }
+
+    virtual void AdvanceReplayStep() {
+        std::lock_guard<std::mutex> lock(m_mtx);
+        ++m_rngCounter;
     }
 
     uint64_t GetRngCounter() const {
@@ -3128,6 +3136,9 @@ public:
         }
 
         if (matchedCandIdx >= 0) {
+            // Greedy ties also depend on stepSeq. Unmatched decisions advance
+            // inside SelectCandidateDetailed and must not be counted twice.
+            if (fallback != NULL) fallback->AdvanceReplayStep();
             if (recordAuditBC && ctx.seat >= 0) {
                 OwnershipAudit::Instance().RecordDecisionOffered(
                     static_cast<PlayerTypes>(ctx.seat), ctx.sub, ctx.turn);

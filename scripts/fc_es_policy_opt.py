@@ -230,15 +230,68 @@ def build_es_update_checkpoints(
     }
 
 
+def select_split_winner(generation: Path, *, engine_hash: str, difficulty: str) -> Tuple[Path, Dict[str, int]]:
+    """Rank complete directions by first-half wins only, then pair index and plus before minus."""
+    summary = json.loads((generation / "es_gen_summary.json").read_text())
+    n = summary["seeds_per_pair"]
+    maps = ("Pangaea", "Continents", "Archipelago")
+    if n <= 0 or n % (2 * len(maps)):
+        raise ValueError("need equal halves per map")
+    best = None
+    for pair in sorted(summary["pairs"], key=lambda p: p["pair_idx"]):
+        idx = pair["pair_idx"]
+        start = summary["seed_start"] + idx * summary["pair_seed_stride"]
+        path = generation / f"pair_{idx:02d}_games.jsonl"
+        rows = [json.loads(line) for line in path.read_text().splitlines()]
+        arms = {a: [r for r in rows if r["arm"] == a] for a in ("challenger", "champion")}
+        fc_eval.validate_matched_panel(arms, seeds=range(start, start + n), difficulty=difficulty,
+                                       engine_hash=engine_hash)
+        if len(rows) != 2 * n:
+            raise ValueError("unexpected training receipts")
+        for arm, label in (("challenger", "plus"), ("champion", "minus")):
+            first = second = 0
+            for name in maps:
+                block = sorted((r for r in arms[arm] if r["map"] == name), key=lambda r: r["seed"])
+                if len(block) != n // len(maps):
+                    raise ValueError("unbalanced training split")
+                half = len(block) // 2
+                first += sum(r["official_win"] for r in block[:half])
+                second += sum(r["official_win"] for r in block[half:])
+            if best is None or first > best[1]["first_half_wins"]:
+                ck = generation / "pairs" / f"pair_{idx:02d}_{label}.cvfc"
+                best = ck.resolve(), dict(first_half_wins=first, second_half_wins=second,
+                                          total_wins=first + second, n=n)
+    if best is None or not best[0].is_file():
+        raise ValueError("no intact winning checkpoint")
+    return best
+
+
+def allocate_eval_arms(arms: Sequence[str], workers: Sequence[str]) -> Dict[str, List[str]]:
+    """Stripe the health-ordered fleet across all certified arms without silently dropping controls."""
+    if (not arms or len(arms) > len(workers) or len(set(arms)) != len(arms)
+            or len(set(workers)) != len(workers)):
+        raise ValueError("need unique arms and enough distinct workers")
+    return {name: list(workers[i::len(arms)]) for i, name in enumerate(arms)}
+
+
 def summarize_antithetic_pair(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
     """Compute exact matched-seed antithetic delta `F(plus) - F(minus)` from `fishtest` rows."""
     plus_by_seed: Dict[int, Mapping[str, Any]] = {}
     minus_by_seed: Dict[int, Mapping[str, Any]] = {}
     cp_leaks = 0
     bad_rows = 0
+    seen = set()
     for r in rows:
-        cp_leaks += int(r.get("cp_leak") or 0)
-        if int(r.get("rc") or 0) != 0 or int(r.get("unhandled") or 0) > 0 or int(r.get("cp_leak") or 0) != 0:
+        cp_leaks += abs(int(r.get("cp_leak") or 0))
+        key = (r.get("arm"), r.get("seed"))
+        if key in seen:
+            raise ValueError(f"duplicate antithetic receipt {key}")
+        seen.add(key)
+        if (r.get("rc") != 0 or r.get("unhandled") != 0 or r.get("cp_leak") != 0
+                or r.get("summary_valid") is not True or r.get("official_ended") is not True
+                or r.get("missing_audit") is not False or r.get("neural_ownership_pct") != 100
+                or type(r.get("official_win")) is not bool or type(r.get("cap_lost")) is not bool
+                or r.get("arm") not in ("challenger", "champion")):
             bad_rows += 1
             continue
         arm = str(r.get("arm") or "")
@@ -514,6 +567,7 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
                 raise RuntimeError(f"CRN-ES stop failed for {failed_stops}")
 
     # Aggregate results and build es_real.cvfc + es_perm.cvfc
+    engine_hash = fc_eval.sha256_file(Path(args.binary))
     pair_summaries: List[Dict[str, Any]] = []
     valid_seeds: List[int] = []
     valid_deltas: List[float] = []
@@ -524,13 +578,21 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
         if jp is None or not jp.is_file():
             continue
         rows = [json.loads(line) for line in jp.read_text(encoding="utf-8").splitlines() if line.strip()]
+        start = pair_seed_start(args, k)
+        fc_eval.validate_matched_panel(
+            {a: [r for r in rows if r.get("arm") == a] for a in ("challenger", "champion")},
+            seeds=range(start, start + args.seeds_per_pair), difficulty=es_difficulty(args),
+            engine_hash=engine_hash,
+        )
         st = summarize_antithetic_pair(rows)
+        if st["bad_rows"] or st["n_paired"] != args.seeds_per_pair:
+            raise RuntimeError(f"invalid antithetic pair {k}")
         st["pair_idx"] = k
         st["noise_seed"] = nseed
         pair_summaries.append(st)
         total_cp_leaks += int(st["cp_leaks"])
         total_win_disc += int(st["win_discordant"])
-        if st["cp_leaks"] == 0 and st["n_paired"] >= max(6, int(args.seeds_per_pair) // 2):
+        if st["cp_leaks"] == 0:
             valid_seeds.append(nseed)
             valid_deltas.append(float(st["delta_fitness_mean"]))
 
