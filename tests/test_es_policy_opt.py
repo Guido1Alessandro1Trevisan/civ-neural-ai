@@ -662,3 +662,40 @@ def test_bug214_cumulative_perm_control_norm_matched_and_orthogonal(tmp_path):
     assert torch.allclose(ms["logit_hid.weight"], 0.5 * (mr["logit_hid.weight"] + mn["logit_hid.weight"]), atol=1e-5)
 
 
+def test_v4_deity_balanced_strict_win_dominance_nc_naval_and_happiness():
+    """v4_deity_balanced enforces strict win dominance, rewards Quick-Deity NC & Naval K/D, and deters unhappiness."""
+    worst_win = es.compute_es_fitness({
+        "official_win": True, "non_time_win": False, "end_turn": 330,
+        "cap_lost": True, "cap_loss_turn": 20, "ss_parts_added": 0, "t200_sci": 0,
+        "major_combat_kills": 0, "major_combat_losses": 50, "units_lost_embarked": 20,
+        "units_killed_naval": 0, "units_lost_naval": 20,
+        "bankrupt_turns": 20, "unhappy_turns": 20,
+    }, fitness_mode="v4_deity_balanced")
+    best_non_win = es.compute_es_fitness({
+        "official_win": False, "non_time_win": False, "end_turn": 330,
+        "cap_lost": False, "apollo_done_turn": 190, "ss_parts_added": 6, "t200_sci": 900,
+        "snapshots": {"t100": {"sci": 160}, "t150": {"sci": 400}},
+        "nc_turn": 60, "edu_turn": 78, "plastics_turn": 145,
+        "major_combat_kills": 100, "major_combat_losses": 0, "units_lost_embarked": 0,
+        "units_killed_naval": 40, "units_lost_naval": 0,
+        "bankrupt_turns": 0, "unhappy_turns": 0,
+    }, fitness_mode="v4_deity_balanced")
+    assert worst_win > best_non_win + 3.0
+
+    base = {
+        "official_win": False, "cap_lost": False, "end_turn": 260,
+        "t200_sci": 450, "major_combat_kills": 20, "major_combat_losses": 20,
+        "units_killed_naval": 4, "units_lost_naval": 8,
+        "bankrupt_turns": 10, "unhappy_turns": 45, "nc_turn": 105, "edu_turn": 109, "plastics_turn": 182,
+        "units_lost_embarked": 4, "snapshots": {"t100": {"sci": 60}, "t150": {"sci": 200}},
+    }
+    fast_nc = dict(base, nc_turn=68)
+    good_naval = dict(base, units_killed_naval=12, units_lost_naval=3)
+    happy_emp = dict(base, unhappy_turns=10)
+    f_base = es.compute_es_fitness(base, fitness_mode="v4_deity_balanced")
+    assert es.compute_es_fitness(fast_nc, fitness_mode="v4_deity_balanced") > f_base + 0.35
+    assert es.compute_es_fitness(good_naval, fitness_mode="v4_deity_balanced") > f_base + 0.25
+    assert es.compute_es_fitness(happy_emp, fitness_mode="v4_deity_balanced") > f_base + 0.06
+
+
+
