@@ -2968,11 +2968,19 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "CIV5_FC_PATH2_DIPLO",
             "CIV5_FC_PATH2_GENOME",
             "CIV5_FC_PATH2_WAR_PORTFOLIO",
+            "CIV5_FC_ENSEMBLE_MODE",
         ):
             _ev = os.environ.get(_ek, "")
             if _ev != "":
                 env[_ek] = _ev
                 engine_env_applied[_ek] = _ev
+        _ens_raw = str(os.environ.get("CIV5_FC_ENSEMBLE_WEIGHTS", "") or "").strip()
+        if _ens_raw:
+            _ens_paths = [Path(tok).resolve() for tok in _ens_raw.split(":") if tok.strip()]
+            env["CIV5_FC_ENSEMBLE_WEIGHTS"] = ":".join(str(p) for p in _ens_paths)
+            engine_env_applied["CIV5_FC_ENSEMBLE_SHA256"] = ",".join(
+                sha256_file(p)[:16] for p in _ens_paths
+            )
         if os.path.exists("/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"):
             env["LD_PRELOAD"] = "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"
             env["MIMALLOC_ALLOW_LARGE_OS_PAGES"] = "1"
