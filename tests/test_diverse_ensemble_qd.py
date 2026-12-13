@@ -544,3 +544,79 @@ def test_behavioral_complementarity_error_jaccard_soft_cos_and_moe_routing() -> 
     moe_dom = qd.score_behavioral_moe_routing(dom_rows)
     assert moe_dom["recommended_strategy"] == "uniform_ensemble_or_single"
     assert moe_dom["map_routing"]["beats_best_single"] is False
+
+
+def test_bug241_screen_checkpoints_on_shards_uses_chosen_idx(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Bug #241 regression: production `.npz` shards store chosen actions under `chosen_idx`
+    (not `action_idx`). `screen_checkpoints_on_shards` must accept `chosen_idx` without KeyError.
+    """
+    import fc_distill_ensemble as distill_ens
+
+    n = 8
+    shard_path = tmp_path / "shard_00.npz"
+    cand_mask = np.zeros((n, 4), dtype=bool)
+    cand_mask[:, :3] = True
+    np.savez(
+        shard_path,
+        world_feat=np.zeros((n, 4, 8), dtype=np.float32),
+        world_type=np.zeros((n, 4), dtype=np.int32),
+        world_mask=np.ones((n, 4), dtype=bool),
+        world_hex_qr=np.zeros((n, 4, 2), dtype=np.int16),
+        world_rel_packed=np.zeros((n, 4), dtype=np.uint8),
+        world_len=np.full(n, 4, dtype=np.int32),
+        mem_prev=np.zeros((n, 16), dtype=np.float32),
+        act_feat=np.zeros((n, 8), dtype=np.float32),
+        act_qr=np.zeros((n, 2), dtype=np.int16),
+        sub_id=np.array([1, 8, 1, 8, 1, 8, 1, 8], dtype=np.int32),
+        cand_feat=np.zeros((n, 4, 8), dtype=np.float32),
+        cand_verb=np.zeros((n, 4), dtype=np.int32),
+        cand_ptr=np.zeros((n, 4), dtype=np.int16),
+        cand_rel_qr=np.zeros((n, 4, 2), dtype=np.int16),
+        cand_mask=cand_mask,
+        chosen_idx=np.array([0, 1, 0, 1, 1, 0, 1, 0], dtype=np.int64),
+        source_seed=np.array([101, 101, 101, 101, 102, 102, 102, 102], dtype=np.int64),
+        official_outcome=np.array([1, 1, 0, 0, 1, 1, 0, 0], dtype=np.int8),
+        episode_id=np.array([1, 1, 2, 2, 3, 3, 4, 4], dtype=np.int64),
+        turn=np.array([40, 120, 40, 120, 50, 130, 50, 130], dtype=np.int32),
+        diff_id=np.full(n, 5, dtype=np.int32),
+        map_w=np.full(n, 66, dtype=np.int32),
+    )
+
+    class _DummyModel(torch.nn.Module):
+        def __init__(self, bias: float) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.tensor([bias], dtype=torch.float32))
+
+    ckpt_a = tmp_path / "a.cvfc"
+    ckpt_b = tmp_path / "b.cvfc"
+    ckpt_a.write_bytes(b"a")
+    ckpt_b.write_bytes(b"b")
+
+    monkeypatch.setattr(qd, "load_cvfc_binary", lambda p: _DummyModel(1.0 if p.endswith("a.cvfc") else -1.0))
+
+    def _fake_fwd(model, batch, idx, *, device, use_bf16):
+        k = int(batch["cand_mask"].shape[1])
+        b = len(idx)
+        lg = torch.zeros((b, k), dtype=torch.float32)
+        lg[:, 0] = float(model.w.item())
+        lg[:, 1] = -float(model.w.item())
+        cm = torch.from_numpy(batch["cand_mask"][idx])
+        return lg, cm
+
+    monkeypatch.setattr(distill_ens, "_forward_logits_batch", _fake_fwd)
+
+    rep = qd.screen_checkpoints_on_shards(
+        {"a": ckpt_a, "b": ckpt_b},
+        [shard_path],
+        primary_name="a",
+        mode="prob",
+        min_k=2,
+        max_k=2,
+        max_rows_per_shard=4,
+        batch_size=4,
+        device=torch.device("cpu"),
+    )
+    assert rep["n_screened_rows"] == 4
+    assert len(rep["ranked_subsets"]) == 1
+    assert set(rep["ranked_subsets"][0]["members"]) == {"a", "b"}
+

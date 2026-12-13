@@ -1692,7 +1692,17 @@ def screen_checkpoints_on_shards(
 
     # Load and concatenate held-out FoW shard slices
     chunks: List[Dict[str, np.ndarray]] = []
-    extra_keys = ("action_idx", "source_seed", "official_outcome", "episode_id", "turn", "diff_id")
+    extra_keys = (
+        "chosen_idx",
+        "action_idx",
+        "source_seed",
+        "official_outcome",
+        "episode_id",
+        "turn",
+        "diff_id",
+        "world_len",
+        "map_w",
+    )
     for sp in shard_paths:
         sl = distill_ens.load_non_singleton_rows_from_shard(sp, max_rows=max_rows_per_shard)
         if not sl:
@@ -1774,10 +1784,17 @@ def screen_checkpoints_on_shards(
         )
         critic_adv = raw_adv
 
+    if "chosen_idx" in batch:
+        action_idx_arr = batch["chosen_idx"]
+    elif "action_idx" in batch:
+        action_idx_arr = batch["action_idx"]
+    else:
+        raise KeyError("Shard batch missing both 'chosen_idx' and 'action_idx'")
+
     report = rank_ensemble_subsets_from_logits(
         member_logits,
         cand_mask_t,
-        batch["action_idx"],
+        action_idx_arr,
         batch["source_seed"],
         batch["official_outcome"],
         primary_name=primary_name,
