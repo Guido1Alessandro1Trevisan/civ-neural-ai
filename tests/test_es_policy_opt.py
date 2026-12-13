@@ -698,4 +698,45 @@ def test_v4_deity_balanced_strict_win_dominance_nc_naval_and_happiness():
     assert es.compute_es_fitness(happy_emp, fitness_mode="v4_deity_balanced") > f_base + 0.06
 
 
+def test_small_tensor_mult_dampens_1d_biases_and_preserves_2d_weights(tmp_path):
+    """small_tensor_mult < 1.0 eliminates 3.5x RMS amplification on tiny 1D biases while keeping 2D weights unchanged."""
+    from civ_ai.civ5.models.pure_civformer import PureCivFormer, export_cvfc_binary, load_cvfc_binary
+
+    m = PureCivFormer()
+    with torch.no_grad():
+        m.act_fc1.bias.fill_(0.014)
+        m.domain_temp_scale.fill_(1.20)
+    base = tmp_path / "base.cvfc"
+    export_cvfc_binary(m, str(base))
+    p_names, _ = es.resolve_es_param_groups("bridge", state_dict=m.state_dict())
+
+    out_legacy_r, out_legacy_p = tmp_path / "leg_r.cvfc", tmp_path / "leg_p.cvfc"
+    out_damp_r, out_damp_p = tmp_path / "damp_r.cvfc", tmp_path / "damp_p.cvfc"
+    seeds = [101, 102, 103, 104]
+    deltas = [1.0, -0.5, 0.8, -1.3]
+    es.build_es_update_checkpoints(
+        base, seeds, deltas, step_scale=0.07, out_real=out_legacy_r, out_perm=out_legacy_p,
+        param_names=p_names, small_tensor_mult=1.0,
+    )
+    es.build_es_update_checkpoints(
+        base, seeds, deltas, step_scale=0.07, out_real=out_damp_r, out_perm=out_damp_p,
+        param_names=p_names, small_tensor_mult=0.35,
+    )
+    sb = load_cvfc_binary(str(base)).state_dict()
+    sl = load_cvfc_binary(str(out_legacy_r)).state_dict()
+    sd = load_cvfc_binary(str(out_damp_r)).state_dict()
+
+    # 2D matrix unchanged
+    assert torch.allclose(sl["logit_hid.weight"], sd["logit_hid.weight"], atol=1e-6)
+    # Tiny bias (rms=0.014 < 0.05) gets ~10x smaller step (floor 0.05->0.014 * 0.35)
+    dl_bias = float((sl["act_fc1.bias"] - sb["act_fc1.bias"]).pow(2).mean().sqrt())
+    dd_bias = float((sd["act_fc1.bias"] - sb["act_fc1.bias"]).pow(2).mean().sqrt())
+    assert abs(dl_bias - 0.07 * 0.05) < 1e-4
+    assert abs(dd_bias - 0.07 * 0.35 * 0.014) < 1e-4
+    # 15-param domain_temp_scale damped by exact 0.35x
+    dl_temp = float((sl["domain_temp_scale"] - sb["domain_temp_scale"]).pow(2).mean().sqrt())
+    dd_temp = float((sd["domain_temp_scale"] - sb["domain_temp_scale"]).pow(2).mean().sqrt())
+    assert abs(dd_temp / dl_temp - 0.35) < 1e-3
+
+
 

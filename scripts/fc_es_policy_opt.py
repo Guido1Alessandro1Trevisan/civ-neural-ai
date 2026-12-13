@@ -328,8 +328,32 @@ def compute_es_fitness(row: Mapping[str, Any], fitness_mode: str = "v1") -> floa
     return float(win_term + surv_term + prog_term)
 
 
-def _tensor_rms(t: torch.Tensor) -> float:
-    return max(float(t.detach().float().pow(2).mean().sqrt().item()), 0.05)
+def _tensor_rms(t: torch.Tensor, floor: float = 0.05) -> float:
+    return max(float(t.detach().float().pow(2).mean().sqrt().item()), float(floor))
+
+
+def _param_scale_rms(
+    name: str,
+    t: torch.Tensor,
+    *,
+    lora_set: Set[str],
+    trunk_sigma_mult: float = 0.35,
+    small_tensor_mult: float = 1.0,
+) -> float:
+    """Effective per-tensor RMS scale for ES perturbations & steps.
+
+    When `small_tensor_mult < 1.0`, dampens 1D/small tensors (`ndim <= 1` or `numel <= 256`
+    or `.bias`, such as `act_fc*.bias`, `mem_to_tok.bias`, `domain_temp_scale`, `hex_bias_rel`,
+    and RMSNorm gains) and lowers the RMS floor from `0.05` to `0.01` so zero-centered small
+    biases do not suffer 3.5x relative RMS amplification under per-tensor equalization.
+    Default `small_tensor_mult == 1.0` preserves bit-identical legacy scaling.
+    """
+    if name in lora_set:
+        return float(trunk_sigma_mult) * _tensor_rms(t)
+    sm = float(small_tensor_mult)
+    if sm < 1.0 and (t.ndim <= 1 or int(t.numel()) <= 256 or name.endswith(".bias")):
+        return sm * _tensor_rms(t, floor=0.01)
+    return _tensor_rms(t)
 
 
 def _flatten_params(
@@ -552,6 +576,7 @@ def export_perturbed_pair(
     lora_names: Sequence[str] = (),
     lora_rank: int = 4,
     trunk_sigma_mult: float = 0.35,
+    small_tensor_mult: float = 1.0,
     base_sd: Optional[Mapping[str, torch.Tensor]] = None,
     model: Optional[Any] = None,
 ) -> Tuple[Path, Path]:
@@ -588,8 +613,10 @@ def export_perturbed_pair(
             with torch.no_grad():
                 for n, e in eps.items():
                     p = param_map[n]
-                    mult = float(trunk_sigma_mult) if n in lora_set else 1.0
-                    scale = float(sigma) * mult * _tensor_rms(base_sd[n])
+                    scale = float(sigma) * _param_scale_rms(
+                        n, base_sd[n], lora_set=lora_set,
+                        trunk_sigma_mult=trunk_sigma_mult, small_tensor_mult=small_tensor_mult,
+                    )
                     p.copy_(base_sd[n] + sign * scale * e.to(dtype=p.dtype))
             out_p = out_dir / f"pair_{pair_idx:02d}_{label}.cvfc"
             export_cvfc_binary(reused_model, str(out_p))
@@ -631,6 +658,7 @@ def build_es_update_checkpoints(
     lora_names: Sequence[str] = (),
     lora_rank: int = 4,
     trunk_sigma_mult: float = 0.35,
+    small_tensor_mult: float = 1.0,
 ) -> Dict[str, Any]:
     """Construct `es_real.cvfc` and `es_perm.cvfc` with IDENTICAL per-tensor RMS step norm."""
     if len(pair_noise_seeds) != len(pair_deltas) or not pair_deltas:
@@ -676,8 +704,10 @@ def build_es_update_checkpoints(
                 g_t = accum[n]
                 g_rms = float(g_t.pow(2).mean().sqrt().item())
                 if g_rms > 1e-12:
-                    mult = float(trunk_sigma_mult) if n in lora_set else 1.0
-                    target_rms = float(step_scale) * mult * _tensor_rms(base_sd[n])
+                    target_rms = float(step_scale) * _param_scale_rms(
+                        n, base_sd[n], lora_set=lora_set,
+                        trunk_sigma_mult=trunk_sigma_mult, small_tensor_mult=small_tensor_mult,
+                    )
                     delta_t = g_t * (target_rms / g_rms)
                     p.copy_(base_sd[n] + delta_t.to(dtype=p.dtype))
                     step_norms[n] = float(delta_t.pow(2).mean().sqrt().item())
@@ -1188,6 +1218,7 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
     param_names, lora_names = resolve_es_param_groups(param_scope, state_dict=_base_sd_for_scope)
     lora_rank = int(getattr(args, "lora_rank", 4) or 4)
     trunk_sigma_mult = float(getattr(args, "trunk_sigma_mult", 0.35) or 0.35)
+    small_tensor_mult = float(getattr(args, "small_tensor_mult", 1.0) or 1.0)
     fitness_mode = str(getattr(args, "fitness_mode", "v1") or "v1").strip().lower()
     if fitness_mode not in ES_FITNESS_MODES:
         raise ValueError(f"unsupported ES fitness_mode: {fitness_mode!r}")
@@ -1250,6 +1281,8 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
             provenance["trunk_sigma_mult"] = trunk_sigma_mult
     if fitness_mode != "v1":
         provenance["fitness_mode"] = fitness_mode
+    if small_tensor_mult != 1.0:
+        provenance["small_tensor_mult"] = small_tensor_mult
     if lm_state is not None:
         provenance["lm"] = dict(memory=getattr(args, "lm_memory", 10),
                                 state=fc_eval.sha256_file(Path(lm_in)) if lm_in else None,
@@ -1293,6 +1326,7 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
                     base_ckpt, pairs_dir, k, nseed, sigma=eff_sigma,
                     param_names=param_names, lm_state=lm_state,
                     lora_names=lora_names, lora_rank=lora_rank, trunk_sigma_mult=trunk_sigma_mult,
+                    small_tensor_mult=small_tensor_mult,
                     base_sd=shared_base_sd, model=mdl,
                 )
             else:
@@ -1300,6 +1334,7 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
                     base_ckpt, pairs_dir, k, nseed, sigma=eff_sigma,
                     param_names=param_names, lm_state=lm_state,
                     lora_names=lora_names, lora_rank=lora_rank, trunk_sigma_mult=trunk_sigma_mult,
+                    small_tensor_mult=small_tensor_mult,
                 )
             hashes = [fc_eval.sha256_file(p_plus), fc_eval.sha256_file(p_minus)]
             return (k, nseed, p_plus, p_minus, hashes)
@@ -1590,6 +1625,7 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
         lora_names=lora_names,
         lora_rank=lora_rank,
         trunk_sigma_mult=trunk_sigma_mult,
+        small_tensor_mult=small_tensor_mult,
     )
 
     summary = {
@@ -1669,6 +1705,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="Low-rank EGGROLL perturbation rank r for trunk_lora mode (default: 4)")
     ap.add_argument("--trunk-sigma-mult", type=float, default=0.35,
                     help="Relative perturbation/step multiplier on trunk_lora matrices vs head/bridge (default: 0.35)")
+    ap.add_argument("--small-tensor-mult", type=float, default=1.0,
+                    help="Optional damping multiplier (<1.0, e.g. 0.35) + 0.01 RMS floor on 1D/small biases/norms/temps (default: 1.0 legacy)")
     ap.add_argument("--fitness-mode", default="v1", choices=ES_FITNESS_MODES,
                     help="ES terminal fitness mode: v1 (default) or v2_tempo (multiplicative survival*tempo for high difficulties)")
     args = ap.parse_args(argv)
