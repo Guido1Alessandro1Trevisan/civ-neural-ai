@@ -302,7 +302,14 @@ def test_generation_retries_missing_direction_and_binds_replay(tmp_path, monkeyp
                    map="Pangaea", difficulty="king", seat=0, rc=0, cp_leak=0, unhandled=0,
                    official_ended=True, missing_audit=False, neural_ownership_pct=100,
                    summary_valid=True, official_win=False, non_time_win=False, cap_lost=False)
-        p.write_text("".join(json.dumps(dict(row, arm=a)) + "\n" for a in ("champion", "challenger")))
+        p.write_text("".join(
+            json.dumps(dict(
+                row, arm=a,
+                official_win=(a == "challenger" and pair_idx % 2 == 0),
+                non_time_win=(a == "challenger" and pair_idx % 2 == 0),
+            )) + "\n"
+            for a in ("champion", "challenger")
+        ))
         return p
     monkeypatch.setattr(es, "_run_pair_on_vm", run)
     assert es.run_es_generation(args)["n_pairs_valid"] == 5
@@ -325,3 +332,167 @@ def test_generation_retries_missing_direction_and_binds_replay(tmp_path, monkeyp
         es.run_es_generation(args)
     assert len(attempts) == 2
     assert not (args.out_dir / "es_gen_summary.json").exists()
+
+
+def test_export_perturbed_pair_reused_model_is_bit_identical_and_restores_weights(tmp_path: Path):
+    m = PureCivFormer()
+    base = tmp_path / "base.cvfc"
+    export_cvfc_binary(m, str(base))
+
+    # Standalone export
+    p1, m1 = es.export_perturbed_pair(base, tmp_path / "solo", 0, 777, sigma=0.22)
+
+    # Reused model export across two consecutive pairs
+    reused = load_cvfc_binary(str(base))
+    base_sd = {k: v.detach().clone() for k, v in reused.state_dict().items()}
+    p2, m2 = es.export_perturbed_pair(
+        base, tmp_path / "reused", 0, 777, sigma=0.22, base_sd=base_sd, model=reused
+    )
+    assert p1.read_bytes() == p2.read_bytes()
+    assert m1.read_bytes() == m2.read_bytes()
+    # Reused model weights restored cleanly to exact base_sd
+    for k, v in base_sd.items():
+        assert torch.equal(reused.state_dict()[k], v)
+
+
+def test_subpair_chunk_planning_and_merging_preserves_map_alignment(tmp_path: Path, monkeypatch):
+    import json
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    # Auto chunking: 48 seeds x 3 maps -> 2 chunks of 24 seeds each; 12 seeds -> 1 chunk
+    a48 = SimpleNamespace(seeds_per_pair=48, maps="Pangaea,Continents,Archipelago", pair_chunks=0, seed_start=100, pair_seed_stride=48)
+    assert es.resolve_es_pair_chunks(a48) == 2
+    a12 = SimpleNamespace(seeds_per_pair=12, maps="Pangaea,Continents,Archipelago", pair_chunks=0, seed_start=100, pair_seed_stride=12)
+    assert es.resolve_es_pair_chunks(a12) == 1
+    abad = SimpleNamespace(seeds_per_pair=10, maps="Pangaea,Continents,Archipelago", pair_chunks=2, seed_start=100, pair_seed_stride=10)
+    with pytest.raises(ValueError, match="divisible"):
+        es.resolve_es_pair_chunks(abad)
+
+    # End-to-end sub-pair merge with 2 chunks x 4 pairs across 2 heterogeneous VMs
+    base = tmp_path / "base.cvfc"
+    export_cvfc_binary(PureCivFormer(), str(base))
+    engine = tmp_path / "bin"
+    engine.write_text("bin")
+    fleet = es.fc_eval_fleet
+    vms = [("fast-128", "z1"), ("slow-60", "z2")]
+    monkeypatch.setattr(fleet, "select_and_claim_vms", lambda **kw: (vms, [], "owner"))
+    monkeypatch.setattr(fleet, "_claim_heartbeat", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(fleet, "_boot_fleet_with_backfill", lambda *a, **kw: [
+        {"name": "slow-60", "zone": "z2", "vcpus": 60, "usable": True},
+        {"name": "fast-128", "zone": "z1", "vcpus": 128, "usable": True},
+    ])
+    monkeypatch.setattr(fleet, "_cleanup_remote_run_dirs", lambda *a, **kw: None)
+    monkeypatch.setattr(fleet, "_stop_vms_checked", lambda nodes: (list(nodes), []))
+    monkeypatch.setattr(fleet, "clear_warm_vms", lambda *a, **kw: None)
+    monkeypatch.setattr(fleet, "release_vm_claims", lambda *a, **kw: None)
+
+    seen_calls = []
+    maps = ["Pangaea", "Continents", "Archipelago"]
+    eh = es.fc_eval.sha256_file(engine)
+
+    def fake_run(vm, *, pair_idx, plus_ckpt, minus_ckpt, args, out_dir, chunk_idx=0, n_chunks=1,
+                 chunk_seed_start=None, chunk_n_seeds=None, global_seed_start=None, skip_upload=False):
+        seen_calls.append((pair_idx, chunk_idx, n_chunks, chunk_seed_start, chunk_n_seeds, global_seed_start))
+        p = out_dir / f"pair_{pair_idx:02d}_c{chunk_idx}_games.jsonl"
+        lines = []
+        for s in range(chunk_seed_start, chunk_seed_start + chunk_n_seeds):
+            mname = maps[(s - global_seed_start) % len(maps)]
+            for arm in ("challenger", "champion"):
+                row = dict(
+                    seed=s, engine_hash=eh, db_hash="d", lua_hash="l",
+                    major_civs={"0": "A"}, major_leaders={"0": "a"}, seat_civ="A", seat_leader="a",
+                    map=mname, difficulty="king", seat=0, rc=0, cp_leak=0, unhandled=0,
+                    official_ended=True, missing_audit=False, neural_ownership_pct=100,
+                    summary_valid=True, official_win=(arm == "challenger" and (pair_idx % 2 == 0) and (s % 4 == 0)),
+                    non_time_win=(arm == "challenger" and (pair_idx % 2 == 0) and (s % 4 == 0)), cap_lost=False, arm=arm,
+                )
+                lines.append(json.dumps(row))
+        p.write_text("\n".join(lines) + "\n")
+        return p
+
+    monkeypatch.setattr(es, "_run_pair_on_vm", fake_run)
+    out = tmp_path / "gen_chunked"
+    args = SimpleNamespace(
+        base_checkpoint=base, out_dir=out, n_pairs=4, sigma=0.22, noise_seed_base=500,
+        tag="chunk_test", vms=2, fleet_offset=0, binary=str(engine),
+        seed_start=2000, seeds_per_pair=24, pair_seed_stride=24, pair_chunks=0,
+        maps="Pangaea,Continents,Archipelago", step_scale=0.11, keep_warm_sec=0.0,
+    )
+    summary = es.run_es_generation(args)
+    assert summary["n_pairs_valid"] == 4
+    assert len(seen_calls) == 8  # 4 pairs x 2 chunks
+    # Every chunk preserves exact global_seed_start for its pair and temp chunk files are cleaned up
+    for pair_idx, c_idx, n_c, c_start, c_n, g_start in seen_calls:
+        assert n_c == 2 and c_n == 12
+        assert g_start == 2000 + pair_idx * 24
+        assert c_start == g_start + c_idx * 12
+    assert not list(out.glob("pair_*_c*_games.jsonl"))
+    assert len(list(out.glob("pair_*_games.jsonl"))) == 4
+
+
+def test_es_keep_warm_handoff_keeps_healthy_vms_on_success_and_stops_all_on_failure(tmp_path: Path, monkeypatch):
+    import json
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    base = tmp_path / "base.cvfc"
+    export_cvfc_binary(PureCivFormer(), str(base))
+    engine = tmp_path / "bin"
+    engine.write_text("bin")
+    fleet = es.fc_eval_fleet
+    vms = [("v1", "z1"), ("v2", "z2")]
+    marked_warm, stopped = [], []
+    monkeypatch.setattr(fleet, "select_and_claim_vms", lambda **kw: (vms, [], "owner"))
+    monkeypatch.setattr(fleet, "_claim_heartbeat", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(fleet, "_boot_fleet_with_backfill", lambda *a, **kw: [
+        {"name": "v1", "zone": "z1", "ip": "1.1.1.1", "machine_type": "n2d-highcpu-128", "vcpus": 128, "usable": True},
+        {"name": "v2", "zone": "z2", "ip": "2.2.2.2", "machine_type": "n2-highcpu-96", "vcpus": 96, "usable": True},
+    ])
+    monkeypatch.setattr(fleet, "_cleanup_remote_run_dirs", lambda *a, **kw: None)
+    monkeypatch.setattr(fleet, "_stop_vms_checked", lambda nodes: (stopped.extend(nodes) or list(nodes), []))
+    monkeypatch.setattr(fleet, "mark_vms_warm", lambda pairs, **kw: marked_warm.extend(pairs))
+    monkeypatch.setattr(fleet, "clear_warm_vms", lambda *a, **kw: None)
+    monkeypatch.setattr(fleet, "release_vm_claims", lambda *a, **kw: None)
+
+    eh = es.fc_eval.sha256_file(engine)
+
+    def ok_run(vm, *, pair_idx, out_dir, **kw):
+        p = out_dir / f"pair_{pair_idx:02d}_games.jsonl"
+        row = dict(
+            seed=10, engine_hash=eh, db_hash="d", lua_hash="l",
+            major_civs={"0": "A"}, major_leaders={"0": "a"}, seat_civ="A", seat_leader="a",
+            map="Pangaea", difficulty="king", seat=0, rc=0, cp_leak=0, unhandled=0,
+            official_ended=True, missing_audit=False, neural_ownership_pct=100,
+            summary_valid=True, official_win=False, non_time_win=False, cap_lost=False,
+        )
+        p.write_text("".join(
+            json.dumps(dict(
+                row, arm=a,
+                official_win=(a == "challenger" and pair_idx % 2 == 0),
+                non_time_win=(a == "challenger" and pair_idx % 2 == 0),
+            )) + "\n"
+            for a in ("champion", "challenger")
+        ))
+        return p
+
+    monkeypatch.setattr(es, "_run_pair_on_vm", ok_run)
+    args = SimpleNamespace(
+        base_checkpoint=base, out_dir=tmp_path / "warm_ok", n_pairs=4, sigma=0.22, noise_seed_base=1,
+        tag="warm_ok", vms=2, fleet_offset=0, binary=str(engine),
+        seed_start=10, seeds_per_pair=1, pair_seed_stride=0, pair_chunks=1,
+        maps="Pangaea", step_scale=0.11, keep_warm_sec=240.0,
+    )
+    es.run_es_generation(args)
+    assert marked_warm == vms
+    assert stopped == []
+
+    # On cleanup failure, must IGNORE keep_warm_sec and unconditionally stop all VMs!
+    marked_warm.clear()
+    stopped.clear()
+    monkeypatch.setattr(fleet, "_cleanup_remote_run_dirs", lambda *a, **kw: (_ for _ in ()).throw(OSError("boom")))
+    args2 = SimpleNamespace(**{**vars(args), "out_dir": tmp_path / "warm_fail", "tag": "warm_fail"})
+    with pytest.raises(OSError, match="boom"):
+        es.run_es_generation(args2)
+    assert marked_warm == []
+    assert stopped == vms

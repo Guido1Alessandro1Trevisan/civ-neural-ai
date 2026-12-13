@@ -28,7 +28,7 @@ import sys
 import time
 import threading
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 import numpy as np
 import torch
@@ -300,24 +300,45 @@ def export_perturbed_pair(
     sigma: float,
     param_names: Sequence[str] = ES_HEAD_NAMES,
     lm_state: Optional[Mapping[str, Any]] = None,
+    *,
+    base_sd: Optional[Mapping[str, torch.Tensor]] = None,
+    model: Optional[Any] = None,
 ) -> Tuple[Path, Path]:
-    """Export antithetic `(theta + sigma*rms*eps, theta - sigma*rms*eps)` `.cvfc` checkpoints."""
+    """Export antithetic `(theta + sigma*rms*eps, theta - sigma*rms*eps)` `.cvfc` checkpoints.
+
+    When `base_sd` and `model` are provided (e.g. thread-local reused PureCivFormer),
+    skips redundant `load_cvfc_binary()` disk reads and perturbs only `param_names` in-place
+    before restoring `base_sd`.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
-    m_base = load_cvfc_binary(str(base_ckpt))
-    base_sd = {k: v.detach().clone() for k, v in m_base.state_dict().items()}
+    if base_sd is None:
+        m_base = load_cvfc_binary(str(base_ckpt))
+        base_sd = {k: v.detach().clone() for k, v in m_base.state_dict().items()}
+    else:
+        m_base = None
     eps = make_perturbation(base_sd, noise_seed, param_names=param_names, lm_state=lm_state)
 
+    reused_model = model if model is not None else m_base
+    if reused_model is None:
+        reused_model = load_cvfc_binary(str(base_ckpt))
+    param_map = dict(reused_model.named_parameters())
+
     paths: List[Path] = []
-    for label, sign in (("plus", +1.0), ("minus", -1.0)):
-        m = load_cvfc_binary(str(base_ckpt))
-        with torch.no_grad():
-            for n, p in m.named_parameters():
-                if n in eps:
+    try:
+        for label, sign in (("plus", +1.0), ("minus", -1.0)):
+            with torch.no_grad():
+                for n, e in eps.items():
+                    p = param_map[n]
                     scale = float(sigma) * _tensor_rms(base_sd[n])
-                    p.copy_(base_sd[n] + sign * scale * eps[n].to(dtype=p.dtype))
-        out_p = out_dir / f"pair_{pair_idx:02d}_{label}.cvfc"
-        export_cvfc_binary(m, str(out_p))
-        paths.append(out_p)
+                    p.copy_(base_sd[n] + sign * scale * e.to(dtype=p.dtype))
+            out_p = out_dir / f"pair_{pair_idx:02d}_{label}.cvfc"
+            export_cvfc_binary(reused_model, str(out_p))
+            paths.append(out_p)
+    finally:
+        # Always restore clean base weights on reused model instances
+        with torch.no_grad():
+            for n in eps:
+                param_map[n].copy_(base_sd[n].to(dtype=param_map[n].dtype))
     return paths[0], paths[1]
 
 
@@ -625,6 +646,58 @@ def effective_es_game_timeout(args: argparse.Namespace) -> int:
     return 1500 if es_difficulty(args) in ("immortal", "deity") else 900
 
 
+def resolve_es_pair_chunks(args: argparse.Namespace) -> int:
+    """Resolve sub-pair chunk factor for dynamic work-stealing across heterogeneous Spot VMs.
+
+    `--pair-chunks 0` (auto) splits pairs into 2 balanced matched chunks when `seeds_per_pair >= 24`
+    and evenly divisible by `2 * len(maps)` so fast 128-vCPU VMs steal chunks instead of idling
+    5+ min behind slower 60-vCPU VMs. Exact map assignment is preserved via `--global-seed-start`.
+    """
+    req = int(getattr(args, "pair_chunks", 0) or 0)
+    seeds_per_pair = int(args.seeds_per_pair)
+    maps = [m.strip() for m in str(getattr(args, "maps", "Pangaea,Continents,Archipelago") or "").split(",") if m.strip()]
+    n_maps = max(1, len(maps))
+    if req < 0:
+        raise ValueError(f"--pair-chunks must be >= 0, got {req}")
+    if req == 1:
+        return 1
+    if req == 0:
+        if seeds_per_pair >= 24 and seeds_per_pair % (2 * n_maps) == 0:
+            return 2
+        return 1
+    if seeds_per_pair % (req * n_maps) != 0:
+        raise ValueError(
+            f"--pair-chunks {req} requires seeds_per_pair ({seeds_per_pair}) divisible by {req * n_maps} (chunks * n_maps)"
+        )
+    return req
+
+
+def plan_es_pair_chunks(
+    pair_specs: Sequence[Tuple[int, int, Path, Path]],
+    args: argparse.Namespace,
+) -> List[Tuple[int, int, int, int, int, int, Path, Path]]:
+    """Expand `pair_specs` into matched `(pair_idx, chunk_idx, n_chunks, seed_start, n_seeds, global_seed_start, p_plus, p_minus)`."""
+    n_chunks = resolve_es_pair_chunks(args)
+    seeds_per_pair = int(args.seeds_per_pair)
+    chunk_seeds = seeds_per_pair // n_chunks
+    jobs: List[Tuple[int, int, int, int, int, int, Path, Path]] = []
+    for c in range(n_chunks):
+        for k, _nseed, p_plus, p_minus in pair_specs:
+            g_start = pair_seed_start(args, k)
+            jobs.append((k, c, n_chunks, g_start + c * chunk_seeds, chunk_seeds, g_start, p_plus, p_minus))
+    return jobs
+
+
+def _vm_vcpu_sort_key(vm: Mapping[str, Any]) -> int:
+    vcpus = vm.get("vcpus")
+    if not vcpus:
+        sku = str(vm.get("machine_type") or "").split("/")[-1]
+        spec = fc_fleet_catalog.MACHINE_TYPE_SPECS.get(sku)
+        node = fc_fleet_catalog.CPU_FLEET_BY_NAME.get(vm.get("name"))
+        vcpus = spec[0] if spec else (node.vcpus if node else 0)
+    return int(vcpus or 0)
+
+
 def _run_pair_on_vm(
     vm: Dict[str, Any],
     *,
@@ -633,18 +706,29 @@ def _run_pair_on_vm(
     minus_ckpt: Path,
     args: argparse.Namespace,
     out_dir: Path,
+    chunk_idx: int = 0,
+    n_chunks: int = 1,
+    chunk_seed_start: Optional[int] = None,
+    chunk_n_seeds: Optional[int] = None,
+    global_seed_start: Optional[int] = None,
+    skip_upload: bool = False,
 ) -> Path:
     """Upload one antithetic pair `(plus, minus)` to `vm` and run paired `fc_eval.py --mode fishtest`."""
     ip = vm["ip"]
     rr = vm["remote_root"]
-    fc_eval_fleet._scp_to([plus_ckpt, minus_ckpt], ip, f"{rr}/weights")
+    if not skip_upload:
+        fc_eval_fleet._scp_to([plus_ckpt, minus_ckpt], ip, f"{rr}/weights")
 
     eff_workers = effective_es_vm_workers(args.workers_per_vm, vm)
     game_timeout = effective_es_game_timeout(args)
     eff_binary = vm.get("binary") or args.binary
-    remote_out = f"{rr}/out_pair_{pair_idx:02d}"
-    remote_work_fallback = f"/tmp/fc_es_work_{pair_idx:02d}"
-    remote_work_shm = f"/dev/shm/fc_es_work_{pair_idx:02d}_$$"
+    g_start = pair_seed_start(args, pair_idx) if global_seed_start is None else int(global_seed_start)
+    s_start = g_start if chunk_seed_start is None else int(chunk_seed_start)
+    n_seeds = int(args.seeds_per_pair) if chunk_n_seeds is None else int(chunk_n_seeds)
+    suffix = f"_c{chunk_idx}" if n_chunks > 1 else ""
+    remote_out = f"{rr}/out_pair_{pair_idx:02d}{suffix}"
+    remote_work_fallback = f"/tmp/fc_es_work_{pair_idx:02d}{suffix}"
+    remote_work_shm = f"/dev/shm/fc_es_work_{pair_idx:02d}{suffix}_$$"
     engine_env = fc_eval_fleet.collect_forwarded_engine_env()
     env_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in engine_env.items())
     py_entry = f"PYTHONPATH={rr}/src python3 {rr}/scripts/fc_eval.py"
@@ -659,12 +743,12 @@ def _run_pair_on_vm(
         f"--lua-root {args.lua_root}",
         f"--checkpoint {rr}/weights/{plus_ckpt.name}",
         f"--champion {rr}/weights/{minus_ckpt.name}",
-        f"--tag {args.tag}_p{pair_idx:02d}",
+        f"--tag {args.tag}_p{pair_idx:02d}{suffix}",
         f"--difficulties {es_difficulty(args)}",
         f"--maps {args.maps}",
-        f"--seed-start {pair_seed_start(args, pair_idx)}",
-        f"--global-seed-start {pair_seed_start(args, pair_idx)}",
-        f"--n-seeds {args.seeds_per_pair}",
+        f"--seed-start {s_start}",
+        f"--global-seed-start {g_start}",
+        f"--n-seeds {n_seeds}",
         f"--turns {args.turns}",
         f"--timeout {game_timeout}",
         "--temp 0.0",
@@ -697,17 +781,17 @@ def _run_pair_on_vm(
     )
     if proc.returncode != 0:
         raise RuntimeError(
-            f"pair {pair_idx} on {vm['name']} failed rc={proc.returncode}:\n{proc.stderr[-600:]}"
+            f"pair {pair_idx}{suffix} on {vm['name']} failed rc={proc.returncode}:\n{proc.stderr[-600:]}"
         )
 
-    local_jsonl = out_dir / f"pair_{pair_idx:02d}_games.jsonl"
+    local_jsonl = out_dir / (f"pair_{pair_idx:02d}_c{chunk_idx}_games.jsonl" if n_chunks > 1 else f"pair_{pair_idx:02d}_games.jsonl")
     partial = local_jsonl.with_suffix(".part")
     fc_eval_fleet._scp_from(ip, f"{remote_out}/eval_games.jsonl", partial)
     partial.replace(local_jsonl)
     dt = time.time() - t0
     print(
-        f"[crn-es] pair {pair_idx:02d} ({vm['name']}, workers={eff_workers}, "
-        f"{args.seeds_per_pair}x2 games) done in {dt:.1f}s",
+        f"[crn-es] pair {pair_idx:02d}{suffix} ({vm['name']}, workers={eff_workers}, "
+        f"{n_seeds}x2 games) done in {dt:.1f}s",
         flush=True,
     )
     return local_jsonl
@@ -778,22 +862,67 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
     if not replay and (manifest.exists() or any(out_dir.glob("pair_*_games.jsonl"))):
         raise RuntimeError("refusing to overwrite generation provenance or receipts")
     pair_specs: List[Tuple[int, int, Path, Path]] = []
-    for k in range(n_pairs):
-        nseed = int(args.noise_seed_base) + k
-        if replay:
+    if replay:
+        for k in range(n_pairs):
+            nseed = int(args.noise_seed_base) + k
             p_plus = pairs_dir / f"pair_{k:02d}_plus.cvfc"
             p_minus = pairs_dir / f"pair_{k:02d}_minus.cvfc"
+            provenance["pairs"].append([fc_eval.sha256_file(p_plus), fc_eval.sha256_file(p_minus)])
+            pair_specs.append((k, nseed, p_plus, p_minus))
+    else:
+        # Fast parallel pair export: load base_ckpt once per worker thread instead of 3*n_pairs times
+        # (falls back gracefully when unit tests monkeypatch export_perturbed_pair with a mock).
+        can_reuse_model = (
+            getattr(export_perturbed_pair, "__module__", "") == __name__
+            and base_ckpt.is_file()
+        )
+        shared_base_sd: Optional[Dict[str, torch.Tensor]] = None
+        if can_reuse_model:
+            _m0 = load_cvfc_binary(str(base_ckpt))
+            shared_base_sd = {k: v.detach().clone() for k, v in _m0.state_dict().items()}
+            del _m0
+
+        tl = threading.local()
+
+        def _export_one(k: int) -> Tuple[int, int, Path, Path, List[str]]:
+            nseed = int(args.noise_seed_base) + k
+            if can_reuse_model:
+                mdl = getattr(tl, "model", None)
+                if mdl is None:
+                    mdl = load_cvfc_binary(str(base_ckpt))
+                    tl.model = mdl
+                p_plus, p_minus = export_perturbed_pair(
+                    base_ckpt, pairs_dir, k, nseed, sigma=eff_sigma, lm_state=lm_state,
+                    base_sd=shared_base_sd, model=mdl,
+                )
+            else:
+                p_plus, p_minus = export_perturbed_pair(
+                    base_ckpt, pairs_dir, k, nseed, sigma=eff_sigma, lm_state=lm_state,
+                )
+            hashes = [fc_eval.sha256_file(p_plus), fc_eval.sha256_file(p_minus)]
+            return (k, nseed, p_plus, p_minus, hashes)
+
+        n_export_workers = min(max(1, os.cpu_count() or 1), 4, max(1, n_pairs)) if can_reuse_model else 1
+        if n_export_workers > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=n_export_workers) as exp_ex:
+                exported = list(exp_ex.map(_export_one, range(n_pairs)))
         else:
-            p_plus, p_minus = export_perturbed_pair(
-                base_ckpt, pairs_dir, k, nseed, sigma=eff_sigma, lm_state=lm_state
-            )
-        provenance["pairs"].append([fc_eval.sha256_file(p_plus), fc_eval.sha256_file(p_minus)])
-        pair_specs.append((k, nseed, p_plus, p_minus))
+            exported = [_export_one(k) for k in range(n_pairs)]
+        exported.sort(key=lambda item: item[0])
+        for k, nseed, p_plus, p_minus, hashes in exported:
+            provenance["pairs"].append(hashes)
+            pair_specs.append((k, nseed, p_plus, p_minus))
 
     run_id = f"es_{args.tag}_{int(time.time())}"
     claim_owner = f"fc_es_policy_opt:{args.tag}:{os.getpid()}"
     claims_dir = fc_eval_fleet.DEFAULT_CLAIMS_DIR
-    n_vms_want = min(int(args.vms), n_pairs)
+    chunk_jobs = plan_es_pair_chunks(pair_specs, args)
+    n_chunks = resolve_es_pair_chunks(args)
+    n_vms_want = min(int(args.vms), len(chunk_jobs))
+    eff_keep_warm_sec = max(
+        0.0,
+        min(float(getattr(args, "keep_warm_sec", 0.0) or 0.0), float(fc_eval_fleet.MAX_KEEP_WARM_SEC)),
+    )
 
     pair_jsonl_map: Dict[int, Path] = {}
     if replay:
@@ -821,6 +950,7 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
 
         started_vms: List[Tuple[str, str]] = list(primary_vms)
         ready_vms: List[Dict[str, Any]] = []
+        run_succeeded = False
 
         try:
             with fc_eval_fleet._termination_signal_guard("crn-es"):
@@ -847,55 +977,133 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
                     if not ready_vms:
                         raise RuntimeError("No Spot CPU VMs booted for CRN-ES")
 
-                    # One bounded retry of each lost direction on a different VM.
+                    # Order highest-vCPU workers first so fast 128-vCPU VMs claim early chunks
+                    # and steal remaining sub-pair chunks instead of idling behind 60-vCPU stragglers.
+                    ready_vms.sort(key=_vm_vcpu_sort_key, reverse=True)
+                    if n_chunks > 1:
+                        print(
+                            f"[{algo}] Sub-pair work-stealing active: {n_pairs} pairs x {n_chunks} chunks = "
+                            f"{len(chunk_jobs)} matched jobs across {len(ready_vms)} VMs.",
+                            flush=True,
+                        )
+
+                    # One bounded retry of each lost chunk/direction on a different VM.
                     # Start a second round even if healthy workers finished first.
-                    pending = list(pair_specs)
-                    failed = set()
+                    pending = list(chunk_jobs)
+                    chunk_jsonl_map: Dict[Tuple[int, int], Path] = {}
+                    uploaded_pairs: Dict[str, Set[int]] = {}
+                    failed: Set[str] = set()
                     errors: List[str] = []
                     q_lock = threading.Lock()
 
                     def _worker(vm: Dict[str, Any]) -> None:
+                        vm_name = str(vm.get("name", ""))
                         while True:
                             with q_lock:
                                 if not pending:
                                     return
-                                k, _, p_plus, p_minus = pending.pop(0)
+                                job = pending.pop(0)
+                                k, c_idx, c_tot, c_start, c_n, g_start, p_plus, p_minus = job
+                                already_up = k in uploaded_pairs.get(vm_name, set())
                             try:
-                                jp = _run_pair_on_vm(
-                                    vm, pair_idx=k, plus_ckpt=p_plus, minus_ckpt=p_minus,
-                                    args=args, out_dir=out_dir,
-                                )
+                                if c_tot == 1:
+                                    jp = _run_pair_on_vm(
+                                        vm, pair_idx=k, plus_ckpt=p_plus, minus_ckpt=p_minus,
+                                        args=args, out_dir=out_dir,
+                                    )
+                                else:
+                                    jp = _run_pair_on_vm(
+                                        vm, pair_idx=k, plus_ckpt=p_plus, minus_ckpt=p_minus,
+                                        args=args, out_dir=out_dir,
+                                        chunk_idx=c_idx, n_chunks=c_tot,
+                                        chunk_seed_start=c_start, chunk_n_seeds=c_n,
+                                        global_seed_start=g_start,
+                                        skip_upload=already_up,
+                                    )
                                 if not jp.is_file():
                                     raise RuntimeError("missing pair file")
                                 with q_lock:
-                                    pair_jsonl_map[k] = jp
+                                    chunk_jsonl_map[(k, c_idx)] = jp
+                                    uploaded_pairs.setdefault(vm_name, set()).add(k)
                             except Exception as exc:
                                 with q_lock:
-                                    failed.add(vm["name"])
-                                    errors.append(f"pair {k} on {vm['name']}: {exc}")
-                                print(f"[crn-es] WARN: pair {k} on {vm['name']} failed: {exc}", flush=True)
+                                    failed.add(vm_name)
+                                    errors.append(f"pair {k} c{c_idx} on {vm_name}: {exc}")
+                                print(f"[crn-es] WARN: pair {k} c{c_idx} on {vm_name} failed: {exc}", flush=True)
                                 return
 
                     with concurrent.futures.ThreadPoolExecutor(max_workers=len(ready_vms)) as ex:
-                        for attempt in range(2):
+                        for _attempt in range(2):
                             healthy = [vm for vm in ready_vms if vm["name"] not in failed]
                             if not pending or not healthy:
                                 break
                             list(ex.map(_worker, healthy))
-                            pending = [spec for spec in pair_specs if spec[0] not in pair_jsonl_map]
+                            pending = [j for j in chunk_jobs if (j[0], j[1]) not in chunk_jsonl_map]
                     if pending:
-                        raise RuntimeError(f"missing ES directions {[x[0] for x in pending]}: {errors}")
+                        raise RuntimeError(
+                            f"missing ES directions {sorted({x[0] for x in pending})}: {errors}"
+                        )
+
+                    # Merge sub-pair chunks into canonical pair_{k:02d}_games.jsonl
+                    for k, _nseed, _pp, _pm in pair_specs:
+                        if n_chunks == 1:
+                            pair_jsonl_map[k] = chunk_jsonl_map[(k, 0)]
+                        else:
+                            merged_p = out_dir / f"pair_{k:02d}_games.jsonl"
+                            tmp_p = merged_p.with_suffix(".part")
+                            with tmp_p.open("w", encoding="utf-8") as mf:
+                                for c_idx in range(n_chunks):
+                                    cp = chunk_jsonl_map[(k, c_idx)]
+                                    txt = cp.read_text(encoding="utf-8")
+                                    if txt:
+                                        mf.write(txt)
+                                        if not txt.endswith("\n"):
+                                            mf.write("\n")
+                            tmp_p.replace(merged_p)
+                            for c_idx in range(n_chunks):
+                                try:
+                                    chunk_jsonl_map[(k, c_idx)].unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                            pair_jsonl_map[k] = merged_p
+                    run_succeeded = True
         finally:
             # Remote directory cleanup can itself fail on a preempted worker.
-            # Always attempt shutdown, and never release a failed stop as a spare.
+            # Always attempt shutdown (unless cleanly handing off warm VMs),
+            # and never release a failed stop as a spare.
+            cleanup_ok = False
             try:
                 if ready_vms:
                     fc_eval_fleet._cleanup_remote_run_dirs(ready_vms, run_id=run_id)
+                cleanup_ok = True
             finally:
                 failed_stops = []
+                warm_keep_names: Set[str] = set()
                 if started_vms:
-                    print(f"[crn-es] Unconditionally stopping {len(started_vms)} Spot CPU VMs...", flush=True)
-                    _, failed_stops = fc_eval_fleet._stop_vms_checked(started_vms)
+                    if run_succeeded and cleanup_ok and eff_keep_warm_sec > 0.0 and ready_vms:
+                        warm_keep_pairs = [
+                            (v["name"], v["zone"])
+                            for v in ready_vms
+                            if v.get("usable", True) and v.get("name") not in failed
+                        ]
+                        warm_keep_names = {n for n, _z in warm_keep_pairs}
+                        if warm_keep_pairs:
+                            fc_eval_fleet.mark_vms_warm(
+                                warm_keep_pairs,
+                                keep_warm_sec=eff_keep_warm_sec,
+                                ips={v["name"]: str(v.get("ip", "")) for v in ready_vms},
+                                machine_types={v["name"]: str(v.get("machine_type", "")) for v in ready_vms},
+                            )
+                            print(
+                                f"[crn-es] Keeping {len(warm_keep_pairs)} healthy Spot CPU VM(s) warm for "
+                                f"{eff_keep_warm_sec:.0f}s for back-to-back ES handoff (watchdog auto-stops on expiry).",
+                                flush=True,
+                            )
+                    vms_to_stop = [(n, z) for n, z in started_vms if n not in warm_keep_names]
+                    if vms_to_stop:
+                        print(f"[crn-es] Unconditionally stopping {len(vms_to_stop)} Spot CPU VMs...", flush=True)
+                        stopped_ok, failed_stops = fc_eval_fleet._stop_vms_checked(vms_to_stop)
+                        fc_eval_fleet.clear_warm_vms([n for n, _z in stopped_ok])
                 releasable = fc_eval_fleet.without_released_vms(claimed_vms, failed_stops)
                 if releasable:
                     fc_eval_fleet.release_vm_claims(releasable, claims_dir=claims_dir, owner=claim_owner)
@@ -1017,6 +1225,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--vms", type=int, default=20)
     ap.add_argument("--fleet-offset", type=int, default=0)
     ap.add_argument("--workers-per-vm", type=int, default=96)
+    ap.add_argument("--pair-chunks", type=int, default=0,
+                    help="Sub-pair chunks for work-stealing across heterogeneous VMs (0=auto 2 when seeds_per_pair>=24 & divisible by 2*maps; 1=off)")
+    ap.add_argument("--keep-warm-sec", type=float, default=0.0,
+                    help="Optional warm-VM handoff TTL in seconds between back-to-back ES gens (0=stop immediately, capped at 360s)")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--tag", default="crn_es_g1")
     ap.add_argument("--algo", default="crn-es", choices=("crn-es", "lm-ma-es"),
