@@ -186,3 +186,39 @@ int main() {
     subprocess.run(["g++", "-x", "c++", "-std=c++11", "-Wall", "-Werror", "-", "-o", exe], input=src, text=True, check=True)
     proc = subprocess.run([exe], capture_output=True, text=True)
     assert proc.returncode == 0, proc.stdout
+
+
+def test_melee_counterattack_uses_producers_city_flag(tmp_path):
+    """Run the selector through its landing-plot calculation with actual producer fields."""
+    units = (V17_DIR / "CivFullControlUnits.h").read_text()
+    producer = units.split("c.feat[9]  = (pEnemyCity != NULL)", 1)
+    assert len(producer) == 2
+    fields = units[units.index("c.feat[9]  = (pEnemyCity != NULL)"):units.index("c.feat[11] = riverCross")]
+    selector = units.split("inline int SelectCombatCandidateTactSearch6(", 1)[1]
+    melee = selector.split("case 3: // ACT_MELEE_ATTACK", 1)[1].split("const CvPlot* pEndPlot", 1)[0]
+    src = """
+#include <algorithm>
+#include <cassert>
+namespace UnitsDetail { bool IsV26SpaceConvEnabled() {return true;} }
+int main() {
+    for (int city=0; city<=1; ++city) {
+        struct Candidate { int x=4, y=5; float feat[16]={}; } c;
+        const int* pEnemyCity = city ? &city : nullptr;
+        const bool bCanCaptureCity = false;
+        c.feat[8] = 1;
+        """ + fields + """
+        bool bV2Feat=true, bDefCityDamaged=false, hasAssign=false, assignKill=false;
+        int curX=2, curY=3, assignTx=0, assignTy=0;
+        float curHP=100, maxHP=100, ownVal=1, s=0;
+        do """ + melee + """
+            assert(endX == (city ? curX : c.x));
+            assert(endY == (city ? curY : c.y));
+        } while(false);
+        assert(s>0);
+    }
+}
+"""
+    exe = tmp_path / "melee"
+    subprocess.run(["c++", "-std=c++11", "-x", "c++", "-", "-o", str(exe)],
+                   input=src, text=True, check=True)
+    subprocess.run([str(exe)], check=True)

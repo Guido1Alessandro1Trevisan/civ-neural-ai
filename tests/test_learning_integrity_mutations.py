@@ -2319,3 +2319,9 @@ def test_r6_adjustment_is_terminal_only_on_sparse_turns():
     assert sum(paid.values()) == pytest.approx(1.0 + diag["outcome_adjustment"])
     assert sum(worker.DEFAULT_GAMMA_TURN ** (t - 10) * paid[t] for t in turns) == pytest.approx(1.24)
     assert fn(turns, 1.0, official_win=True, truncated=True, **kwargs)[330] == 0.0
+
+
+def test_es_crash_exclusion_must_preserve_leak_evidence(monkeypatch):
+    import fc_es_policy_opt as es
+    monkeypatch.setattr(es, "drop_crashed_seed_pairs", lambda rows, seeds, limit: ([], [], list(seeds)))
+    assert "es_receipts" in gate.run_gate()["failed_checks"]

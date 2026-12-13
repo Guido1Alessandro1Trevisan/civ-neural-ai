@@ -2251,6 +2251,16 @@ def check_es_receipts() -> Dict[str, Any]:
         result = es.summarize_antithetic_pair([dict(row, **{field: value}), other])
         if result["n_paired"] or result["bad_rows"] != 1 or result["delta_fitness_mean"]:
             errors.append(f"invalid ES fitness accepted for {field}")
+    crashed = dict(row, rc=136, cp_leak=-1, unhandled=-1, missing_audit=True)
+    for index in (0, 1):
+        pair = [crashed, other]
+        pair[index] = dict(pair[index], cp_leak=1)
+        try:
+            es.drop_crashed_seed_pairs(pair, [1], 1)
+        except ValueError:
+            pass
+        else:
+            errors.append(f"crash tolerance masked cp_leak on arm {index}")
     receipt = dict(row, **dict.fromkeys(fc_eval._PAIR_CONTEXT, "pinned"),
                    seat=0, difficulty="king", non_time_win=False)
     for seed in (1, 2):

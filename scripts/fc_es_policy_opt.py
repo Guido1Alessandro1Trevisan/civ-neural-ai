@@ -26,6 +26,7 @@ import shlex
 import subprocess
 import sys
 import time
+import threading
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
@@ -40,6 +41,7 @@ for p in (str(REPO_ROOT / "scripts"), str(REPO_ROOT / "src")):
 from civ_ai.civ5.models.pure_civformer import export_cvfc_binary, load_cvfc_binary  # noqa: E402
 import fc_eval  # noqa: E402
 import fc_eval_fleet  # noqa: E402
+import fc_fleet_catalog  # noqa: E402
 
 # Compact decision-scoring subspace (~59,706 params = 2.4% of PureCivFormer):
 # Preserves pretrained world/action Transformer representations while adapting all
@@ -542,12 +544,31 @@ def drop_crashed_seed_pairs(
     A seed with a failed row in either antithetic direction is removed from BOTH directions,
     so the surviving panel stays exactly matched. `max_invalid=0` (default) keeps the strict
     all-or-nothing behaviour. Leaks, unhandled decisions and audit failures are never tolerated:
-    those rows keep `rc == 0` and still fail `validate_matched_panel`.
+    inspect both receipts before excluding either, including partial crash audits.
     """
     seeds = list(seeds)
     if max_invalid <= 0:
         return list(rows), seeds, []
-    crashed = sorted({int(r["seed"]) for r in rows if r.get("rc") != 0 and type(r.get("seed")) is int})
+    expected = {(arm, seed) for arm in ("challenger", "champion") for seed in seeds}
+    for r in rows:
+        key = (r.get("arm"), r.get("seed"))
+        if (type(r.get("seed")) is not int or type(r.get("rc")) is not int
+                or key not in expected):
+            raise ValueError(f"unexpected, duplicate or malformed ES receipt {key}")
+        expected.remove(key)
+        # A killed process can report -1 (no audit). Never discard positive
+        # evidence, including a partial audit from the failed process itself.
+        if r["rc"] != 0:
+            if r.get("cp_leak") not in (None, -1, 0) or r.get("unhandled") not in (None, -1, 0):
+                raise ValueError(f"failed ES receipt has audit violations {key}")
+        elif (r.get("cp_leak") != 0 or r.get("unhandled") != 0
+              or r.get("missing_audit") is not False or r.get("summary_valid") is not True
+              or r.get("neural_ownership_pct") != 100 or r.get("official_ended") is not True
+              or type(r.get("official_win")) is not bool or type(r.get("cap_lost")) is not bool):
+            raise ValueError(f"invalid ES audit before crash exclusion {key}")
+    if expected:
+        raise ValueError(f"missing ES receipts: {sorted(expected)}")
+    crashed = sorted({r["seed"] for r in rows if r["rc"] != 0})
     if len(crashed) > max_invalid:
         raise RuntimeError(f"{len(crashed)} crashed openings exceed the registered cap {max_invalid}: {crashed}")
     kept = [x for x in seeds if x not in crashed]
@@ -586,6 +607,11 @@ def effective_es_vm_workers(requested_workers: int, vm: Mapping[str, Any]) -> in
         vcpus=vm.get("vcpus"),
     )
     vm_vcpus = vm.get("vcpus")
+    if not vm_vcpus:
+        sku = str(vm.get("machine_type") or "").split("/")[-1]
+        spec = fc_fleet_catalog.MACHINE_TYPE_SPECS.get(sku)
+        node = fc_fleet_catalog.CPU_FLEET_BY_NAME.get(vm.get("name"))
+        vm_vcpus = spec[0] if spec else (node.vcpus if node else None)
     if vm_vcpus is not None and int(vm_vcpus) > 0:
         eff = min(eff, int(vm_vcpus))
     return max(1, int(eff))
@@ -656,7 +682,10 @@ def _run_pair_on_vm(
         f'if [ -d /dev/shm ] && [ -w /dev/shm ] && [ "$(df -Pm /dev/shm 2>/dev/null | awk \'NR==2{{print $4+0}}\')" -ge 4096 ]; then '
         f'FC_WORK_DIR="{remote_work_shm}"; fi; '
         f'trap \'rm -rf "$FC_WORK_DIR"\' EXIT && '
-        + " ".join(cmd_parts)
+        + " && ".join(
+            f'test "$(sha256sum {shlex.quote(rr + "/weights/" + ck.name)} | cut -d " " -f1)" = {fc_eval.sha256_file(ck)}'
+            for ck in (plus_ckpt, minus_ckpt)
+        ) + " && " + " ".join(cmd_parts)
     )
 
     t0 = time.time()
@@ -672,7 +701,9 @@ def _run_pair_on_vm(
         )
 
     local_jsonl = out_dir / f"pair_{pair_idx:02d}_games.jsonl"
-    fc_eval_fleet._scp_from(ip, f"{remote_out}/eval_games.jsonl", local_jsonl)
+    partial = local_jsonl.with_suffix(".part")
+    fc_eval_fleet._scp_from(ip, f"{remote_out}/eval_games.jsonl", partial)
+    partial.replace(local_jsonl)
     dt = time.time() - t0
     print(
         f"[crn-es] pair {pair_idx:02d} ({vm['name']}, workers={eff_workers}, "
@@ -728,12 +759,35 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
         f"noise_seed_base={args.noise_seed_base}, lm_active={lm_state['n_active'] if lm_state else 0}) from {base_ckpt}...",
         flush=True,
     )
+    replay = getattr(args, "aggregate_only", False)
+    manifest = out_dir / "es_provenance.json"
+    engine_hash = fc_eval.sha256_file(Path(args.binary))
+    provenance = dict(parent=fc_eval.sha256_file(base_ckpt), engine=engine_hash,
+                      algo=algo, sigma=eff_sigma, noise_seed_base=int(args.noise_seed_base),
+                      n_pairs=n_pairs, difficulty=es_difficulty(args), seed_start=int(args.seed_start),
+                      stride=int(getattr(args, "pair_seed_stride", 0)), size=args.seeds_per_pair,
+                      maps=getattr(args, "maps", None), turns=getattr(args, "turns", None),
+                      step_scale=float(args.step_scale), pairs=[])
+    if lm_state is not None:
+        provenance["lm"] = dict(memory=getattr(args, "lm_memory", 10),
+                                state=fc_eval.sha256_file(Path(lm_in)) if lm_in else None,
+                                warm=[fc_eval.sha256_file(Path(s)) for s in
+                                      str(getattr(args, "lm_warm_pairs", "") or "").replace(",", ":").split(":") if s])
+    if replay and not manifest.is_file():
+        raise RuntimeError("aggregate-only: missing generation provenance")
+    if not replay and (manifest.exists() or any(out_dir.glob("pair_*_games.jsonl"))):
+        raise RuntimeError("refusing to overwrite generation provenance or receipts")
     pair_specs: List[Tuple[int, int, Path, Path]] = []
     for k in range(n_pairs):
         nseed = int(args.noise_seed_base) + k
-        p_plus, p_minus = export_perturbed_pair(
-            base_ckpt, pairs_dir, k, nseed, sigma=eff_sigma, lm_state=lm_state
-        )
+        if replay:
+            p_plus = pairs_dir / f"pair_{k:02d}_plus.cvfc"
+            p_minus = pairs_dir / f"pair_{k:02d}_minus.cvfc"
+        else:
+            p_plus, p_minus = export_perturbed_pair(
+                base_ckpt, pairs_dir, k, nseed, sigma=eff_sigma, lm_state=lm_state
+            )
+        provenance["pairs"].append([fc_eval.sha256_file(p_plus), fc_eval.sha256_file(p_minus)])
         pair_specs.append((k, nseed, p_plus, p_minus))
 
     run_id = f"es_{args.tag}_{int(time.time())}"
@@ -742,7 +796,7 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
     n_vms_want = min(int(args.vms), n_pairs)
 
     pair_jsonl_map: Dict[int, Path] = {}
-    if getattr(args, "aggregate_only", False):
+    if replay:
         # Bug #198: re-aggregate rows already collected in --out-dir; launches no games and claims no VMs.
         for k, _nseed, _pp, _pm in pair_specs:
             jp = out_dir / f"pair_{k:02d}_games.jsonl"
@@ -793,35 +847,44 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
                     if not ready_vms:
                         raise RuntimeError("No Spot CPU VMs booted for CRN-ES")
 
-                    # Dynamic work-stealing queue across ready VMs so 1 slow/preempted VM cannot stall
-                    queue: List[Tuple[int, int, Path, Path]] = list(pair_specs)
-                    q_lock = __import__("threading").Lock()
+                    # One bounded retry of each lost direction on a different VM.
+                    # Start a second round even if healthy workers finished first.
+                    pending = list(pair_specs)
+                    failed = set()
                     errors: List[str] = []
+                    q_lock = threading.Lock()
 
                     def _worker(vm: Dict[str, Any]) -> None:
                         while True:
                             with q_lock:
-                                if not queue:
+                                if not pending:
                                     return
-                                spec = queue.pop(0)
-                            k, _ns, p_plus, p_minus = spec
+                                k, _, p_plus, p_minus = pending.pop(0)
                             try:
                                 jp = _run_pair_on_vm(
                                     vm, pair_idx=k, plus_ckpt=p_plus, minus_ckpt=p_minus,
                                     args=args, out_dir=out_dir,
                                 )
+                                if not jp.is_file():
+                                    raise RuntimeError("missing pair file")
                                 with q_lock:
                                     pair_jsonl_map[k] = jp
                             except Exception as exc:
                                 with q_lock:
+                                    failed.add(vm["name"])
                                     errors.append(f"pair {k} on {vm['name']}: {exc}")
                                 print(f"[crn-es] WARN: pair {k} on {vm['name']} failed: {exc}", flush=True)
                                 return
 
                     with concurrent.futures.ThreadPoolExecutor(max_workers=len(ready_vms)) as ex:
-                        futs = [ex.submit(_worker, vm) for vm in ready_vms]
-                        for fut in concurrent.futures.as_completed(futs):
-                            fut.result()
+                        for attempt in range(2):
+                            healthy = [vm for vm in ready_vms if vm["name"] not in failed]
+                            if not pending or not healthy:
+                                break
+                            list(ex.map(_worker, healthy))
+                            pending = [spec for spec in pair_specs if spec[0] not in pair_jsonl_map]
+                    if pending:
+                        raise RuntimeError(f"missing ES directions {[x[0] for x in pending]}: {errors}")
         finally:
             # Remote directory cleanup can itself fail on a preempted worker.
             # Always attempt shutdown, and never release a failed stop as a spare.
@@ -839,8 +902,15 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
                 if failed_stops:
                     raise RuntimeError(f"CRN-ES stop failed for {failed_stops}")
 
-    # Aggregate results and build es_real.cvfc + es_perm.cvfc
-    engine_hash = fc_eval.sha256_file(Path(args.binary))
+    # Pin the complete receipts before validation so even a crashed game can
+    # be re-audited under a separately registered exclusion rule.
+    provenance["receipts"] = [fc_eval.sha256_file(pair_jsonl_map[k]) for k in range(n_pairs)]
+    if replay:
+        if json.loads(manifest.read_text()) != provenance:
+            raise RuntimeError("aggregate-only: generation provenance mismatch")
+    else:
+        with manifest.open("x", encoding="utf-8") as f:
+            json.dump(provenance, f, sort_keys=True, indent=2)
     pair_summaries: List[Dict[str, Any]] = []
     valid_seeds: List[int] = []
     valid_deltas: List[float] = []
@@ -849,7 +919,7 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
     for k, nseed, _pp, _pm in pair_specs:
         jp = pair_jsonl_map.get(k)
         if jp is None or not jp.is_file():
-            continue
+            raise RuntimeError(f"missing ES direction {k}")
         rows = [json.loads(line) for line in jp.read_text(encoding="utf-8").splitlines() if line.strip()]
         start = pair_seed_start(args, k)
         rows, kept_seeds, crashed = drop_crashed_seed_pairs(
@@ -876,7 +946,7 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
 
     if total_cp_leaks > 0:
         raise RuntimeError(f"STRICT ZERO-LEAK VIOLATION in CRN-ES rollouts: cp_leaks={total_cp_leaks}")
-    if len(valid_seeds) < max(4, n_pairs // 2):
+    if len(valid_seeds) != n_pairs or len(valid_seeds) < 4:
         raise RuntimeError(f"Too few valid antithetic pairs ({len(valid_seeds)}/{n_pairs}) to form ES step")
 
     out_real = out_dir / "es_real.cvfc"

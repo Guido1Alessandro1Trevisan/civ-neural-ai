@@ -3197,6 +3197,7 @@ inline int SelectCombatCandidateTactSearch6(const CvUnit* pUnit,
             const float selfDmgFrac = bPreview6 ? c.feat[7] : std::min(1.0f, 0.30f / ratio6);
             const float selfDmgHP = selfDmgFrac * maxHP;
             const bool wouldKill = bPreview6 ? (c.feat[8] > 0.5f) : (dmgFrac >= defHpFrac6);
+            const bool isCity = (c.feat[9] > 0.5f);
             const bool isCapture = (c.feat[10] > 0.5f);
             const bool nearDefCity = bDefCityDamaged;
             const float hpAfter = curHP - selfDmgHP;

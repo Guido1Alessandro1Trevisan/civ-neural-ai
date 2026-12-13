@@ -127,6 +127,7 @@ def test_generation_stops_before_releasing_leases_on_cleanup_failure(tmp_path, m
     fleet = es.fc_eval_fleet
     vms = [("a", "zone"), ("b", "zone")]
     stopped, released = [], []
+    monkeypatch.setattr(es.fc_eval, "sha256_file", lambda path: "test")
     monkeypatch.setattr(es, "export_perturbed_pair", lambda *a, **kw: ("plus", "minus"))
     monkeypatch.setattr(fleet, "select_and_claim_vms", lambda **kw: (vms, [], "owner"))
     monkeypatch.setattr(fleet, "_claim_heartbeat", lambda *a, **kw: nullcontext())
@@ -144,7 +145,8 @@ def test_generation_stops_before_releasing_leases_on_cleanup_failure(tmp_path, m
     monkeypatch.setattr(fleet, "_stop_vms_checked", stop)
     monkeypatch.setattr(fleet, "release_vm_claims", lambda nodes, **kw: released.extend(nodes))
     args = SimpleNamespace(base_checkpoint=tmp_path / "base", out_dir=tmp_path, n_pairs=2,
-                           sigma=0.30, noise_seed_base=1, tag="test", vms=2, fleet_offset=0, binary="test")
+                           sigma=0.30, noise_seed_base=1, tag="test", vms=2, fleet_offset=0, binary="test",
+                           seed_start=10, seeds_per_pair=1, step_scale=.1)
     with pytest.raises((OSError, RuntimeError), match="cleanup failed|stop failed"):
         es.run_es_generation(args)
     assert stopped == vms
@@ -226,7 +228,9 @@ def test_bug191_es_vm_workers_capped_to_vcpus_and_deity_timeout():
 
 
 def test_bug198_crashed_opening_dropped_from_both_directions_only_when_opted_in():
-    rows = [dict(arm=a, seed=s, rc=0) for a in ("challenger", "champion") for s in (10, 11, 12)]
+    rows = [dict(arm=a, seed=s, rc=0, cp_leak=0, unhandled=0, missing_audit=False,
+                 summary_valid=True, official_ended=True, official_win=False, cap_lost=True,
+                 neural_ownership_pct=100) for a in ("challenger", "champion") for s in (10, 11, 12)]
     rows[1]["rc"] = 136  # challenger crashes on opening 11; champion completes
     same, seeds, dropped = es.drop_crashed_seed_pairs(rows, range(10, 13), 0)
     assert same == rows and seeds == [10, 11, 12] and dropped == []  # strict default unchanged
@@ -237,3 +241,87 @@ def test_bug198_crashed_opening_dropped_from_both_directions_only_when_opted_in(
     rows[5]["rc"] = -9
     with pytest.raises(RuntimeError):
         es.drop_crashed_seed_pairs(rows, range(10, 13), 1)
+
+
+def test_worker_cap_with_fleet_ready_metadata():
+    import fc_fleet_catalog as catalog
+    for vm in catalog.CPU_FLEET:
+        ready = {"name": vm.name, "machine_type": vm.machine_type, "usable": True}
+        assert es.effective_es_vm_workers(96, ready) == min(96, vm.vcpus)
+
+
+@pytest.mark.parametrize("index,mutation", [
+    (0, {"cp_leak": 1}), (1, {"cp_leak": 1}), (1, {"unhandled": 1}),
+    (1, {"missing_audit": True}), (1, {"neural_ownership_pct": 50}),
+    (1, {"summary_valid": False}), (0, {"rc": None}), (1, {"arm": "challenger"}),
+])
+def test_crash_cannot_hide_integrity_failure(index, mutation):
+    rows = [dict(arm=a, seed=10, rc=rc, cp_leak=0, unhandled=0, missing_audit=False,
+                 neural_ownership_pct=100, summary_valid=True, official_ended=True,
+                 official_win=False, cap_lost=True)
+            for a, rc in (("challenger", 136), ("champion", 0))]
+    rows[index].update(mutation)
+    with pytest.raises(ValueError):
+        es.drop_crashed_seed_pairs(rows, [10], 1)
+
+
+def test_generation_retries_missing_direction_and_binds_replay(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    import json
+
+    fleet = es.fc_eval_fleet
+    vms = [("a", "zone"), ("b", "zone")]
+    monkeypatch.setattr(fleet, "select_and_claim_vms", lambda **kw: (vms, [], "owner"))
+    monkeypatch.setattr(fleet, "_claim_heartbeat", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(fleet, "_boot_fleet_with_backfill", lambda *a, **kw: [{"name": n} for n, _ in vms])
+    monkeypatch.setattr(fleet, "_cleanup_remote_run_dirs", lambda *a, **kw: None)
+    monkeypatch.setattr(fleet, "_stop_vms_checked", lambda nodes: (nodes, []))
+    monkeypatch.setattr(fleet, "release_vm_claims", lambda *a, **kw: None)
+    monkeypatch.setattr(es, "build_es_update_checkpoints", lambda *a, **kw: {"delta_std": 0.1})
+    base = tmp_path / "base"
+    base.write_bytes(b"base")
+    args = SimpleNamespace(base_checkpoint=base, out_dir=tmp_path / "run", n_pairs=5,
+                           sigma=0.30, noise_seed_base=1, tag="test", vms=2, fleet_offset=0,
+                           binary=str(base), seed_start=10, seeds_per_pair=1, step_scale=.1)
+    def export(base, dest, k, seed, **kwargs):
+        paths = [dest / f"pair_{k:02d}_{sign}.cvfc" for sign in ("plus", "minus")]
+        for p in paths:
+            p.write_text(str(seed))
+        return paths
+    monkeypatch.setattr(es, "export_perturbed_pair", export)
+    attempts = []
+    def run(vm, *, pair_idx, out_dir, **kwargs):
+        if pair_idx == 0:
+            attempts.append(vm["name"])
+            if len(attempts) == 1 or out_dir.name == "fail":
+                raise OSError("worker lost")
+        p = out_dir / f"pair_{pair_idx:02d}_games.jsonl"
+        row = dict(seed=10, engine_hash=es.fc_eval.sha256_file(base), db_hash="d", lua_hash="l",
+                   major_civs={"0":"A"}, major_leaders={"0":"a"}, seat_civ="A", seat_leader="a",
+                   map="Pangaea", difficulty="king", seat=0, rc=0, cp_leak=0, unhandled=0,
+                   official_ended=True, missing_audit=False, neural_ownership_pct=100,
+                   summary_valid=True, official_win=False, non_time_win=False, cap_lost=False)
+        p.write_text("".join(json.dumps(dict(row, arm=a)) + "\n" for a in ("champion", "challenger")))
+        return p
+    monkeypatch.setattr(es, "_run_pair_on_vm", run)
+    assert es.run_es_generation(args)["n_pairs_valid"] == 5
+    assert len(attempts) == len(set(attempts)) == 2
+    args.aggregate_only = True
+    assert es.run_es_generation(args)["n_pairs_valid"] == 5
+    args.noise_seed_base += 1
+    with pytest.raises(RuntimeError, match="provenance"):
+        es.run_es_generation(args)
+    assert (args.out_dir / "pairs/pair_00_plus.cvfc").read_text() == "1"
+    args.noise_seed_base -= 1
+    with (args.out_dir / "pair_00_games.jsonl").open("a") as f:
+        f.write("\n")
+    with pytest.raises(RuntimeError, match="provenance"):
+        es.run_es_generation(args)
+    args.aggregate_only = False
+    args.out_dir = tmp_path / "fail"
+    attempts.clear()
+    with pytest.raises(RuntimeError, match="missing"):
+        es.run_es_generation(args)
+    assert len(attempts) == 2
+    assert not (args.out_dir / "es_gen_summary.json").exists()
