@@ -4243,5 +4243,27 @@ def test_bug206_eval_fleet_caps_workers_to_vcpus_and_raises_deity_timeout() -> N
     assert fc_eval_fleet.effective_eval_game_timeout("deity", requested_timeout=1800) == 1800
 
 
+def test_bug213_eval_fleet_passes_valid_timeout_flag_to_fc_eval() -> None:
+    """Bug #213 regression: fc_eval_fleet forwarded `--game-timeout` to remote `fc_eval.py`,
+    which only accepted `--timeout`, causing every shard to fail with argparse rc=2."""
+    import subprocess
+    import sys
+
+    fleet_src = Path("scripts/fc_eval_fleet.py").read_text(encoding="utf-8")
+    assert 'f"--timeout {eff_game_timeout}"' in fleet_src
+    assert 'f"--game-timeout {eff_game_timeout}"' not in fleet_src
+
+    eval_src = Path("scripts/fc_eval.py").read_text(encoding="utf-8")
+    assert '"--timeout", "--game-timeout"' in eval_src
+    # Verify fc_eval.py CLI help advertises both flags cleanly
+    proc = subprocess.run(
+        [sys.executable, "scripts/fc_eval.py", "--help"],
+        capture_output=True, text=True, check=True,
+    )
+    assert "--timeout" in proc.stdout
+    assert "--game-timeout" in proc.stdout
+
+
+
 
 

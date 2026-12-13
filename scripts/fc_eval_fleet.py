@@ -1965,7 +1965,7 @@ def _run_shard(
         f"--temp {args.temp}",
         f"--feat-schema {args.feat_schema}",
         f"--workers {eff_workers}",
-        f"--game-timeout {eff_game_timeout}",
+        f"--timeout {eff_game_timeout}",
         '--work-dir "$FC_WORK_DIR"',
         f"--out-dir {remote_out}",
         "--shard-only",

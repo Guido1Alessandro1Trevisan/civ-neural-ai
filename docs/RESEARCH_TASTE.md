@@ -1,7 +1,6 @@
 # CivRL Research Taste & Causal World Model (`docs/RESEARCH_TASTE.md`)
 > **Compact, living distillation of scientific judgment — NOT a chronological log.**
 > Keep under ~120 lines. Every principle carries **Evidence, Confidence, Applicability Conditions, and When to Reconsider** so experience sharpens judgment without turning into dogma. Original evidence stays in [`docs/LAB_BOOK.md`](LAB_BOOK.md) and `runs/scientific_registry.db`.
----
 ## 1. Causal World Model — Why Our Civ V AI Currently Wins or Loses
 
 Measured across `960001..960072` (72 fresh King seeds) and paired diagnostics (`cp_leak=0`, Quick speed, vanilla BNW):
@@ -62,8 +61,6 @@ Measured across `960001..960072` (72 fresh King seeds) and paired diagnostics (`
 | **Judge survival changes on capitals, and size win claims at 288+ pairs** | `MACRO=9` saved a net 11 then 10 capitals of 144 on two fresh panels while paired wins went `20/8` then `9/15`; wins among kept capitals swung `+10` then `-14` points. Pooled: capitals `54/33` (`p=0.03`), wins `29/23` (`p=0.49`). | Medium-High | A Path-2 change aimed at survival or early macro, at a 15% win base rate. | Win rate rises enough that 144 pairs resolve the expected effect, or a change targets conversion among kept capitals directly. |
 | **Measure the choice an intervention can change** | M11 raised trade-unit production priority. On a separate BC archive only 3/80 openings had two replicas decline food to the capital when international gold was also offered at T40–119. | High for logged menus | Assessing a proposed trade teacher. | Recheck on a new parent and verify route execution and delivery separately. |
 | **Composite-teacher distillation requires deferral KL anchoring + subsystem balancing** | `MACRO=3` defers on ~97% of `SUB_CITY_PURCHASE` queries (`govIdx=-1`, HOLD) and overrides `55x` more on `SUB_CITY_CITIZENS` (`387`) than `SUB_CITY_PURCHASE` (`7`); uniform CE on `sh_960001` lifted overall fit `42.9%->85.2%` while leaving `SUB_CITY_PURCHASE` at `0/7 (0%)`. | Medium-High | Distilling any partial/composite teacher into `PureCivFormer` across heterogeneous subsystems. | Teacher emits explicit labels on 100% of queries and all governed heads clear `>=75%` held-out top-1 unweighted. |
-
----
 
 ## 3. Second Self-Improvement Loop: Choosing Questions, Calibration & Anti-Dogma
 

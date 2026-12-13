@@ -3982,7 +3982,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--temp", type=float, default=0.0)
     ap.add_argument("--feat-schema", type=int, default=2)
     ap.add_argument("--workers", type=int, default=72)
-    ap.add_argument("--timeout", type=int, default=900)
+    ap.add_argument("--timeout", "--game-timeout", dest="timeout", type=int, default=900)
     ap.add_argument("--work-dir", default="/tmp/fc_eval_work")
     ap.add_argument("--out-dir", default="", help="Output directory for eval_games.jsonl & eval_summary.json")
     ap.add_argument("--no-record-fct1", action="store_true", help="Disable .fct1 recording (faster, omits Rocketry/Apollo/SS candidate funnel)")

@@ -67,13 +67,126 @@ ES_HEAD_NAMES: Tuple[str, ...] = (
     "cand_k.weight",
 )
 
+# Spatial / plan / memory / hex-bias bridge (~81.8k params) unlocking pointed-entity
+# tactical projection, relative hex bearing, acting-unit encoder, plan MLP, and hex biases.
+ES_BRIDGE_EXTRA_NAMES: Tuple[str, ...] = (
+    "plan_basis",
+    "plan_fc1.weight",
+    "plan_fc1.bias",
+    "mem_to_tok.weight",
+    "mem_to_tok.bias",
+    "act_fc1.weight",
+    "act_fc1.bias",
+    "act_fc2.weight",
+    "act_fc2.bias",
+    "act_norm.weight",
+    "rel_act_emb.weight",
+    "ptr_proj.weight",
+    "world_final_norm.weight",
+    "cand_in_norm.weight",
+    "world_blocks.0.hex_bias_geom",
+    "world_blocks.0.hex_bias_rel",
+    "world_blocks.1.hex_bias_geom",
+    "world_blocks.1.hex_bias_rel",
+    "world_blocks.2.hex_bias_geom",
+    "world_blocks.2.hex_bias_rel",
+    "world_blocks.3.hex_bias_geom",
+    "world_blocks.3.hex_bias_rel",
+    "world_blocks.4.hex_bias_geom",
+    "world_blocks.4.hex_bias_rel",
+    "world_blocks.5.hex_bias_geom",
+    "world_blocks.5.hex_bias_rel",
+    "action_blocks.0.ca_hex_bias_geom",
+    "action_blocks.1.ca_hex_bias_geom",
+)
 
-def compute_es_fitness(row: Mapping[str, Any]) -> float:
+ES_BRIDGE_NAMES: Tuple[str, ...] = ES_HEAD_NAMES + ES_BRIDGE_EXTRA_NAMES
+
+# Major 2D Transformer + GRU + PMA trunk matrices (~1.45M params) unlocked via EGGROLL
+# antithetic rank-r LoRA perturbations `(B @ A) / sqrt(r)` merged directly into `.cvfc v1`
+# weights (zero C++ / format change, exact antithetic symmetry, full-rank population step).
+ES_TRUNK_LORA_NAMES: Tuple[str, ...] = (
+    "world_blocks.2.qkv.weight",
+    "world_blocks.2.out_proj.weight",
+    "world_blocks.2.ffn.w_gate.weight",
+    "world_blocks.2.ffn.w_up.weight",
+    "world_blocks.2.ffn.w_down.weight",
+    "world_blocks.3.qkv.weight",
+    "world_blocks.3.out_proj.weight",
+    "world_blocks.3.ffn.w_gate.weight",
+    "world_blocks.3.ffn.w_up.weight",
+    "world_blocks.3.ffn.w_down.weight",
+    "world_blocks.4.qkv.weight",
+    "world_blocks.4.out_proj.weight",
+    "world_blocks.4.ffn.w_gate.weight",
+    "world_blocks.4.ffn.w_up.weight",
+    "world_blocks.4.ffn.w_down.weight",
+    "world_blocks.5.qkv.weight",
+    "world_blocks.5.out_proj.weight",
+    "world_blocks.5.ffn.w_gate.weight",
+    "world_blocks.5.ffn.w_up.weight",
+    "world_blocks.5.ffn.w_down.weight",
+    "action_blocks.0.sa_qkv.weight",
+    "action_blocks.0.sa_out.weight",
+    "action_blocks.0.ca_q.weight",
+    "action_blocks.0.ca_kv.weight",
+    "action_blocks.0.ca_out.weight",
+    "action_blocks.0.ffn.w_gate.weight",
+    "action_blocks.0.ffn.w_up.weight",
+    "action_blocks.0.ffn.w_down.weight",
+    "action_blocks.1.sa_qkv.weight",
+    "action_blocks.1.sa_out.weight",
+    "action_blocks.1.ca_q.weight",
+    "action_blocks.1.ca_kv.weight",
+    "action_blocks.1.ca_out.weight",
+    "action_blocks.1.ffn.w_gate.weight",
+    "action_blocks.1.ffn.w_up.weight",
+    "action_blocks.1.ffn.w_down.weight",
+    "mem_gru.weight_ih",
+    "mem_gru.weight_hh",
+    "world_pma.q_proj.weight",
+    "world_pma.kv_proj.weight",
+    "world_pma.out_proj.weight",
+    "world_pma.summary_proj.weight",
+)
+
+ES_PARAM_SCOPES: Tuple[str, ...] = ("head", "bridge", "trunk_lora")
+ES_FITNESS_MODES: Tuple[str, ...] = ("v1", "v2_tempo")
+
+
+def resolve_es_param_groups(
+    param_scope: str = "head",
+    state_dict: Optional[Mapping[str, torch.Tensor]] = None,
+) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+    """Return `(full_param_names, lora_param_names)` for the selected ES parameter scope.
+
+    When `state_dict` is provided, filters optional depth-dependent layers (e.g. `world_blocks.4..5`
+    in 6-layer vs 4-layer PureCivFormer) to keys actually present in the model.
+    """
+    scope = str(param_scope or "head").strip().lower()
+    if scope == "head":
+        full, lora = ES_HEAD_NAMES, ()
+    elif scope == "bridge":
+        full, lora = ES_BRIDGE_NAMES, ()
+    elif scope == "trunk_lora":
+        full, lora = ES_BRIDGE_NAMES, ES_TRUNK_LORA_NAMES
+    else:
+        raise ValueError(f"unsupported ES param_scope: {param_scope!r}")
+    if state_dict is not None:
+        full = tuple(n for n in full if n in state_dict)
+        lora = tuple(n for n in lora if n in state_dict)
+    return full, lora
+
+
+def compute_es_fitness(row: Mapping[str, Any], fitness_mode: str = "v1") -> float:
     """Strictly win-dominated terminal fitness scalar for CRN-ES.
 
-    Guarantees:
-      - Any official win (`>= 13.0`) strictly dominates any non-win (`<= 5.3`).
-      - Any capital-kept non-win (`>= 3.7`) strictly dominates any capital-lost game (`<= 2.3`).
+    Modes:
+      - `v1`: original linear survival + progress fitness (default).
+      - `v2_tempo`: strict win dominance (`>= 11.2` vs `<= 7.9`) + multiplicative
+        `survival * (1 + 0.45 * tempo)` eliminating passive-turtle traps on 0%-win
+        high-difficulty regimes via shrinkage K/D, T150/T200 science, Apollo/SS parts,
+        and alive-turn-normalized solvency/happiness penalties.
     """
     win = 1.0 if row.get("official_win") else 0.0
     nt_win = 1.0 if row.get("non_time_win") else 0.0
@@ -85,10 +198,35 @@ def compute_es_fitness(row: Mapping[str, Any]) -> float:
     t200_sci = float(row.get("t200_sci") or 0.0)
     kills = float(row.get("major_combat_kills") or 0.0)
     losses = float(row.get("major_combat_losses") or 0.0)
-    kd = kills / max(1.0, losses)
     bkr = float(row.get("bankrupt_turns") or 0.0)
     unh = float(row.get("unhappy_turns") or 0.0)
 
+    mode = str(fitness_mode or "v1").strip().lower()
+    if mode == "v2_tempo":
+        win_term = 12.0 * win + 3.0 * nt_win * max(0.0, (330.0 - end_t) / 100.0)
+        alive_t = max(20.0, min(cap_t, 330.0) if cap_lost else min(end_t, 330.0))
+        bkr_rate = min(1.0, max(0.0, bkr) / alive_t)
+        unh_rate = min(1.0, max(0.0, unh) / alive_t)
+        kd_shrunk = max(0.0, kills) / (max(0.0, losses) + 4.0)
+        apollo = 1.0 if (row.get("apollo_done") or row.get("apollo_done_turn")) else 0.0
+        t150_sci = float(row.get("t150_sci") or 0.0)
+        tempo = (
+            0.70 * min(1.0, max(0.0, ss_parts) / 6.0)
+            + 0.30 * apollo
+            + 0.60 * min(1.0, max(0.0, t200_sci) / 500.0)
+            + 0.40 * min(1.0, max(0.0, t150_sci) / 220.0)
+            + 0.50 * min(1.0, kd_shrunk / 1.25)
+        )
+        pen = 0.40 * bkr_rate + 0.40 * unh_rate
+        if not cap_lost:
+            body = 2.5 * (1.0 + 0.45 * tempo) + tempo - pen
+        else:
+            body = 1.2 * (min(max(0.0, cap_t), 330.0) / 330.0) + 0.60 * tempo - pen
+        return float(win_term + body)
+    if mode != "v1":
+        raise ValueError(f"unsupported ES fitness_mode: {fitness_mode!r}")
+
+    kd = kills / max(1.0, losses)
     win_term = 10.0 * win + 2.0 * nt_win * max(0.0, (330.0 - end_t) / 100.0)
     surv_term = 3.0 * cap_kept + 1.0 * (min(cap_t, 330.0) / 330.0 if cap_lost else 1.0)
     prog_term = (
@@ -155,6 +293,7 @@ def init_lm_ma_es_state(
         "dim": dim,
         "m": m,
         "gen": int(n_active),
+        "csa_step": 0,
         "n_active": int(n_active),
         "sigma": float(sigma),
         "sigma_init": float(sigma),
@@ -249,11 +388,16 @@ def lm_ma_es_update_state(
         cc = min(0.5, max(0.03, cc))
         M_new[j] = (1.0 - cc) * M_new[j] + math.sqrt(cc * (2.0 - cc)) * d_w
 
-    # CSA step-size update relative to expected chi_n norm sqrt(dim)
+    # CSA step-size update relative to bias-corrected expected chi_n norm:
+    # Starting from p_sigma(0)=0, under the isotropic null Var(p_sigma(t)_i) = 1 - (1 - c_sigma)^(2t),
+    # so dividing ||p_sigma(t)|| by sqrt(1 - (1 - c_sigma)^(2t)) removes deterministic early-gen decay.
     chi_n = math.sqrt(float(dim)) * (1.0 - 1.0 / (4.0 * dim) + 1.0 / (21.0 * dim * dim))
+    csa_step = int(state.get("csa_step", 0)) + 1
+    bias_corr = math.sqrt(max(1e-12, 1.0 - (1.0 - float(c_sigma)) ** (2 * csa_step)))
     p_norm = float(p_sigma.norm().item())
+    p_norm_corr = p_norm / bias_corr
     sigma_0 = float(state.get("sigma_init", state["sigma"]))
-    sigma_raw = float(state["sigma"]) * math.exp((c_sigma / d_sigma) * (p_norm / chi_n - 1.0))
+    sigma_raw = float(state["sigma"]) * math.exp((c_sigma / d_sigma) * (p_norm_corr / chi_n - 1.0))
     sigma_new = max(0.5 * sigma_0, min(1.8 * sigma_0, sigma_raw))
 
     gen_next = int(state.get("gen", 0)) + 1
@@ -262,13 +406,15 @@ def lm_ma_es_update_state(
         "dim": dim,
         "m": m,
         "gen": gen_next,
+        "csa_step": csa_step,
         "n_active": min(m, int(state.get("n_active", 0)) + 1),
         "sigma": sigma_new,
         "sigma_init": sigma_0,
         "p_sigma": p_sigma,
         "M": M_new,
         "param_names": list(state.get("param_names", ES_HEAD_NAMES)),
-        "last_p_sigma_ratio": round(p_norm / chi_n, 5),
+        "last_p_sigma_ratio": round(p_norm_corr / chi_n, 5),
+        "last_p_sigma_raw_ratio": round(p_norm / chi_n, 5),
     }
 
 
@@ -277,8 +423,10 @@ def make_perturbation(
     seed: int,
     param_names: Sequence[str] = ES_HEAD_NAMES,
     lm_state: Optional[Mapping[str, Any]] = None,
+    lora_names: Sequence[str] = (),
+    lora_rank: int = 4,
 ) -> Dict[str, torch.Tensor]:
-    """Deterministically generate unit-Gaussian (or LM-MA-ES transformed) noise tensors keyed by param name."""
+    """Deterministically generate unit-RMS noise tensors (full-rank + optional EGGROLL rank-r LoRA)."""
     g = torch.Generator().manual_seed(int(seed))
     eps: Dict[str, torch.Tensor] = {}
     for name in param_names:
@@ -288,7 +436,18 @@ def make_perturbation(
     if lm_state is not None:
         z_flat = _flatten_params(eps, param_names=param_names)
         d_flat = lm_ma_es_transform(z_flat, lm_state)
-        return _unflatten_params(d_flat, base_state, param_names=param_names)
+        eps = _unflatten_params(d_flat, base_state, param_names=param_names)
+    for name in lora_names:
+        if name not in base_state:
+            raise KeyError(f"ES LoRA parameter {name!r} missing from PureCivFormer state_dict")
+        shape = tuple(base_state[name].shape)
+        if len(shape) != 2:
+            raise ValueError(f"ES LoRA parameter {name!r} must be 2D, got {shape}")
+        out_dim, in_dim = shape
+        r = max(1, min(int(lora_rank), out_dim, in_dim))
+        B = torch.randn((out_dim, r), generator=g, dtype=torch.float32)
+        A = torch.randn((r, in_dim), generator=g, dtype=torch.float32)
+        eps[name] = (B @ A) / math.sqrt(float(r))
     return eps
 
 
@@ -301,13 +460,16 @@ def export_perturbed_pair(
     param_names: Sequence[str] = ES_HEAD_NAMES,
     lm_state: Optional[Mapping[str, Any]] = None,
     *,
+    lora_names: Sequence[str] = (),
+    lora_rank: int = 4,
+    trunk_sigma_mult: float = 0.35,
     base_sd: Optional[Mapping[str, torch.Tensor]] = None,
     model: Optional[Any] = None,
 ) -> Tuple[Path, Path]:
     """Export antithetic `(theta + sigma*rms*eps, theta - sigma*rms*eps)` `.cvfc` checkpoints.
 
     When `base_sd` and `model` are provided (e.g. thread-local reused PureCivFormer),
-    skips redundant `load_cvfc_binary()` disk reads and perturbs only `param_names` in-place
+    skips redundant `load_cvfc_binary()` disk reads and perturbs only active params in-place
     before restoring `base_sd`.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -316,7 +478,15 @@ def export_perturbed_pair(
         base_sd = {k: v.detach().clone() for k, v in m_base.state_dict().items()}
     else:
         m_base = None
-    eps = make_perturbation(base_sd, noise_seed, param_names=param_names, lm_state=lm_state)
+    eps = make_perturbation(
+        base_sd,
+        noise_seed,
+        param_names=param_names,
+        lm_state=lm_state,
+        lora_names=lora_names,
+        lora_rank=lora_rank,
+    )
+    lora_set = set(lora_names)
 
     reused_model = model if model is not None else m_base
     if reused_model is None:
@@ -329,7 +499,8 @@ def export_perturbed_pair(
             with torch.no_grad():
                 for n, e in eps.items():
                     p = param_map[n]
-                    scale = float(sigma) * _tensor_rms(base_sd[n])
+                    mult = float(trunk_sigma_mult) if n in lora_set else 1.0
+                    scale = float(sigma) * mult * _tensor_rms(base_sd[n])
                     p.copy_(base_sd[n] + sign * scale * e.to(dtype=p.dtype))
             out_p = out_dir / f"pair_{pair_idx:02d}_{label}.cvfc"
             export_cvfc_binary(reused_model, str(out_p))
@@ -368,6 +539,9 @@ def build_es_update_checkpoints(
     param_names: Sequence[str] = ES_HEAD_NAMES,
     lm_state: Optional[Mapping[str, Any]] = None,
     lm_state_out: Optional[Path] = None,
+    lora_names: Sequence[str] = (),
+    lora_rank: int = 4,
+    trunk_sigma_mult: float = 0.35,
 ) -> Dict[str, Any]:
     """Construct `es_real.cvfc` and `es_perm.cvfc` with IDENTICAL per-tensor RMS step norm."""
     if len(pair_noise_seeds) != len(pair_deltas) or not pair_deltas:
@@ -383,16 +557,25 @@ def build_es_update_checkpoints(
 
     m_base = load_cvfc_binary(str(base_ckpt))
     base_sd = {k: v.detach().clone() for k, v in m_base.state_dict().items()}
+    all_active_names = list(param_names) + list(lora_names)
+    lora_set = set(lora_names)
 
     def _apply(weights: Sequence[float], out_path: Path) -> Dict[str, float]:
         accum: Dict[str, torch.Tensor] = {
-            n: torch.zeros_like(base_sd[n], dtype=torch.float32) for n in param_names
+            n: torch.zeros_like(base_sd[n], dtype=torch.float32) for n in all_active_names
         }
         for nseed, w in zip(pair_noise_seeds, weights):
             if abs(float(w)) < 1e-12:
                 continue
-            eps = make_perturbation(base_sd, int(nseed), param_names=param_names, lm_state=lm_state)
-            for n in param_names:
+            eps = make_perturbation(
+                base_sd,
+                int(nseed),
+                param_names=param_names,
+                lm_state=lm_state,
+                lora_names=lora_names,
+                lora_rank=lora_rank,
+            )
+            for n in all_active_names:
                 accum[n].add_(eps[n], alpha=float(w))
 
         m = load_cvfc_binary(str(base_ckpt))
@@ -404,7 +587,8 @@ def build_es_update_checkpoints(
                 g_t = accum[n]
                 g_rms = float(g_t.pow(2).mean().sqrt().item())
                 if g_rms > 1e-12:
-                    target_rms = float(step_scale) * _tensor_rms(base_sd[n])
+                    mult = float(trunk_sigma_mult) if n in lora_set else 1.0
+                    target_rms = float(step_scale) * mult * _tensor_rms(base_sd[n])
                     delta_t = g_t * (target_rms / g_rms)
                     p.copy_(base_sd[n] + delta_t.to(dtype=p.dtype))
                     step_norms[n] = float(delta_t.pow(2).mean().sqrt().item())
@@ -491,7 +675,11 @@ def allocate_eval_arms(arms: Sequence[str], workers: Sequence[str]) -> Dict[str,
     return {name: list(workers[i::len(arms)]) for i, name in enumerate(arms)}
 
 
-def summarize_antithetic_pair(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+def summarize_antithetic_pair(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    fitness_mode: str = "v1",
+) -> Dict[str, Any]:
     """Compute exact matched-seed antithetic delta `F(plus) - F(minus)` from `fishtest` rows."""
     plus_by_seed: Dict[int, Mapping[str, Any]] = {}
     minus_by_seed: Dict[int, Mapping[str, Any]] = {}
@@ -528,8 +716,8 @@ def summarize_antithetic_pair(rows: Sequence[Mapping[str, Any]]) -> Dict[str, An
     for s in common:
         rp = plus_by_seed[s]
         rm = minus_by_seed[s]
-        fp = compute_es_fitness(rp)
-        fm = compute_es_fitness(rm)
+        fp = compute_es_fitness(rp, fitness_mode=fitness_mode)
+        fm = compute_es_fitness(rm, fitness_mode=fitness_mode)
         deltas.append(fp - fm)
         wp = bool(rp.get("official_win"))
         wm = bool(rm.get("official_win"))
@@ -807,12 +995,29 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
 
     n_pairs = int(args.n_pairs)
     algo = str(getattr(args, "algo", "crn-es") or "crn-es").strip().lower()
+    param_scope = str(getattr(args, "param_scope", "head") or "head").strip().lower()
+    _base_sd_for_scope: Optional[Dict[str, torch.Tensor]] = None
+    if param_scope != "head" and base_ckpt.is_file():
+        _m_scope = load_cvfc_binary(str(base_ckpt))
+        _base_sd_for_scope = {k: v.detach().clone() for k, v in _m_scope.state_dict().items()}
+        del _m_scope
+    param_names, lora_names = resolve_es_param_groups(param_scope, state_dict=_base_sd_for_scope)
+    lora_rank = int(getattr(args, "lora_rank", 4) or 4)
+    trunk_sigma_mult = float(getattr(args, "trunk_sigma_mult", 0.35) or 0.35)
+    fitness_mode = str(getattr(args, "fitness_mode", "v1") or "v1").strip().lower()
+    if fitness_mode not in ES_FITNESS_MODES:
+        raise ValueError(f"unsupported ES fitness_mode: {fitness_mode!r}")
+
     lm_state: Optional[Dict[str, Any]] = None
     lm_state_out: Optional[Path] = None
     if algo == "lm-ma-es":
         lm_in = str(getattr(args, "lm_state_in", "") or "").strip()
         if lm_in:
             lm_state = torch.load(lm_in, map_location="cpu", weights_only=False)
+            if list(lm_state.get("param_names", ES_HEAD_NAMES)) != list(param_names):
+                raise ValueError(
+                    f"lm_state_in param_names mismatch for param_scope={param_scope!r}"
+                )
         else:
             m_b = load_cvfc_binary(str(base_ckpt))
             base_sd = {k: v.detach().clone() for k, v in m_b.state_dict().items()}
@@ -825,11 +1030,12 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
                         continue
                     a_p, b_p = item.split(":", 1)
                     pairs_list.append((Path(a_p.strip()), Path(b_p.strip())))
-                warm_dirs = warm_directions_from_checkpoints(pairs_list)
+                warm_dirs = warm_directions_from_checkpoints(pairs_list, param_names=param_names)
             lm_state = init_lm_ma_es_state(
                 base_sd,
                 sigma=float(args.sigma),
                 memory=int(getattr(args, "lm_memory", 10) or 10),
+                param_names=param_names,
                 warm_directions=warm_dirs,
             )
         lm_out_arg = str(getattr(args, "lm_state_out", "") or "").strip()
@@ -839,8 +1045,9 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
         eff_sigma = float(args.sigma)
 
     print(
-        f"[{algo}] Exporting {n_pairs} antithetic pairs (sigma={eff_sigma}, "
-        f"noise_seed_base={args.noise_seed_base}, lm_active={lm_state['n_active'] if lm_state else 0}) from {base_ckpt}...",
+        f"[{algo}] Exporting {n_pairs} antithetic pairs (scope={param_scope}, lora_rank={lora_rank if lora_names else 0}, "
+        f"fitness={fitness_mode}, sigma={eff_sigma}, noise_seed_base={args.noise_seed_base}, "
+        f"lm_active={lm_state['n_active'] if lm_state else 0}) from {base_ckpt}...",
         flush=True,
     )
     replay = getattr(args, "aggregate_only", False)
@@ -852,6 +1059,13 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
                       stride=int(getattr(args, "pair_seed_stride", 0)), size=args.seeds_per_pair,
                       maps=getattr(args, "maps", None), turns=getattr(args, "turns", None),
                       step_scale=float(args.step_scale), pairs=[])
+    if param_scope != "head":
+        provenance["param_scope"] = param_scope
+        if lora_names:
+            provenance["lora_rank"] = lora_rank
+            provenance["trunk_sigma_mult"] = trunk_sigma_mult
+    if fitness_mode != "v1":
+        provenance["fitness_mode"] = fitness_mode
     if lm_state is not None:
         provenance["lm"] = dict(memory=getattr(args, "lm_memory", 10),
                                 state=fc_eval.sha256_file(Path(lm_in)) if lm_in else None,
@@ -892,12 +1106,16 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
                     mdl = load_cvfc_binary(str(base_ckpt))
                     tl.model = mdl
                 p_plus, p_minus = export_perturbed_pair(
-                    base_ckpt, pairs_dir, k, nseed, sigma=eff_sigma, lm_state=lm_state,
+                    base_ckpt, pairs_dir, k, nseed, sigma=eff_sigma,
+                    param_names=param_names, lm_state=lm_state,
+                    lora_names=lora_names, lora_rank=lora_rank, trunk_sigma_mult=trunk_sigma_mult,
                     base_sd=shared_base_sd, model=mdl,
                 )
             else:
                 p_plus, p_minus = export_perturbed_pair(
-                    base_ckpt, pairs_dir, k, nseed, sigma=eff_sigma, lm_state=lm_state,
+                    base_ckpt, pairs_dir, k, nseed, sigma=eff_sigma,
+                    param_names=param_names, lm_state=lm_state,
+                    lora_names=lora_names, lora_rank=lora_rank, trunk_sigma_mult=trunk_sigma_mult,
                 )
             hashes = [fc_eval.sha256_file(p_plus), fc_eval.sha256_file(p_minus)]
             return (k, nseed, p_plus, p_minus, hashes)
@@ -1154,7 +1372,7 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
             seeds=kept_seeds, difficulty=es_difficulty(args),
             engine_hash=engine_hash,
         )
-        st = summarize_antithetic_pair(rows)
+        st = summarize_antithetic_pair(rows, fitness_mode=fitness_mode)
         if st["bad_rows"] or st["n_paired"] != len(kept_seeds):
             raise RuntimeError(f"invalid antithetic pair {k}")
         st["dropped_crashed_seeds"] = crashed
@@ -1182,14 +1400,22 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
         out_real=out_real,
         out_perm=out_perm,
         perm_seed=int(args.noise_seed_base) + 77777,
+        param_names=param_names,
         lm_state=lm_state,
         lm_state_out=lm_state_out,
+        lora_names=lora_names,
+        lora_rank=lora_rank,
+        trunk_sigma_mult=trunk_sigma_mult,
     )
 
     summary = {
         "tag": args.tag,
         "base_checkpoint": str(base_ckpt),
         "binary": str(args.binary),
+        "param_scope": param_scope,
+        "lora_rank": lora_rank if lora_names else 0,
+        "trunk_sigma_mult": trunk_sigma_mult if lora_names else 0.0,
+        "fitness_mode": fitness_mode,
         "sigma": float(args.sigma),
         "step_scale": float(args.step_scale),
         "seed_start": int(args.seed_start),
@@ -1253,6 +1479,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--lm-memory", type=int, default=10, help="Number of LM-MA-ES low-rank direction vectors m")
     ap.add_argument("--lm-warm-pairs", default="", help="Comma-separated ckptA:ckptB pairs to warm-start LM-MA-ES M")
     ap.add_argument("--lm-use-csa-sigma", action="store_true", help="Use CSA-adapted sigma from LM-MA-ES state")
+    ap.add_argument("--param-scope", default="head", choices=ES_PARAM_SCOPES,
+                    help="Parameter subspace to optimize: head (59k), bridge (141k), or trunk_lora (bridge + EGGROLL rank-r LoRA on 1.45M trunk)")
+    ap.add_argument("--lora-rank", type=int, default=4,
+                    help="Low-rank EGGROLL perturbation rank r for trunk_lora mode (default: 4)")
+    ap.add_argument("--trunk-sigma-mult", type=float, default=0.35,
+                    help="Relative perturbation/step multiplier on trunk_lora matrices vs head/bridge (default: 0.35)")
+    ap.add_argument("--fitness-mode", default="v1", choices=ES_FITNESS_MODES,
+                    help="ES terminal fitness mode: v1 (default) or v2_tempo (multiplicative survival*tempo for high difficulties)")
     args = ap.parse_args(argv)
     run_es_generation(args)
     return 0

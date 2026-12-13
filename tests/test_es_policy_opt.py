@@ -496,3 +496,94 @@ def test_es_keep_warm_handoff_keeps_healthy_vms_on_success_and_stops_all_on_fail
         es.run_es_generation(args2)
     assert marked_warm == []
     assert stopped == vms
+
+
+def test_lm_ma_es_csa_bias_correction_eliminates_gen1_null_decay():
+    """Council Finding E regression: un-bias-corrected p_sigma(0)=0 forced ratio~0.661 on Gen 1."""
+    dim = 12000
+    base = {"w": torch.zeros(dim)}
+    st = es.init_lm_ma_es_state(base, sigma=0.22, memory=6, param_names=["w"], warm_directions=[torch.ones(dim)])
+    assert st["csa_step"] == 0
+    g = torch.Generator().manual_seed(12345)
+    zs = [torch.randn(dim, generator=g) for _ in range(16)]
+    ws = [float((i % 2) * 2 - 1) for i in range(16)]
+    st1 = es.lm_ma_es_update_state(st, zs, ws)
+    assert st1["csa_step"] == 1
+    # Raw ratio is ~0.661 under null, bias-corrected ratio must be ~1.000
+    assert 0.63 < st1["last_p_sigma_raw_ratio"] < 0.69
+    assert 0.96 < st1["last_p_sigma_ratio"] < 1.04
+    assert abs(st1["sigma"] - 0.22) < 0.005
+
+
+def test_eggroll_trunk_lora_antithetic_symmetry_rank_and_matched_causal_control(tmp_path: Path):
+    m = PureCivFormer()
+    base = tmp_path / "base.cvfc"
+    export_cvfc_binary(m, str(base))
+    mb = load_cvfc_binary(str(base)).state_dict()
+
+    p_names, l_names = es.resolve_es_param_groups("trunk_lora", state_dict=mb)
+    assert len(p_names) >= len(es.ES_HEAD_NAMES) + 20
+    assert len(l_names) >= 30
+    active_params = sum(int(mb[n].numel()) for n in p_names + l_names)
+    assert active_params > 1_100_000  # Unlocks >75% of 4-layer PureCivFormer (and >88% of 6-layer G8)
+
+    eps = es.make_perturbation(mb, 2026, param_names=p_names, lora_names=l_names, lora_rank=4)
+    sample_lora = eps["action_blocks.0.sa_qkv.weight"]
+    assert int(torch.linalg.matrix_rank(sample_lora).item()) == 4
+    # Entrywise variance ~= 1.0 across all LoRA matrices
+    rms_vals = [float(eps[n].pow(2).mean().sqrt().item()) for n in l_names]
+    assert 0.7 < sum(rms_vals) / len(rms_vals) < 1.3
+
+    p_plus, p_minus = es.export_perturbed_pair(
+        base, tmp_path / "pairs", 0, 2026, sigma=0.22,
+        param_names=p_names, lora_names=l_names, lora_rank=4, trunk_sigma_mult=0.30,
+    )
+    mp = load_cvfc_binary(str(p_plus)).state_dict()
+    mm = load_cvfc_binary(str(p_minus)).state_dict()
+    for n in ("logit_hid.weight", "ptr_proj.weight", "world_blocks.2.qkv.weight", "action_blocks.1.ffn.w_down.weight", "mem_gru.weight_ih"):
+        assert not torch.allclose(mp[n], mb[n])
+        assert torch.allclose(0.5 * (mp[n] + mm[n]), mb[n], atol=1e-5)
+    # Untouched early world block remains bit-identical
+    assert torch.equal(mp["world_blocks.0.qkv.weight"], mb["world_blocks.0.qkv.weight"])
+
+    out_r = tmp_path / "es_real.cvfc"
+    out_p = tmp_path / "es_perm.cvfc"
+    seeds = list(range(5001, 5021))
+    deltas = [((-1.0) ** i) * (0.5 + 0.1 * i) for i in range(len(seeds))]
+    meta = es.build_es_update_checkpoints(
+        base, seeds, deltas, step_scale=0.10, out_real=out_r, out_perm=out_p,
+        param_names=p_names, lora_names=l_names, lora_rank=4, trunk_sigma_mult=0.30,
+    )
+    assert abs(meta["step_rms_real_mean"] - meta["step_rms_perm_mean"]) < 1e-5
+    mr = load_cvfc_binary(str(out_r)).state_dict()
+    mperm = load_cvfc_binary(str(out_p)).state_dict()
+    # Population aggregation across 20 rank-4 pairs produces a high-rank (>4) trunk update!
+    delta_w = mr["action_blocks.0.sa_qkv.weight"] - mb["action_blocks.0.sa_qkv.weight"]
+    assert int(torch.linalg.matrix_rank(delta_w).item()) > 16
+    assert not torch.allclose(mr["action_blocks.0.sa_qkv.weight"], mperm["action_blocks.0.sa_qkv.weight"])
+
+
+def test_es_fitness_v2_tempo_strict_win_dominance_and_anti_turtle():
+    worst_win = es.compute_es_fitness({
+        "official_win": True, "non_time_win": False, "end_turn": 330,
+        "cap_lost": True, "cap_loss_turn": 20, "ss_parts_added": 0, "t150_sci": 0, "t200_sci": 0,
+        "major_combat_kills": 0, "major_combat_losses": 50, "bankrupt_turns": 20, "unhappy_turns": 20,
+    }, fitness_mode="v2_tempo")
+    best_non_win = es.compute_es_fitness({
+        "official_win": False, "non_time_win": False, "end_turn": 330,
+        "cap_lost": False, "apollo_done": True, "ss_parts_added": 6, "t150_sci": 300, "t200_sci": 700,
+        "major_combat_kills": 80, "major_combat_losses": 0, "bankrupt_turns": 0, "unhappy_turns": 0,
+    }, fitness_mode="v2_tempo")
+    passive_turtle = es.compute_es_fitness({
+        "official_win": False, "cap_lost": False, "end_turn": 330,
+        "apollo_done": False, "ss_parts_added": 0, "t150_sci": 30, "t200_sci": 100,
+        "major_combat_kills": 1, "major_combat_losses": 0, "bankrupt_turns": 60, "unhappy_turns": 80,
+    }, fitness_mode="v2_tempo")
+    active_contender = es.compute_es_fitness({
+        "official_win": False, "cap_lost": False, "end_turn": 330,
+        "apollo_done": True, "ss_parts_added": 3, "t150_sci": 180, "t200_sci": 420,
+        "major_combat_kills": 20, "major_combat_losses": 20, "bankrupt_turns": 15, "unhappy_turns": 15,
+    }, fitness_mode="v2_tempo")
+    assert worst_win > best_non_win + 3.0
+    assert active_contender > passive_turtle + 3.0
+
