@@ -1712,8 +1712,11 @@ def screen_checkpoints_on_shards(
             cm = np.asarray(z["cand_mask"], dtype=bool)
             valid_idx = np.flatnonzero(cm.sum(axis=-1) >= 2)
             if max_rows_per_shard > 0 and len(valid_idx) > max_rows_per_shard:
-                # Re-use exact indices by taking a deterministic head slice when metadata keys needed
-                valid_idx = valid_idx[:max_rows_per_shard]
+                # Bug #242 fix: use deterministic uniform strided sampling across the full shard
+                # so contiguous-episode shards preserve ALL openings and mixed win/loss pairs
+                # (a contiguous head slice `[:max_rows_per_shard]` only saw 2-3 episodes -> n_mixed=0).
+                sel_pos = np.linspace(0, len(valid_idx) - 1, int(max_rows_per_shard), dtype=np.int64)
+                valid_idx = valid_idx[sel_pos]
                 sl = {k: np.asarray(z[k][valid_idx]) for k in z.files if k in sl or k in extra_keys}
             else:
                 for k in extra_keys:

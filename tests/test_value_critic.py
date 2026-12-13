@@ -245,4 +245,27 @@ def test_bug234_varlen_l192_source_seed_grouping_and_cap_risk_sentinel_safety(tm
     assert res_r["final_eval"]["by_phase"]["t100_199"]["n_mixed_openings"] == 2
     assert res_p["final_eval"]["by_phase"]["t100_199"]["n_mixed_openings"] == 2
     assert np.isfinite(res_p["history"][0]["train"]["cap_loss"]) and res_p["history"][0]["train"]["cap_loss"] >= 0.0
+    assert res_r["save_best_epoch"] is True
+    assert res_r["best_epoch"] == 1
+    saved = torch.load(tmp_path / "cr.pt", map_location="cpu", weights_only=False)
+    assert saved["best_epoch"] == 1 and saved["save_best_epoch"] is True
+
+
+def test_critic_val_selection_score_prefers_higher_ranking_and_cap_risk():
+    ev_peak = {
+        "by_phase": {
+            "t100_199": {"within_opening_acc": 0.7628, "pooled_auroc": 0.7420},
+            "t60_99": {"within_opening_acc": 0.6923, "pooled_auroc": 0.6970},
+        },
+        "cap_risk_20t_auroc": 0.9148,
+    }
+    ev_overfit = {
+        "by_phase": {
+            "t100_199": {"within_opening_acc": 0.6667, "pooled_auroc": 0.7378},
+            "t60_99": {"within_opening_acc": 0.6795, "pooled_auroc": 0.6900},
+        },
+        "cap_risk_20t_auroc": 0.9152,
+    }
+    assert vc._critic_val_selection_score(ev_peak) > vc._critic_val_selection_score(ev_overfit)
+
 

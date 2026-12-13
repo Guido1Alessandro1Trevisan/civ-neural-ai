@@ -657,6 +657,23 @@ def evaluate_critic_go_gate(real_eval: Mapping[str, Any], perm_eval: Mapping[str
     }
 
 
+def _critic_val_selection_score(ev: Mapping[str, Any]) -> float:
+    """Composite validation selection score used for best-epoch checkpointing.
+
+    Prioritizes mid-game within-opening ranking (`t100_199`), early-mid ranking (`t60_99`),
+    and 20-turn capital-risk AUROC (`cap_risk_20t_auroc`), with a tiny `pooled_auroc` tie-breaker.
+    Prevents late-epoch overfitting when unfreezing top transformer blocks (observed on pred_0177 u2 ep4-5).
+    """
+    by_p = ev.get("by_phase") or {}
+    r100 = by_p.get("t100_199") or {}
+    r60 = by_p.get("t60_99") or {}
+    w100 = float(r100.get("within_opening_acc") or 0.0)
+    w60 = float(r60.get("within_opening_acc") or 0.0)
+    cap_auc = float(ev.get("cap_risk_20t_auroc") or 0.0)
+    p_auc = float(r100.get("pooled_auroc") or 0.0)
+    return 0.70 * w100 + 0.15 * w60 + 0.15 * cap_auc + 1e-4 * p_auc
+
+
 def train_one_arm(
     *,
     base_checkpoint: Path,
@@ -675,6 +692,7 @@ def train_one_arm(
     cap_risk_weight: float = 0.5,
     seed: int = 42,
     use_bf16: bool = True,
+    save_best_epoch: bool = True,
 ) -> Dict[str, Any]:
     torch.manual_seed(int(seed))
     rng = np.random.default_rng(int(seed))
@@ -689,6 +707,10 @@ def train_one_arm(
     opt = torch.optim.AdamW(param_groups, weight_decay=float(weight_decay))
 
     history: List[Dict[str, Any]] = []
+    best_score: float = -1e9
+    best_epoch: int = 0
+    best_state: Optional[Dict[str, torch.Tensor]] = None
+    best_eval: Optional[Dict[str, Any]] = None
     t0 = time.time()
     train_openings = _opening_ids(train_data)
     l_max = int(train_data["world_feat"].shape[1])
@@ -731,6 +753,13 @@ def train_one_arm(
             steps += 1
         win_v, cap_v = _predict_all(critic, val_data, device=device, batch_size=batch_size, use_bf16=use_bf16)
         ev = evaluate_predictions(win_v, cap_v, val_data)
+        val_sel_score = _critic_val_selection_score(ev)
+        is_best = bool(best_state is None or val_sel_score > best_score + 1e-12)
+        if save_best_epoch and is_best:
+            best_score = float(val_sel_score)
+            best_epoch = int(ep)
+            best_state = {k: v.detach().cpu().clone() for k, v in critic.state_dict().items()}
+            best_eval = ev
         ep_row = {
             "epoch": ep,
             "steps": steps,
@@ -738,28 +767,46 @@ def train_one_arm(
             "train": {k: round(v / max(1, steps), 5) for k, v in sums.items()},
             "val_t100_199": ev["by_phase"]["t100_199"],
             "val_cap_risk_auroc": ev["cap_risk_20t_auroc"],
+            "val_sel_score": round(float(val_sel_score), 6),
+            "is_best_epoch": bool(is_best if save_best_epoch else ep == int(epochs)),
         }
         history.append(ep_row)
         print(
             f"[value-critic:{out_pt.stem}] ep={ep}/{epochs} loss={ep_row['train']['loss']:.4f} "
             f"val_within={ep_row['val_t100_199']['within_opening_acc']} "
             f"val_auroc={ep_row['val_t100_199']['pooled_auroc']} "
-            f"cap20_auroc={ep_row['val_cap_risk_auroc']}",
+            f"cap20_auroc={ep_row['val_cap_risk_auroc']} sel={ep_row['val_sel_score']:.4f}"
+            f"{' *BEST*' if ep_row['is_best_epoch'] else ''}",
             flush=True,
         )
 
     out_pt.parent.mkdir(parents=True, exist_ok=True)
+    if save_best_epoch and best_state is not None and best_eval is not None:
+        save_state = best_state
+        final_eval = best_eval
+        selected_epoch = best_epoch
+    else:
+        save_state = critic.state_dict()
+        win_v, cap_v = _predict_all(critic, val_data, device=device, batch_size=batch_size, use_bf16=use_bf16)
+        final_eval = evaluate_predictions(win_v, cap_v, val_data)
+        selected_epoch = int(epochs)
     torch.save(
         {
             "base_checkpoint": str(base_checkpoint),
             "unfreeze_top_blocks": int(unfreeze_top_blocks),
-            "state_dict": critic.state_dict(),
+            "best_epoch": int(selected_epoch),
+            "save_best_epoch": bool(save_best_epoch),
+            "state_dict": save_state,
         },
         str(out_pt),
     )
-    win_v, cap_v = _predict_all(critic, val_data, device=device, batch_size=batch_size, use_bf16=use_bf16)
-    final_eval = evaluate_predictions(win_v, cap_v, val_data)
-    return {"history": history, "final_eval": final_eval, "checkpoint_pt": str(out_pt)}
+    return {
+        "history": history,
+        "final_eval": final_eval,
+        "best_epoch": int(selected_epoch),
+        "save_best_epoch": bool(save_best_epoch),
+        "checkpoint_pt": str(out_pt),
+    }
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -778,6 +825,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--cap-risk-weight", type=float, default=0.5)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--perm-seed", type=int, default=20261213)
+    ap.add_argument("--no-save-best-epoch", action="store_false", dest="save_best_epoch", default=True)
     ap.add_argument("--device", default="auto", choices=("auto", "cuda", "cpu"))
     args = ap.parse_args(argv)
 
@@ -819,6 +867,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cap_risk_weight=float(args.cap_risk_weight),
         seed=int(args.seed),
         use_bf16=use_bf16,
+        save_best_epoch=bool(args.save_best_epoch),
     )
     perm_res = train_one_arm(
         base_checkpoint=Path(args.base_checkpoint),
@@ -836,6 +885,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         cap_risk_weight=float(args.cap_risk_weight),
         seed=int(args.seed),
         use_bf16=use_bf16,
+        save_best_epoch=bool(args.save_best_epoch),
     )
     gate = evaluate_critic_go_gate(real_res["final_eval"], perm_res["final_eval"])
     report = {

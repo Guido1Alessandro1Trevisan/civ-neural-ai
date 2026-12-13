@@ -620,3 +620,82 @@ def test_bug241_screen_checkpoints_on_shards_uses_chosen_idx(tmp_path: Path, mon
     assert len(rep["ranked_subsets"]) == 1
     assert set(rep["ranked_subsets"][0]["members"]) == {"a", "b"}
 
+
+def test_bug242_screen_checkpoints_on_shards_preserves_mixed_openings_across_contiguous_episodes(tmp_path, monkeypatch):
+    """Bug #242 regression: contiguous-episode shards sliced with [:max_rows] saw only the
+    first 2-3 episodes -> n_mixed_openings=0 & delta_D_vs_primary=0.0. Strided sampling must
+    preserve mixed win/loss openings across the full shard."""
+    import fc_distill_ensemble as distill_ens
+
+    # 32 rows: 2 openings x (8 winning rows then 8 losing rows) stored contiguously.
+    # A head-slice [:8] would only see seed 101 wins (n_mixed_openings=0).
+    n = 32
+    cand_mask = np.zeros((n, 4), dtype=bool)
+    cand_mask[:, :2] = True
+    chosen_idx = np.array(([0] * 8 + [1] * 8) * 2, dtype=np.int64)
+    source_seed = np.array([101] * 16 + [102] * 16, dtype=np.int64)
+    official_outcome = np.array(([1] * 8 + [0] * 8) * 2, dtype=np.int8)
+    episode_id = np.array([1] * 8 + [2] * 8 + [3] * 8 + [4] * 8, dtype=np.int64)
+    shard_path = tmp_path / "contiguous_shard.npz"
+    np.savez(
+        shard_path,
+        world_feat=np.zeros((n, 4, 24), dtype=np.float32),
+        world_type=np.zeros((n, 4), dtype=np.int16),
+        world_mask=np.ones((n, 4), dtype=bool),
+        world_hex_qr=np.zeros((n, 4, 2), dtype=np.int16),
+        world_rel_packed=np.zeros((n, 4), dtype=np.uint8),
+        world_len=np.full(n, 4, dtype=np.int16),
+        mem_prev=np.zeros((n, 64), dtype=np.float32),
+        sub_id=np.zeros(n, dtype=np.int16),
+        cand_feat=np.zeros((n, 4, 16), dtype=np.float32),
+        cand_verb=np.zeros((n, 4), dtype=np.int16),
+        cand_ptr=np.zeros((n, 4), dtype=np.int16),
+        cand_rel_qr=np.zeros((n, 4, 2), dtype=np.int16),
+        cand_mask=cand_mask,
+        chosen_idx=chosen_idx,
+        source_seed=source_seed,
+        official_outcome=official_outcome,
+        episode_id=episode_id,
+        turn=np.tile(np.arange(10, 90, 10, dtype=np.int32), 4),
+        diff_id=np.full(n, 5, dtype=np.int32),
+        map_w=np.full(n, 66, dtype=np.int32),
+    )
+
+    class _DummyModel(torch.nn.Module):
+        def __init__(self, bias: float) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.tensor([bias], dtype=torch.float32))
+
+    ckpt_a = tmp_path / "a.cvfc"
+    ckpt_b = tmp_path / "b.cvfc"
+    ckpt_a.write_bytes(b"a")
+    ckpt_b.write_bytes(b"b")
+    monkeypatch.setattr(qd, "load_cvfc_binary", lambda p: _DummyModel(0.2 if p.endswith("a.cvfc") else 1.5))
+
+    def _fake_fwd(model, batch, idx, *, device, use_bf16):
+        k = int(batch["cand_mask"].shape[1])
+        b = len(idx)
+        lg = torch.zeros((b, k), dtype=torch.float32)
+        lg[:, 0] = float(model.w.item())
+        lg[:, 1] = -float(model.w.item())
+        return lg, torch.from_numpy(batch["cand_mask"][idx])
+
+    monkeypatch.setattr(distill_ens, "_forward_logits_batch", _fake_fwd)
+
+    rep = qd.screen_checkpoints_on_shards(
+        {"a": ckpt_a, "b": ckpt_b},
+        [shard_path],
+        primary_name="a",
+        mode="prob",
+        min_k=2,
+        max_k=2,
+        max_rows_per_shard=8,
+        batch_size=8,
+        device=torch.device("cpu"),
+    )
+    assert rep["n_screened_rows"] == 8
+    assert rep["singles"]["a"]["margin"]["n_mixed_openings"] == 2
+    assert rep["ranked_subsets"][0]["margin"]["n_mixed_openings"] == 2
+    assert rep["ranked_subsets"][0]["delta_D_vs_primary"] > 0.0
+
+
