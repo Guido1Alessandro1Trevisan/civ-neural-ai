@@ -41,7 +41,34 @@ for p in (str(REPO_ROOT / "scripts"), str(REPO_ROOT / "src")):
         sys.path.insert(0, p)
 
 from civ_ai.civ5.models.pure_civformer import PureCivFormer, WORLD_SLOT_EMP, load_cvfc_binary  # noqa: E402
-from civ_ai.civ5.training.fc_gpu_rl_trainer import _autocast_ctx, _unpack_rel_2bit_gpu  # noqa: E402
+from civ_ai.civ5.training.fc_gpu_rl_trainer import _autocast_ctx  # noqa: E402
+
+
+def _unpack_rel_2bit_varlen(rel_packed: torch.Tensor, l_world: int) -> torch.Tensor:
+    """Bug #234 fix: Unpack `[B, (L*L+3)//4]` uint8 2-bit relation codes -> `[B, L, L]` for any varlen `L`."""
+    B = int(rel_packed.shape[0])
+    L = int(l_world)
+    need_bytes = (L * L + 3) // 4
+    if int(rel_packed.shape[1]) < need_bytes:
+        raise ValueError(f"rel_packed width {rel_packed.shape[1]} < needed {need_bytes} for L={L}")
+    p = rel_packed[:, :need_bytes].to(dtype=torch.uint8)
+    b0 = p & 0x03
+    b1 = (p >> 2) & 0x03
+    b2 = (p >> 4) & 0x03
+    b3 = (p >> 6) & 0x03
+    flat = torch.stack((b0, b1, b2, b3), dim=-1).reshape(B, -1)
+    return flat[:, : L * L].reshape(B, L, L)
+
+
+def _opening_ids(data: Mapping[str, np.ndarray]) -> np.ndarray:
+    """Bug #234 fix: Return true opening ID (`source_seed`), falling back to `cf_group_id` only if absent.
+
+    On real `.npz` shards, `cf_group_id` encodes decision-level `(source_seed, turn_bucket, sub_id)`
+    (~7,200 unique IDs per 12-opening shard), whereas `source_seed` is the exact opening ID.
+    """
+    if "source_seed" in data:
+        return np.asarray(data["source_seed"], dtype=np.int64)
+    return np.asarray(data["cf_group_id"], dtype=np.int64)
 
 
 SNAPSHOT_KEYS: Tuple[str, ...] = (
@@ -80,10 +107,10 @@ def _pad_world_arrays_to_lmax(data: Dict[str, np.ndarray], l_max: int) -> Dict[s
     out["world_mask"] = np.pad(data["world_mask"], ((0, 0), (0, pad)), mode="constant")
     out["world_hex_qr"] = np.pad(data["world_hex_qr"], ((0, 0), (0, pad), (0, 0)), mode="constant")
     if "world_rel_packed" in data:
-        # Unpack -> pad 2D [N, L, L] -> repack 2-bit bytes cleanly
+        # Unpack -> pad 2D [N, L, L] -> repack 2-bit bytes cleanly for any varlen l_cur -> l_max
         rel_full = np.zeros((n, l_max, l_max), dtype=np.uint8)
         packed = torch.from_numpy(np.asarray(data["world_rel_packed"], dtype=np.uint8))
-        unpacked = _unpack_rel_2bit_gpu(packed).numpy()
+        unpacked = _unpack_rel_2bit_varlen(packed, l_cur).numpy()
         rel_full[:, :l_cur, :l_cur] = unpacked
         flat = rel_full.reshape(n, l_max * l_max)
         n_bytes = (l_max * l_max + 3) // 4
@@ -176,18 +203,19 @@ def permute_episode_outcomes_within_group(
     *,
     seed: int = 20261213,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, float]]:
-    """Permute episode-level `(official_outcome, cap_risk_20t_label)` within `(cf_group_id, diff_id)`.
+    """Permute episode-level `(official_outcome, cap_risk_20t_label, cap_risk_20t_valid)` within `(source_seed, diff_id)`.
 
-    Allows fixed points (uniform random permutation per group) to avoid forced-derangement
-    `-1/(K-1)` anti-correlation. Preserves marginal win rate per opening identically.
+    Allows fixed points (uniform random permutation per opening) to avoid forced-derangement
+    `-1/(K-1)` anti-correlation. Preserves marginal win rate per opening identically and keeps
+    `cap_risk_20t_valid` aligned with `cap_risk_20t_label` so `-1.0` sentinels never leak onto valid rows.
     """
     rng = np.random.default_rng(int(seed))
     ep_ids = np.asarray(data["episode_id"], dtype=np.int64)
-    groups = np.asarray(data["cf_group_id"], dtype=np.int64)
+    groups = _opening_ids(data)
     diffs = np.asarray(data["diff_id"], dtype=np.int64)
     outcomes = np.asarray(data["official_outcome"], dtype=np.int8)
 
-    # Map each episode to its (group, diff) and episode-level binary win label
+    # Map each episode to its (opening_id, diff_id) and episode-level binary win label
     ep_to_rows: Dict[int, np.ndarray] = {}
     ep_to_gd: Dict[int, Tuple[int, int]] = {}
     ep_to_win: Dict[int, int] = {}
@@ -205,7 +233,10 @@ def permute_episode_outcomes_within_group(
         gd_to_eps.setdefault(gd, []).append(u)
 
     new_outcomes = outcomes.copy()
-    new_cap_label = np.asarray(data["cap_risk_20t_label"], dtype=np.float32).copy()
+    orig_cap_label = np.asarray(data["cap_risk_20t_label"], dtype=np.float32)
+    orig_cap_valid = np.asarray(data["cap_risk_20t_valid"], dtype=bool)
+    new_cap_label = orig_cap_label.copy()
+    new_cap_valid = orig_cap_valid.copy()
     real_ep_w: List[float] = []
     perm_ep_w: List[float] = []
     mixed_groups = 0
@@ -220,14 +251,15 @@ def permute_episode_outcomes_within_group(
             src_ep = eps[src_i]
             src_w = ep_to_win[src_ep]
             new_outcomes[ep_to_rows[dst_ep]] = 1 if src_w > 0 else 0
-            # Also swap episode-level cap-risk mean signal by rolling cap-risk labels if different episode
+            # Swap cap_risk_20t_label AND cap_risk_20t_valid together so -1.0 sentinels never corrupt BCE!
             if src_ep != dst_ep:
                 src_rows = ep_to_rows[src_ep]
                 dst_rows = ep_to_rows[dst_ep]
-                src_cap = np.asarray(data["cap_risk_20t_label"], dtype=np.float32)[src_rows]
-                # Map by relative turn position to keep cap-risk marginal realistic while breaking causal match
+                src_cap = orig_cap_label[src_rows]
+                src_val = orig_cap_valid[src_rows]
                 map_i = np.clip(np.linspace(0, len(src_cap) - 1, len(dst_rows)).round().astype(np.int64), 0, len(src_cap) - 1)
                 new_cap_label[dst_rows] = src_cap[map_i]
+                new_cap_valid[dst_rows] = src_val[map_i]
             real_ep_w.append(float(ep_to_win[dst_ep]))
             perm_ep_w.append(float(src_w))
 
@@ -237,6 +269,7 @@ def permute_episode_outcomes_within_group(
     out = dict(data)
     out["official_outcome"] = new_outcomes
     out["cap_risk_20t_label"] = new_cap_label
+    out["cap_risk_20t_valid"] = new_cap_valid
     meta = {
         "n_episodes": len(ep_to_rows),
         "n_groups": len(gd_to_eps),
@@ -355,10 +388,13 @@ def compute_pairwise_and_bce_loss(
     y_f = y_win.float()
     bce_loss = F.binary_cross_entropy_with_logits(win_f, y_f)
 
-    # Cap-risk BCE on valid rows
+    # Cap-risk BCE on valid rows (fail closed if -1.0 sentinel leaks into valid rows)
     cap_v = cap_valid.bool()
     if bool(cap_v.any()):
-        cap_loss = F.binary_cross_entropy_with_logits(cap_logits.float()[cap_v], cap_label.float()[cap_v])
+        cap_targets = cap_label.float()[cap_v]
+        if bool(((cap_targets < 0.0) | (cap_targets > 1.0)).any()):
+            raise ValueError("Invalid cap_risk_20t_label outside [0, 1] on cap_risk_20t_valid==True rows")
+        cap_loss = F.binary_cross_entropy_with_logits(cap_logits.float()[cap_v], cap_targets)
     else:
         cap_loss = win_f.sum() * 0.0
 
@@ -524,19 +560,23 @@ def _predict_all(
 ) -> Tuple[np.ndarray, np.ndarray]:
     model.eval()
     n = int(data["turn"].shape[0])
+    l_max = int(data["world_feat"].shape[1])
     win_preds = np.zeros(n, dtype=np.float32)
     cap_preds = np.zeros(n, dtype=np.float32)
     with torch.no_grad():
         for st in range(0, n, batch_size):
             ed = min(n, st + batch_size)
             idx = slice(st, ed)
-            wf = torch.from_numpy(data["world_feat"][idx]).to(device=device, dtype=torch.float32)
-            wt = torch.from_numpy(data["world_type"][idx]).to(device=device, dtype=torch.long)
-            wm = torch.from_numpy(data["world_mask"][idx]).to(device=device, dtype=torch.bool)
-            wqr = torch.from_numpy(data["world_hex_qr"][idx]).to(device=device, dtype=torch.long)
-            wrel = _unpack_rel_2bit_gpu(
-                torch.from_numpy(np.asarray(data["world_rel_packed"][idx], dtype=np.uint8)).to(device=device)
-            )
+            l_eff = int(np.max(data["world_len"][idx])) if "world_len" in data else l_max
+            l_eff = max(1, min(l_max, l_eff))
+            wf = torch.from_numpy(data["world_feat"][idx, :l_eff]).to(device=device, dtype=torch.float32)
+            wt = torch.from_numpy(data["world_type"][idx, :l_eff]).to(device=device, dtype=torch.long)
+            wm = torch.from_numpy(data["world_mask"][idx, :l_eff]).to(device=device, dtype=torch.bool)
+            wqr = torch.from_numpy(data["world_hex_qr"][idx, :l_eff]).to(device=device, dtype=torch.long)
+            wrel = _unpack_rel_2bit_varlen(
+                torch.from_numpy(np.asarray(data["world_rel_packed"][idx], dtype=np.uint8)).to(device=device),
+                l_max,
+            )[:, :l_eff, :l_eff]
             mp = torch.from_numpy(data["mem_prev"][idx]).to(device=device, dtype=torch.float32)
             tr = torch.from_numpy(data["turn"][idx]).to(device=device, dtype=torch.long)
             df = torch.from_numpy(data["diff_id"][idx]).to(device=device, dtype=torch.long)
@@ -554,7 +594,7 @@ def evaluate_predictions(
     data: Mapping[str, np.ndarray],
 ) -> Dict[str, Any]:
     outcomes = np.asarray(data["official_outcome"], dtype=np.int8)
-    groups = np.asarray(data["cf_group_id"], dtype=np.int64)
+    groups = _opening_ids(data)
     eps = np.asarray(data["episode_id"], dtype=np.int64)
     turns = np.asarray(data["turn"], dtype=np.int32)
 
@@ -650,25 +690,30 @@ def train_one_arm(
 
     history: List[Dict[str, Any]] = []
     t0 = time.time()
+    train_openings = _opening_ids(train_data)
+    l_max = int(train_data["world_feat"].shape[1])
     for ep in range(1, int(epochs) + 1):
         critic.train()
         sums = {"loss": 0.0, "bce_loss": 0.0, "pw_loss": 0.0, "cap_loss": 0.0, "n_pairs": 0.0}
         steps = 0
-        for idx in _iter_group_batched_indices(train_data["cf_group_id"], batch_size=batch_size, rng=rng, shuffle=True):
-            wf = torch.from_numpy(train_data["world_feat"][idx]).to(device=device, dtype=torch.float32)
-            wt = torch.from_numpy(train_data["world_type"][idx]).to(device=device, dtype=torch.long)
-            wm = torch.from_numpy(train_data["world_mask"][idx]).to(device=device, dtype=torch.bool)
-            wqr = torch.from_numpy(train_data["world_hex_qr"][idx]).to(device=device, dtype=torch.long)
-            wrel = _unpack_rel_2bit_gpu(
-                torch.from_numpy(np.asarray(train_data["world_rel_packed"][idx], dtype=np.uint8)).to(device=device)
-            )
+        for idx in _iter_group_batched_indices(train_openings, batch_size=batch_size, rng=rng, shuffle=True):
+            l_eff = int(np.max(train_data["world_len"][idx])) if "world_len" in train_data else l_max
+            l_eff = max(1, min(l_max, l_eff))
+            wf = torch.from_numpy(train_data["world_feat"][idx, :l_eff]).to(device=device, dtype=torch.float32)
+            wt = torch.from_numpy(train_data["world_type"][idx, :l_eff]).to(device=device, dtype=torch.long)
+            wm = torch.from_numpy(train_data["world_mask"][idx, :l_eff]).to(device=device, dtype=torch.bool)
+            wqr = torch.from_numpy(train_data["world_hex_qr"][idx, :l_eff]).to(device=device, dtype=torch.long)
+            wrel = _unpack_rel_2bit_varlen(
+                torch.from_numpy(np.asarray(train_data["world_rel_packed"][idx], dtype=np.uint8)).to(device=device),
+                l_max,
+            )[:, :l_eff, :l_eff]
             mp = torch.from_numpy(train_data["mem_prev"][idx]).to(device=device, dtype=torch.float32)
             tr = torch.from_numpy(train_data["turn"][idx]).to(device=device, dtype=torch.long)
             df = torch.from_numpy(train_data["diff_id"][idx]).to(device=device, dtype=torch.long)
             yw = torch.from_numpy((train_data["official_outcome"][idx] > 0).astype(np.float32)).to(device=device)
             cl_y = torch.from_numpy(train_data["cap_risk_20t_label"][idx]).to(device=device, dtype=torch.float32)
             cv_y = torch.from_numpy(train_data["cap_risk_20t_valid"][idx]).to(device=device, dtype=torch.bool)
-            grp = torch.from_numpy(train_data["cf_group_id"][idx]).to(device=device, dtype=torch.long)
+            grp = torch.from_numpy(train_openings[idx]).to(device=device, dtype=torch.long)
             mw = int(train_data["map_w"][idx[0]]) if "map_w" in train_data else 0
 
             opt.zero_grad(set_to_none=True)

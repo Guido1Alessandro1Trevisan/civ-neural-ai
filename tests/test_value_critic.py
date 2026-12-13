@@ -136,3 +136,113 @@ def test_pairwise_loss_within_opening_metrics_and_smoke_train(tmp_path):
     )
     assert Path(res["checkpoint_pt"]).is_file()
     assert res["final_eval"]["by_phase"]["t100_199"]["n_mixed_openings"] == 2
+
+
+def test_bug234_varlen_l192_source_seed_grouping_and_cap_risk_sentinel_safety(tmp_path):
+    """Bug #234: real shards have L=192 world_rel_packed, decision-level cf_group_id (~7k/shard) vs
+    opening-level source_seed (12/shard), and cap_risk_20t_label=-1.0 sentinels on invalid rows."""
+    # 1. Varlen 2-bit relation unpacking for L=64, 96, 128, 192
+    for l_w in (64, 96, 128, 192):
+        raw = torch.randint(0, 4, (3, l_w, l_w), dtype=torch.uint8)
+        flat = raw.reshape(3, l_w * l_w)
+        n_bytes = (l_w * l_w + 3) // 4
+        reshaped = flat.reshape(3, n_bytes, 4)
+        packed = (
+            (reshaped[:, :, 0] & 0x3)
+            | ((reshaped[:, :, 1] & 0x3) << 2)
+            | ((reshaped[:, :, 2] & 0x3) << 4)
+            | ((reshaped[:, :, 3] & 0x3) << 6)
+        ).to(dtype=torch.uint8)
+        unpacked = vc._unpack_rel_2bit_varlen(packed, l_w)
+        assert unpacked.shape == (3, l_w, l_w)
+        assert torch.equal(unpacked, raw)
+
+    # 2. Decision-level cf_group_id (distinct per row) must NOT break source_seed opening grouping,
+    #    and -1.0 cap_risk_20t_label sentinels must stay paired with cap_risk_20t_valid==False after perm.
+    s_tr = tmp_path / "real_like_tr.npz"
+    s_va = tmp_path / "real_like_va.npz"
+    for path, seed_start, n_seeds, l_w in ((s_tr, 5000, 3, 192), (s_va, 6000, 2, 128)):
+        rows = []
+        cf_counter = seed_start * 1000
+        for s_off in range(n_seeds):
+            src_seed = seed_start + s_off
+            for rep in range(4):
+                ep = src_seed * 10 + rep
+                win = 2 if rep < 2 else -1
+                turns_ep = (20, 100, 150) if rep % 2 == 0 else (20, 100, 150, 200)
+                for ti, t in enumerate(turns_ep):
+                    cf_counter += 1  # every turn/decision gets a distinct cf_group_id like real shards
+                    wf = np.zeros((l_w, 24), dtype=np.float16)
+                    wf[0, 0] = 1.0 if win > 0 else -1.0
+                    wt = np.zeros((l_w,), dtype=np.uint8)
+                    wm = np.zeros((l_w,), dtype=bool)
+                    wm[:8] = True
+                    wqr = np.zeros((l_w, 2), dtype=np.int16)
+                    wrel_p = np.zeros(((l_w * l_w + 3) // 4,), dtype=np.uint8)
+                    mp = np.zeros((64,), dtype=np.float16)
+                    pp = np.full((10,), 0.1, dtype=np.float32)
+                    # Final turn has invalid cap_risk (-1.0 sentinel, valid=False)
+                    cap_v = ti < len(turns_ep) - 1
+                    cap_l = (0.0 if win > 0 else 1.0) if cap_v else -1.0
+                    rows.append((wf, wt, wm, wqr, wrel_p, min(l_w, 96 if t < 150 else l_w), mp, pp, 66, t, 1, ep, cf_counter, src_seed, win, cap_l, cap_v))
+        np.savez(
+            str(path),
+            world_feat=np.stack([r[0] for r in rows]),
+            world_type=np.stack([r[1] for r in rows]),
+            world_mask=np.stack([r[2] for r in rows]),
+            world_hex_qr=np.stack([r[3] for r in rows]),
+            world_rel_packed=np.stack([r[4] for r in rows]),
+            world_len=np.array([r[5] for r in rows], dtype=np.int16),
+            mem_prev=np.stack([r[6] for r in rows]),
+            plan_probs=np.stack([r[7] for r in rows]),
+            map_w=np.array([r[8] for r in rows], dtype=np.int16),
+            turn=np.array([r[9] for r in rows], dtype=np.int16),
+            diff_id=np.array([r[10] for r in rows], dtype=np.uint8),
+            episode_id=np.array([r[11] for r in rows], dtype=np.int64),
+            cf_group_id=np.array([r[12] for r in rows], dtype=np.int64),
+            source_seed=np.array([r[13] for r in rows], dtype=np.int64),
+            official_outcome=np.array([r[14] for r in rows], dtype=np.int8),
+            cap_risk_20t_label=np.array([r[15] for r in rows], dtype=np.float32),
+            cap_risk_20t_valid=np.array([r[16] for r in rows], dtype=bool),
+        )
+
+    tr = vc.extract_turn_snapshots_from_shards([s_tr])
+    va = vc.extract_turn_snapshots_from_shards([s_va])
+    assert tr["world_feat"].shape[1] == 192
+    assert va["world_feat"].shape[1] == 128
+    # Mixed L128 + L192 shards pad cleanly to L192 via _unpack_rel_2bit_varlen
+    both = vc.extract_turn_snapshots_from_shards([s_tr, s_va])
+    assert both["world_feat"].shape[1] == 192
+    assert both["world_rel_packed"].shape[1] == 9216
+
+    perm_tr, pmeta = vc.permute_episode_outcomes_within_group(tr, seed=99)
+    assert pmeta["n_groups"] == 3
+    assert pmeta["n_mixed_groups"] == 3
+    valid_mask = perm_tr["cap_risk_20t_valid"]
+    assert np.all((perm_tr["cap_risk_20t_label"][valid_mask] >= 0.0) & (perm_tr["cap_risk_20t_label"][valid_mask] <= 1.0))
+
+    # Fail closed if -1.0 sentinel ever reaches BCE on a valid row
+    with pytest.raises(ValueError, match="Invalid cap_risk_20t_label"):
+        vc.compute_pairwise_and_bce_loss(
+            torch.zeros(2), torch.zeros(2), torch.tensor([1.0, 0.0]),
+            torch.tensor([-1.0, 0.0]), torch.tensor([True, True]),
+            torch.tensor([1, 1]), torch.tensor([100, 100]),
+        )
+
+    # End-to-end 1-epoch L=192/128 train_one_arm smoke on both real and permuted data
+    ckpt = tmp_path / "base.cvfc"
+    export_cvfc_binary(PureCivFormer(), str(ckpt))
+    res_r = vc.train_one_arm(
+        base_checkpoint=ckpt, train_data=tr, val_data=va,
+        out_pt=tmp_path / "cr.pt", device=torch.device("cpu"),
+        epochs=1, batch_size=32, unfreeze_top_blocks=0, use_bf16=False,
+    )
+    res_p = vc.train_one_arm(
+        base_checkpoint=ckpt, train_data=perm_tr, val_data=va,
+        out_pt=tmp_path / "cp.pt", device=torch.device("cpu"),
+        epochs=1, batch_size=32, unfreeze_top_blocks=0, use_bf16=False,
+    )
+    assert res_r["final_eval"]["by_phase"]["t100_199"]["n_mixed_openings"] == 2
+    assert res_p["final_eval"]["by_phase"]["t100_199"]["n_mixed_openings"] == 2
+    assert np.isfinite(res_p["history"][0]["train"]["cap_loss"]) and res_p["history"][0]["train"]["cap_loss"] >= 0.0
+

@@ -436,14 +436,20 @@ end)
             for mode in (("false", "true", "primary") if ensemble else ("false", "true")):
                 work = sub_root / mode
                 path = sub_root / (mode + ".fct1")
-                lua_src = (
-                    lua_template.replace("SX", str(sx))
-                    .replace("SY", str(sy))
-                    .replace("HX", str(hx))
-                    .replace("HY", str(hy))
-                    .replace("MUTATE", "true" if mode == "true" else "false")
-                )
-                script.write_text(lua_src)
+                if mode == "primary":
+                    # Bug #233: `primary` runs `elite` alone solely to verify the ensemble has an
+                    # observable policy effect; it may scout a different path than the ensemble
+                    # and must not be required to reveal/hide the ensemble's dynamic frontier site.
+                    script.write_text("-- no-op primary control\n")
+                else:
+                    lua_src = (
+                        lua_template.replace("SX", str(sx))
+                        .replace("SY", str(sy))
+                        .replace("HX", str(hx))
+                        .replace("HY", str(hy))
+                        .replace("MUTATE", "true" if mode == "true" else "false")
+                    )
+                    script.write_text(lua_src)
                 env = dict(cert.BASE_ENV, CIV5_FC_PATH2_WORKERS="0", CIV5_FC_FCT1_PATH=str(path),
                            CIV5_FC_RECORD_BC_PATH=str(work / "choices.jsonl"))
                 # Bug #197: the frontier probe must run the arm under test, not BASE_ENV defaults.
@@ -455,16 +461,16 @@ end)
                 result = cert._run_local_game(work, binary=Path(binary).resolve(), checkpoint=elite,
                                               seed=960050, map_name="Continents", turns=12, env_map=env)
                 assert result == {"rc": 0, "cp_leak": 0, "unhandled": 0}
-                log = (work / "stderr.log").read_text()
-                if not all(f"frontier-verified-{t}" in log for t in (10, 11)):
-                    return None
-                streams.append(cert.read_cpp_fct1_stream(path))
                 if mode == "primary":
-                    control = streams.pop()
+                    control = cert.read_cpp_fct1_stream(path)
                     assert control.decisions and streams[0].decisions
                     assert not cert._equal_objs(control.decisions, streams[0].decisions), (
                         "no observable ensemble effect on frontier replay")
                     continue
+                log = (work / "stderr.log").read_text()
+                if not all(f"frontier-verified-{t}" in log for t in (10, 11)):
+                    return None
+                streams.append(cert.read_cpp_fct1_stream(path))
                 # The frontier site must actually reach the tokenizer.
                 assert any(w.turn == 11 and np.any(
                     (w.mask > 0) & (w.type_id == 9) & (w.hex_qr == (ax_q, ax_r)).all(axis=1)
@@ -999,6 +1005,77 @@ def test_bug232_dynamic_frontier_pair_selection():
     assert _select_frontier_water_pair({alt, (53, 25, 54, 24)}, {alt, (53, 25, 54, 24)}, {(40, 25)}) == alt
     with pytest.raises(AssertionError, match="no T10/T11 frontier settle-site"):
         _select_frontier_water_pair({alt}, {alt}, {(41, 30)})
+
+
+@pytest.mark.parametrize("case", ["primary_different_path_passes", "no_ensemble_effect_fails"])
+def test_bug233_frontier_primary_control_skips_ensemble_scouting_assert(tmp_path, monkeypatch, case):
+    """Bug #233: `primary` control checks only that the ensemble alters decisions vs `elite` alone;
+    it must not assert that `primary` followed the ensemble's dynamic frontier scouting path."""
+    import hashlib
+    from types import SimpleNamespace
+
+    bin_p = tmp_path / "bin"
+    c1 = tmp_path / "c1.cvfc"
+    c2 = tmp_path / "c2.cvfc"
+    for p, b in ((bin_p, b"bin"), (c1, b"c1"), (c2, b"c2")):
+        p.write_bytes(b)
+
+    monkeypatch.setenv("CIV5_FOW_TEST_BINARY", str(bin_p))
+    monkeypatch.setenv("CIV5_FOW_TEST_ELITE", str(c1))
+    monkeypatch.setenv("CIV5_FOW_TEST_CHECKPOINT_SHA256", hashlib.sha256(b"c1").hexdigest())
+    monkeypatch.setenv("CIV5_FC_ENSEMBLE_WEIGHTS", str(c2))
+    monkeypatch.setenv("CIV5_FC_ENSEMBLE_MODE", "prob")
+    monkeypatch.setenv("CIV5_FOW_TEST_ENSEMBLE_SHA256", hashlib.sha256(b"c2").hexdigest())
+
+    sx, sy, hx, hy = 52, 25, 52, 24
+    ax_q, ax_r = sx - (sy // 2), sy
+    seen_primary_lua = []
+
+    def fake_run(work, *, binary, checkpoint, seed, map_name, turns, env_map):
+        work.mkdir(parents=True, exist_ok=True)
+        # Discover which lua script was written
+        lua_path = Path(cert.fc_eval._discover_lua_flags(binary)[-1])
+        lua_text = lua_path.read_text()
+        mode = work.name
+        if mode == "w":  # discover step
+            (work / "stderr.log").write_text(f"frontier-cand 10 {sx} {sy} {hx} {hy}\nfrontier-cand 11 {sx} {sy} {hx} {hy}\n")
+        elif work.parent.name == "canonical":
+            (work / "stderr.log").write_text("canonical-scouted-already\n")
+        elif mode == "primary":
+            seen_primary_lua.append(lua_text)
+            # Notice: primary intentionally writes NO frontier-verified lines
+            (work / "stderr.log").write_text("primary-took-different-scouting-path\n")
+        else:
+            (work / "stderr.log").write_text("frontier-verified-10\nfrontier-verified-11\n")
+        (work / "choices.jsonl").write_text('{"turn": 11, "act": 1}\n')
+        Path(env_map["CIV5_FC_FCT1_PATH"]).write_text(mode)
+        return {"rc": 0, "cp_leak": 0, "unhandled": 0}
+
+    def fake_read(path):
+        mode = Path(path).read_text()
+        w = SimpleNamespace(
+            turn=11,
+            mask=np.array([1], dtype=np.uint8),
+            type_id=np.array([9], dtype=np.uint8),
+            hex_qr=np.array([[ax_q, ax_r]], dtype=np.int16),
+        )
+        if mode == "primary" and case == "primary_different_path_passes":
+            d = [SimpleNamespace(turn=11, chosen=99)]
+        else:
+            d = [SimpleNamespace(turn=11, chosen=1)]
+        return SimpleNamespace(worlds=[w], decisions=d)
+
+    monkeypatch.setattr(cert.fc_eval, "_discover_lua_flags", lambda p: [])
+    monkeypatch.setattr(cert, "_run_local_game", fake_run)
+    monkeypatch.setattr(cert, "read_cpp_fct1_stream", fake_read)
+
+    if case == "primary_different_path_passes":
+        test_live_unrevealed_water_invariance(monkeypatch)
+        assert seen_primary_lua and "assert(" not in seen_primary_lua[0]
+    else:
+        with pytest.raises(AssertionError, match="no observable ensemble effect"):
+            test_live_unrevealed_water_invariance(monkeypatch)
+
 
 
 
