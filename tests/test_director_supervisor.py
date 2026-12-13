@@ -711,3 +711,42 @@ def test_certificate_scripts_do_not_shadow_stdlib_queue(tmp_path: Path) -> None:
     (job / "queue.py").write_text("raise RuntimeError('unexpected import')")
     assert shadowing_scripts(tmp_path) == [job / "cert.py"]
     assert not shadowing_scripts(SCRIPTS_DIR.parent / "runs")
+
+
+def test_provider_health_demotion_skips_timed_out_provider_and_recovers(tmp_path: Path) -> None:
+    cfg = _make_cfg(
+        tmp_path,
+        providers=("codex", "claude", "agy"),
+        provider_cooldown_sec=3600.0,
+        enable_councils=False,
+        enable_specialists=False,
+        min_dispatch_cooldown_sec=0.0,
+    )
+    calls: List[str] = []
+
+    def runner1(prov: str, _prompt: str, _cwd: Path, _to: int, _log: Path) -> Tuple[bool, str]:
+        calls.append(prov)
+        if prov == "codex":
+            return False, "timeout:1200s"
+        return True, "ok"
+
+    t0 = 1_770_000_000.0
+    r1 = sup.run_cycle(cfg, now_ts=t0, provider_runner=runner1)
+    assert r1["provider"] == "claude"
+    assert calls == ["codex", "claude"]
+
+    # 10 min later, codex is still on cooldown -> claude MUST be tried FIRST (skipping codex!)
+    calls.clear()
+    r2 = sup.run_cycle(cfg, now_ts=t0 + 600.0, provider_runner=runner1)
+    assert r2["provider"] == "claude"
+    assert calls == ["claude"]
+
+    # After 61 min, codex cooldown expires -> codex is tried first again
+    calls.clear()
+    r3 = sup.run_cycle(
+        cfg,
+        now_ts=t0 + 3660.0,
+        provider_runner=lambda prov, *_a: (calls.append(prov) or True, "ok"),
+    )
+    assert r3["provider"] == "codex"
+    assert calls == ["codex"]

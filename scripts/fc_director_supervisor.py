@@ -75,6 +75,7 @@ class DirectorConfig:
     budget_state_path: Optional[Path] = None
     providers: Tuple[str, ...] = DEFAULT_PROVIDERS
     turn_timeout_sec: int = 1800
+    provider_cooldown_sec: float = 3600.0
     audit_interval_hours: float = 2.0
     scientific_council_interval_sec: float = 3600.0
     active_manifest_stale_sec: float = 2700.0
@@ -316,6 +317,28 @@ def scan_open_bugs(registry_db: Path) -> List[Dict[str, Any]]:
         return []
 
 
+def order_providers_by_health(
+    providers: Sequence[str],
+    provider_cooldowns: Mapping[str, float],
+    now_ts: float,
+) -> List[str]:
+    """Order CLI providers with healthy ones first and recently timed-out/failed ones demoted to the back.
+
+    Preserves configured order among healthy providers; demoted providers are ordered by earliest
+    cooldown expiry so even if all providers recently failed we still try every one (never deadlocks).
+    """
+    healthy: List[str] = []
+    demoted: List[Tuple[float, int, str]] = []
+    for idx, p in enumerate(providers):
+        until = float(provider_cooldowns.get(p, 0.0) or 0.0)
+        if until > now_ts:
+            demoted.append((until, idx, p))
+        else:
+            healthy.append(p)
+    demoted.sort(key=lambda item: (item[0], item[1]))
+    return healthy + [p for _, _, p in demoted]
+
+
 def resolve_provider_command(provider: str, prompt: str, *, timeout_sec: int) -> Optional[List[str]]:
     """Build the non-interactive headless command for an authorized CLI provider."""
     p = provider.strip().lower()
@@ -502,8 +525,10 @@ def build_director_prompt(
             "Distinguish harmful vs no meaningful effect vs inconclusive (size replication panels from paired discordant flips). "
             "Keep the $262 scaling reserve locked ($282 combined floor) until convincing empirical evidence proves reproducible, compounding playing-strength lift on unseen maps/civs "
             "(short Spot A100 bursts + parallel GPUs `--gpu-tier auto --parallel-gpus 4` and `--keep-warm-sec 240` warm CPU handoff between back-to-back steps ARE authorized for velocity!). "
-            "HIGH-VELOCITY PARALLEL THROUGHPUT (Owner Directive 2026-12-12): Do NOT leave our 44 Spot CPU VMs (4,224 vCPUs) & 2 Spot A100s sitting idle running one tiny serial audit at a time! "
-            "Actively use the new ~$200 diagnostic headroom above the locked $282 floor by running 2-4 INDEPENDENT high-IG breakthrough tracks concurrently via `runs/claims/` + `setsid nohup` "
+            "HIGH-VELOCITY PARALLEL THROUGHPUT & DETACH DISCIPLINE (Owner Directive 2026-12-13): Do NOT leave our 44 Spot CPU VMs (4,224 vCPUs) & 2 Spot A100s sitting idle! "
+            "ALWAYS detach long-running cloud jobs via `setsid nohup` + `runs/exp_queue.jsonl` and exit your turn cleanly in <10 min (never hold a synchronous turn until timeout). "
+            "For multi-gen ES / LM-MA-ES climbs, ALWAYS pass `--keep-warm-sec 240` on gens 1..N-1 (`0` on final gen), rely on auto sub-pair work-stealing (`--pair-chunks 0`), and pass `--max-invalid-seeds-per-pair 1..2` so a single crash never wastes a generation. "
+            "Actively use the new diagnostic headroom above the locked $282 floor by running 2-4 INDEPENDENT high-IG breakthrough tracks concurrently via `runs/claims/` + `setsid nohup` "
             "(or enqueue multi-step preregistered follow-ups in `runs/exp_queue.jsonl` with `id`, `pred_id`, `cmd`, `depends_on`, `status: queued` — auto-dispatched every minute without waiting on LLM turns!)! !!!",
             "",
         ])
@@ -720,16 +745,28 @@ def run_cycle(
             researcher_calibration=researcher_calibration,
         )
 
+        cooldowns: Dict[str, float] = {
+            str(k): float(v)
+            for k, v in (state.get("provider_cooldowns") or {}).items()
+            if isinstance(v, (int, float))
+        }
+        ordered_providers = order_providers_by_health(cfg.providers, cooldowns, now)
+
         runner = provider_runner or default_provider_runner
         attempts: List[Dict[str, str]] = []
         chosen_provider: Optional[str] = None
-        for prov in cfg.providers:
+        for prov in ordered_providers:
             log_p = cfg.logs_dir / f"{int(now)}_{prov}.log"
             ok, detail = runner(prov, prompt, cfg.repo_dir, cfg.turn_timeout_sec, log_p)
             attempts.append({"provider": prov, "ok": str(ok), "detail": detail, "log": str(log_p)})
             if ok:
+                cooldowns.pop(prov, None)
                 chosen_provider = prov
                 break
+            if cfg.provider_cooldown_sec > 0:
+                cooldowns[prov] = now + float(cfg.provider_cooldown_sec)
+        # Prune expired cooldown entries
+        state["provider_cooldowns"] = {k: round(v, 1) for k, v in cooldowns.items() if v > now}
 
         state["last_poll_ts"] = now
         state["last_dispatch_ts"] = now

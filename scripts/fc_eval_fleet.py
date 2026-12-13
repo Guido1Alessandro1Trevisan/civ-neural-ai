@@ -1681,6 +1681,55 @@ def partition_seeds(seed_start: int, n_seeds: int, n_shards: int, align: int = 3
     return chunks
 
 
+def _ready_vm_vcpus(vm: Mapping[str, Any]) -> int:
+    v = vm.get("vcpus")
+    if v:
+        return max(1, int(v))
+    mt = str(vm.get("machine_type") or VM_MACHINE_TYPES.get(str(vm.get("name") or ""), "") or "").split("/")[-1]
+    parts = mt.rsplit("-", 1)
+    if len(parts) == 2 and parts[1].isdigit():
+        return max(1, int(parts[1]))
+    phys = physical_cores_for_machine(mt, vm_name=vm.get("name"))
+    return max(1, int(phys * 2) if phys else 64)
+
+
+def partition_seeds_weighted(
+    seed_start: int,
+    n_seeds: int,
+    weights: Sequence[float],
+    align: int = 3,
+) -> List[Tuple[int, int]]:
+    """Split `[seed_start, seed_start + n_seeds)` into contiguous chunks proportional to VM vCPU weights,
+    aligned to `align` (default 3 maps) so heterogeneous 128/96/60-vCPU VMs finish together with zero
+    straggler tail while preserving exact Pangaea/Continents/Archipelago balance."""
+    n_shards = len(weights)
+    if n_seeds <= 0 or n_shards <= 0:
+        return []
+    pos_w = [max(1.0, float(w or 1.0)) for w in weights]
+    if len(set(pos_w)) <= 1:
+        return partition_seeds(seed_start, n_seeds, n_shards, align=align)
+    if align > 1 and n_seeds % align == 0 and (n_seeds // align) >= n_shards:
+        total_blocks = n_seeds // align
+        total_w = sum(pos_w)
+        # Give every shard >= 1 block, then allocate remaining blocks by largest-remainder proportional share
+        rem_blocks = total_blocks - n_shards
+        raw_extra = [rem_blocks * (w / total_w) for w in pos_w]
+        extra = [int(x) for x in raw_extra]
+        leftover = rem_blocks - sum(extra)
+        if leftover > 0:
+            order = sorted(range(n_shards), key=lambda i: (raw_extra[i] - extra[i], pos_w[i]), reverse=True)
+            for i in order[:leftover]:
+                extra[i] += 1
+        chunks: List[Tuple[int, int]] = []
+        cur = seed_start
+        for i in range(n_shards):
+            cnt = (1 + extra[i]) * align
+            chunks.append((cur, cnt))
+            cur += cnt
+        return chunks
+    return partition_seeds(seed_start, n_seeds, n_shards, align=align)
+
+
 def _boot_fleet_with_backfill(
     primary_vms: Sequence[Tuple[str, str]],
     *,
@@ -2479,8 +2528,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         note=f"fc_eval_fleet:{args.tag}",
                     )
 
-                chunks = partition_seeds(args.seed_start, args.n_seeds, len(ready_vms), align=3)
-                print(f"[fleet] Sharding {args.n_seeds} seeds across {len(chunks)} VMs: {chunks}", flush=True)
+                vm_weights = [_ready_vm_vcpus(v) for v in ready_vms]
+                chunks = partition_seeds_weighted(args.seed_start, args.n_seeds, vm_weights, align=3)
+                print(f"[fleet] Sharding {args.n_seeds} seeds across {len(chunks)} VMs (vCPU-weighted): {chunks}", flush=True)
 
                 # Build mid-run preemption backfill queue (uses explicit --fallback-vms if provided, else remaining ordered fleet)
                 if args.fallback_vms:

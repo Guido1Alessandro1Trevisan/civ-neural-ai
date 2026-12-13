@@ -1947,3 +1947,21 @@ def test_p0_3_named_vms_capped_to_max_useful_ssh_mux_and_eval_receipt(
     assert receipt["cp_leak"] == 0
     assert receipt["map_counts"] == {"Archipelago.lua": 3, "Continents.lua": 3, "Pangaea.lua": 3}
 
+
+def test_partition_seeds_weighted_balances_heterogeneous_vcpus_with_map_alignment() -> None:
+    # 360 seeds across [128, 96, 60] vCPU VMs -> contiguous, 3-aligned, strictly ordered by vCPU capacity
+    chunks = fleet.partition_seeds_weighted(100001, 360, [128, 96, 60], align=3)
+    assert len(chunks) == 3
+    assert sum(cnt for _s, cnt in chunks) == 360
+    assert all(cnt % 3 == 0 for _s, cnt in chunks)
+    # Contiguous coverage
+    assert chunks[0][0] == 100001
+    for i in range(1, len(chunks)):
+        assert chunks[i][0] == chunks[i - 1][0] + chunks[i - 1][1]
+    # 128-vCPU VM gets substantially more seeds than 60-vCPU VM (~2.1x)
+    assert chunks[0][1] > chunks[1][1] > chunks[2][1]
+    assert chunks[0][1] >= 150 and chunks[2][1] <= 84
+
+    # Equal weights fall back identically to partition_seeds
+    assert fleet.partition_seeds_weighted(100001, 360, [96, 96, 96], align=3) == fleet.partition_seeds(100001, 360, 3, align=3)
+
