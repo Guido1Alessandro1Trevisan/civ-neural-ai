@@ -10,6 +10,7 @@ for p in (str(REPO_ROOT / "scripts"), str(REPO_ROOT / "src")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
+import pytest
 import fc_es_policy_opt as es
 from civ_ai.civ5.models.pure_civformer import PureCivFormer, export_cvfc_binary, load_cvfc_binary
 
@@ -222,3 +223,17 @@ def test_bug191_es_vm_workers_capped_to_vcpus_and_deity_timeout():
     assert es.effective_es_game_timeout(argparse.Namespace(difficulty="king", game_timeout=0)) == 900
     assert es.effective_es_game_timeout(argparse.Namespace(difficulty="deity", game_timeout=1800)) == 1800
 
+
+
+def test_bug198_crashed_opening_dropped_from_both_directions_only_when_opted_in():
+    rows = [dict(arm=a, seed=s, rc=0) for a in ("challenger", "champion") for s in (10, 11, 12)]
+    rows[1]["rc"] = 136  # challenger crashes on opening 11; champion completes
+    same, seeds, dropped = es.drop_crashed_seed_pairs(rows, range(10, 13), 0)
+    assert same == rows and seeds == [10, 11, 12] and dropped == []  # strict default unchanged
+    kept, seeds, dropped = es.drop_crashed_seed_pairs(rows, range(10, 13), 1)
+    assert dropped == [11] and seeds == [10, 12]
+    assert sorted((r["arm"], r["seed"]) for r in kept) == [
+        ("challenger", 10), ("challenger", 12), ("champion", 10), ("champion", 12)]
+    rows[5]["rc"] = -9
+    with pytest.raises(RuntimeError):
+        es.drop_crashed_seed_pairs(rows, range(10, 13), 1)

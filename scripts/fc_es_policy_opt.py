@@ -534,6 +534,26 @@ def summarize_antithetic_pair(rows: Sequence[Mapping[str, Any]]) -> Dict[str, An
 ES_DIFFICULTIES = ("king", "emperor", "immortal", "deity")
 
 
+def drop_crashed_seed_pairs(
+    rows: Sequence[Mapping[str, Any]], seeds: Sequence[int], max_invalid: int,
+) -> Tuple[List[Mapping[str, Any]], List[int], List[int]]:
+    """Opt-in tolerance for process-level failures (`rc != 0`: engine crash or timeout).
+
+    A seed with a failed row in either antithetic direction is removed from BOTH directions,
+    so the surviving panel stays exactly matched. `max_invalid=0` (default) keeps the strict
+    all-or-nothing behaviour. Leaks, unhandled decisions and audit failures are never tolerated:
+    those rows keep `rc == 0` and still fail `validate_matched_panel`.
+    """
+    seeds = list(seeds)
+    if max_invalid <= 0:
+        return list(rows), seeds, []
+    crashed = sorted({int(r["seed"]) for r in rows if r.get("rc") != 0 and type(r.get("seed")) is int})
+    if len(crashed) > max_invalid:
+        raise RuntimeError(f"{len(crashed)} crashed openings exceed the registered cap {max_invalid}: {crashed}")
+    kept = [x for x in seeds if x not in crashed]
+    return [r for r in rows if r.get("seed") not in crashed], kept, crashed
+
+
 def es_difficulty(args: argparse.Namespace) -> str:
     """Opponent difficulty for ES training openings (the neural seat always stays Prince)."""
     d = str(getattr(args, "difficulty", "king") or "king").strip().lower()
@@ -721,95 +741,103 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
     claims_dir = fc_eval_fleet.DEFAULT_CLAIMS_DIR
     n_vms_want = min(int(args.vms), n_pairs)
 
-    primary_vms, fallback_vms, claim_owner = fc_eval_fleet.select_and_claim_vms(
-        fleet=list(fc_eval_fleet.DEFAULT_FLEET),
-        vms=n_vms_want,
-        fleet_offset=int(args.fleet_offset),
-        use_claims=True,
-        claims_dir=claims_dir,
-        claim_owner=claim_owner,
-        claim_ttl_sec=3600.0,
-        note=f"crn-es:{args.tag}",
-        spot_health_path=fc_eval_fleet.DEFAULT_SPOT_HEALTH_PATH,
-    )
-    claimed_vms: List[Tuple[str, str]] = list(primary_vms)
-    if not primary_vms:
-        raise RuntimeError("No free Spot CPU VMs could be claimed for CRN-ES")
-
-    started_vms: List[Tuple[str, str]] = list(primary_vms)
-    ready_vms: List[Dict[str, Any]] = []
     pair_jsonl_map: Dict[int, Path] = {}
+    if getattr(args, "aggregate_only", False):
+        # Bug #198: re-aggregate rows already collected in --out-dir; launches no games and claims no VMs.
+        for k, _nseed, _pp, _pm in pair_specs:
+            jp = out_dir / f"pair_{k:02d}_games.jsonl"
+            if not jp.is_file():
+                raise RuntimeError(f"aggregate-only: missing {jp}")
+            pair_jsonl_map[k] = jp
+    else:
+        primary_vms, fallback_vms, claim_owner = fc_eval_fleet.select_and_claim_vms(
+            fleet=list(fc_eval_fleet.DEFAULT_FLEET),
+            vms=n_vms_want,
+            fleet_offset=int(args.fleet_offset),
+            use_claims=True,
+            claims_dir=claims_dir,
+            claim_owner=claim_owner,
+            claim_ttl_sec=3600.0,
+            note=f"crn-es:{args.tag}",
+            spot_health_path=fc_eval_fleet.DEFAULT_SPOT_HEALTH_PATH,
+        )
+        claimed_vms: List[Tuple[str, str]] = list(primary_vms)
+        if not primary_vms:
+            raise RuntimeError("No free Spot CPU VMs could be claimed for CRN-ES")
 
-    try:
-        with fc_eval_fleet._termination_signal_guard("crn-es"):
-            with fc_eval_fleet._claim_heartbeat(
-                claimed_vms, claims_dir=claims_dir, owner=claim_owner, ttl_sec=3600.0, note=f"crn-es:{args.tag}"
-            ):
-                ready_vms = fc_eval_fleet._boot_fleet_with_backfill(
-                    primary_vms,
-                    desired_vms=n_vms_want,
-                    fallback_vms=fallback_vms,
-                    binary=args.binary,
-                    checkpoint=base_ckpt,
-                    champion=None,
-                    run_id=run_id,
-                    use_claims=True,
-                    claims_dir=claims_dir,
-                    claim_owner=claim_owner,
-                    claim_ttl_sec=3600.0,
-                    note=f"crn-es:{args.tag}",
-                    started_vms=started_vms,
-                    claimed_vms=claimed_vms,
-                    spot_health_path=fc_eval_fleet.DEFAULT_SPOT_HEALTH_PATH,
-                )
-                if not ready_vms:
-                    raise RuntimeError("No Spot CPU VMs booted for CRN-ES")
+        started_vms: List[Tuple[str, str]] = list(primary_vms)
+        ready_vms: List[Dict[str, Any]] = []
 
-                # Dynamic work-stealing queue across ready VMs so 1 slow/preempted VM cannot stall
-                queue: List[Tuple[int, int, Path, Path]] = list(pair_specs)
-                q_lock = __import__("threading").Lock()
-                errors: List[str] = []
-
-                def _worker(vm: Dict[str, Any]) -> None:
-                    while True:
-                        with q_lock:
-                            if not queue:
-                                return
-                            spec = queue.pop(0)
-                        k, _ns, p_plus, p_minus = spec
-                        try:
-                            jp = _run_pair_on_vm(
-                                vm, pair_idx=k, plus_ckpt=p_plus, minus_ckpt=p_minus,
-                                args=args, out_dir=out_dir,
-                            )
-                            with q_lock:
-                                pair_jsonl_map[k] = jp
-                        except Exception as exc:
-                            with q_lock:
-                                errors.append(f"pair {k} on {vm['name']}: {exc}")
-                            print(f"[crn-es] WARN: pair {k} on {vm['name']} failed: {exc}", flush=True)
-                            return
-
-                with concurrent.futures.ThreadPoolExecutor(max_workers=len(ready_vms)) as ex:
-                    futs = [ex.submit(_worker, vm) for vm in ready_vms]
-                    for fut in concurrent.futures.as_completed(futs):
-                        fut.result()
-    finally:
-        # Remote directory cleanup can itself fail on a preempted worker.
-        # Always attempt shutdown, and never release a failed stop as a spare.
         try:
-            if ready_vms:
-                fc_eval_fleet._cleanup_remote_run_dirs(ready_vms, run_id=run_id)
+            with fc_eval_fleet._termination_signal_guard("crn-es"):
+                with fc_eval_fleet._claim_heartbeat(
+                    claimed_vms, claims_dir=claims_dir, owner=claim_owner, ttl_sec=3600.0, note=f"crn-es:{args.tag}"
+                ):
+                    ready_vms = fc_eval_fleet._boot_fleet_with_backfill(
+                        primary_vms,
+                        desired_vms=n_vms_want,
+                        fallback_vms=fallback_vms,
+                        binary=args.binary,
+                        checkpoint=base_ckpt,
+                        champion=None,
+                        run_id=run_id,
+                        use_claims=True,
+                        claims_dir=claims_dir,
+                        claim_owner=claim_owner,
+                        claim_ttl_sec=3600.0,
+                        note=f"crn-es:{args.tag}",
+                        started_vms=started_vms,
+                        claimed_vms=claimed_vms,
+                        spot_health_path=fc_eval_fleet.DEFAULT_SPOT_HEALTH_PATH,
+                    )
+                    if not ready_vms:
+                        raise RuntimeError("No Spot CPU VMs booted for CRN-ES")
+
+                    # Dynamic work-stealing queue across ready VMs so 1 slow/preempted VM cannot stall
+                    queue: List[Tuple[int, int, Path, Path]] = list(pair_specs)
+                    q_lock = __import__("threading").Lock()
+                    errors: List[str] = []
+
+                    def _worker(vm: Dict[str, Any]) -> None:
+                        while True:
+                            with q_lock:
+                                if not queue:
+                                    return
+                                spec = queue.pop(0)
+                            k, _ns, p_plus, p_minus = spec
+                            try:
+                                jp = _run_pair_on_vm(
+                                    vm, pair_idx=k, plus_ckpt=p_plus, minus_ckpt=p_minus,
+                                    args=args, out_dir=out_dir,
+                                )
+                                with q_lock:
+                                    pair_jsonl_map[k] = jp
+                            except Exception as exc:
+                                with q_lock:
+                                    errors.append(f"pair {k} on {vm['name']}: {exc}")
+                                print(f"[crn-es] WARN: pair {k} on {vm['name']} failed: {exc}", flush=True)
+                                return
+
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=len(ready_vms)) as ex:
+                        futs = [ex.submit(_worker, vm) for vm in ready_vms]
+                        for fut in concurrent.futures.as_completed(futs):
+                            fut.result()
         finally:
-            failed_stops = []
-            if started_vms:
-                print(f"[crn-es] Unconditionally stopping {len(started_vms)} Spot CPU VMs...", flush=True)
-                _, failed_stops = fc_eval_fleet._stop_vms_checked(started_vms)
-            releasable = fc_eval_fleet.without_released_vms(claimed_vms, failed_stops)
-            if releasable:
-                fc_eval_fleet.release_vm_claims(releasable, claims_dir=claims_dir, owner=claim_owner)
-            if failed_stops:
-                raise RuntimeError(f"CRN-ES stop failed for {failed_stops}")
+            # Remote directory cleanup can itself fail on a preempted worker.
+            # Always attempt shutdown, and never release a failed stop as a spare.
+            try:
+                if ready_vms:
+                    fc_eval_fleet._cleanup_remote_run_dirs(ready_vms, run_id=run_id)
+            finally:
+                failed_stops = []
+                if started_vms:
+                    print(f"[crn-es] Unconditionally stopping {len(started_vms)} Spot CPU VMs...", flush=True)
+                    _, failed_stops = fc_eval_fleet._stop_vms_checked(started_vms)
+                releasable = fc_eval_fleet.without_released_vms(claimed_vms, failed_stops)
+                if releasable:
+                    fc_eval_fleet.release_vm_claims(releasable, claims_dir=claims_dir, owner=claim_owner)
+                if failed_stops:
+                    raise RuntimeError(f"CRN-ES stop failed for {failed_stops}")
 
     # Aggregate results and build es_real.cvfc + es_perm.cvfc
     engine_hash = fc_eval.sha256_file(Path(args.binary))
@@ -824,14 +852,19 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
             continue
         rows = [json.loads(line) for line in jp.read_text(encoding="utf-8").splitlines() if line.strip()]
         start = pair_seed_start(args, k)
+        rows, kept_seeds, crashed = drop_crashed_seed_pairs(
+            rows, range(start, start + args.seeds_per_pair), int(getattr(args, "max_invalid_seeds_per_pair", 0)))
+        if crashed:
+            print(f"[crn-es] pair {k}: dropped crashed openings {crashed} from both directions", flush=True)
         fc_eval.validate_matched_panel(
             {a: [r for r in rows if r.get("arm") == a] for a in ("challenger", "champion")},
-            seeds=range(start, start + args.seeds_per_pair), difficulty=es_difficulty(args),
+            seeds=kept_seeds, difficulty=es_difficulty(args),
             engine_hash=engine_hash,
         )
         st = summarize_antithetic_pair(rows)
-        if st["bad_rows"] or st["n_paired"] != args.seeds_per_pair:
+        if st["bad_rows"] or st["n_paired"] != len(kept_seeds):
             raise RuntimeError(f"invalid antithetic pair {k}")
+        st["dropped_crashed_seeds"] = crashed
         st["pair_idx"] = k
         st["noise_seed"] = nseed
         pair_summaries.append(st)
@@ -907,6 +940,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="Per-game timeout sec forwarded to fc_eval.py (0 = auto: 1500 for immortal/deity, 900 else)")
     ap.add_argument("--difficulty", default="king", choices=ES_DIFFICULTIES,
                     help="Opponent difficulty for training openings (neural seat stays Prince)")
+    ap.add_argument("--max-invalid-seeds-per-pair", type=int, default=0,
+                    help="Opt-in: drop up to N crashed/timed-out openings per pair from both directions (0 = strict)")
+    ap.add_argument("--aggregate-only", action="store_true",
+                    help="Rebuild the ES step from pair_*_games.jsonl already in --out-dir (no games, no VMs)")
     ap.add_argument("--vms", type=int, default=20)
     ap.add_argument("--fleet-offset", type=int, default=0)
     ap.add_argument("--workers-per-vm", type=int, default=96)

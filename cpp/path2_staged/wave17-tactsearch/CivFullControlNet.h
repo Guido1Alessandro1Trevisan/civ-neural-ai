@@ -5087,6 +5087,18 @@ inline int SafePlotDist(const CvPlot* a, const CvPlot* b) {
     return plotDistance(a->getX(), a->getY(), b->getX(), b->getY());
 }
 
+// Bug #192 (P0 FoW): CvCity::isCoastal() reads every adjacent plot, including
+// plots the observer has never revealed. A foreign city is coastal to a human
+// only when an adjacent REVEALED plot is non-lake water.
+inline bool RevealedCoastalFoW(const CvCity* pCity, TeamTypes eTeam) {
+    if (pCity == NULL) return false;
+    for (int d = 0; d < static_cast<int>(NUM_DIRECTION_TYPES); ++d) {
+        const CvPlot* pAdj = plotDirection(pCity->getX(), pCity->getY(), static_cast<DirectionTypes>(d));
+        if (pAdj != NULL && pAdj->isRevealed(eTeam) && pAdj->isWater() && !pAdj->isLake()) return true;
+    }
+    return false;
+}
+
 } // namespace engine_detail
 
 inline void ExtractWorldTokens64(CvPlayer& kPlayer,
@@ -5782,7 +5794,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         f[4]  = pC->isCapital() ? 1.0f : 0.0f;
         f[5]  = ec.at_war ? 1.0f : 0.0f;
         f[6]  = detail::ClampF(static_cast<float>(ec.dist_own) / 30.0f, 0.0f, 2.0f);
-        f[7]  = pC->isCoastal() ? 1.0f : 0.0f;
+        f[7]  = engine_detail::RevealedCoastalFoW(pC, eTeam) ? 1.0f : 0.0f; // Bug #192
         f[8]  = isVisNow ? 1.0f : 0.0f;
         f[9]  = GET_PLAYER(pC->getOwner()).isMinorCiv() ? 1.0f : 0.0f;
         f[10] = (isVisNow && pC->GetGarrisonedUnit() != NULL) ? 1.0f : 0.0f;

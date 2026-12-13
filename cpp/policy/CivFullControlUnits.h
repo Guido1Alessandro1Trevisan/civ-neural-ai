@@ -1989,6 +1989,16 @@ inline float ScoreWorkerBuild(CvPlayer& kPlayer,
     return -5.0f;
 }
 
+// Bug #192 (P0 FoW): coastal status of a foreign city from revealed plots only.
+inline bool RevealedCoastalCityFoW(const CvCity* pCity, TeamTypes eTeam) {
+    if (pCity == NULL) return false;
+    for (int d = 0; d < static_cast<int>(NUM_DIRECTION_TYPES); ++d) {
+        const CvPlot* pAdj = plotDirection(pCity->getX(), pCity->getY(), static_cast<DirectionTypes>(d));
+        if (pAdj != NULL && pAdj->isRevealed(eTeam) && pAdj->isWater() && !pAdj->isLake()) return true;
+    }
+    return false;
+}
+
 // Finds a visible staging plot 3-4 hexes from (targetX, targetY) in the direction of (homeX, homeY).
 // Supports water staging hexes when allowWater==true (coastal cities + naval operations, #32)!
 inline void FindStagingPlotFoW(TeamTypes eTeam,
@@ -2370,7 +2380,7 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
                 if (friendlyCombat[fi].isNaval) { hasNavalForce = true; break; }
             }
             UnitsDetail::FindStagingPlotFoW(eTeam, tx, ty, homeX, homeY, stageX, stageY, false);
-            if (pEnemyCity->isCoastal() && hasNavalForce) {
+            if (UnitsDetail::RevealedCoastalCityFoW(pEnemyCity, eTeam) && hasNavalForce) { // Bug #192
                 int nsx = tx, nsy = ty;
                 UnitsDetail::FindStagingPlotFoW(eTeam, tx, ty, homeX, homeY, nsx, nsy, true);
                 const CvPlot* pNS = GC.getMap().plot(nsx, nsy);

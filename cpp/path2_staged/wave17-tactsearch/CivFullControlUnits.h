@@ -1655,6 +1655,16 @@ inline float ScoreWorkerBuild(CvPlayer& kPlayer,
     return -5.0f;
 }
 
+// Bug #192 (P0 FoW): coastal status of a foreign city from revealed plots only.
+inline bool RevealedCoastalCityFoW(const CvCity* pCity, TeamTypes eTeam) {
+    if (pCity == NULL) return false;
+    for (int d = 0; d < static_cast<int>(NUM_DIRECTION_TYPES); ++d) {
+        const CvPlot* pAdj = plotDirection(pCity->getX(), pCity->getY(), static_cast<DirectionTypes>(d));
+        if (pAdj != NULL && pAdj->isRevealed(eTeam) && pAdj->isWater() && !pAdj->isLake()) return true;
+    }
+    return false;
+}
+
 // Finds a visible staging plot 3-4 hexes from (targetX, targetY) in the direction of (homeX, homeY).
 // Supports water staging hexes when allowWater==true (coastal cities + naval operations, #32)!
 inline void FindStagingPlotFoW(TeamTypes eTeam,
@@ -2036,7 +2046,7 @@ inline MilitaryOpPlan SelectMilitaryOperations(CvPlayer& kPlayer,
                 if (friendlyCombat[fi].isNaval) { hasNavalForce = true; break; }
             }
             UnitsDetail::FindStagingPlotFoW(eTeam, tx, ty, homeX, homeY, stageX, stageY, false);
-            if (pEnemyCity->isCoastal() && hasNavalForce) {
+            if (UnitsDetail::RevealedCoastalCityFoW(pEnemyCity, eTeam) && hasNavalForce) { // Bug #192
                 int nsx = tx, nsy = ty;
                 UnitsDetail::FindStagingPlotFoW(eTeam, tx, ty, homeX, homeY, nsx, nsy, true);
                 const CvPlot* pNS = GC.getMap().plot(nsx, nsy);
@@ -2692,11 +2702,13 @@ inline float EstimateCiv5DamageF(float atkStr, float defStr) {
     const float a = std::max(1.0f, atkStr);
     const float d = std::max(1.0f, defStr);
     const float ratio = a / d;
-    // Standard Civ V BNW damage curve ~30 * exp(0.04 * (ratio - 1)*25) -> 30 * ratio^1.0 / exp approximation:
-    // Exact BNW formula: 30 * exp(((a/d) - 1) * 0.65) when a>=d, 30 / exp(((d/a) - 1) * 0.65) when d>a.
-    const float raw = (a >= d)
-        ? (30.0f * std::exp(std::min(2.5f, (ratio - 1.0f) * 0.65f)))
-        : (30.0f / std::exp(std::min(2.5f, ((d / a) - 1.0f) * 0.65f)));
+    // Bug #193: engine curve (CvUnitCombat::DoDamageMath, expected roll):
+    // m = ((((big/small)+3)/4)^4+1)/2; damage = 30*m when a>=d, 30/m otherwise.
+    // This is a melee-only heuristic estimate (no terrain/promotion modifiers).
+    const float big = (a >= d) ? ratio : (d / a);
+    const float q = (big + 3.0f) / 4.0f;
+    const float m = std::min(1000.0f, (q * q * q * q + 1.0f) / 2.0f);
+    const float raw = (a >= d) ? (30.0f * m) : (30.0f / m);
     return std::max(1.0f, std::min(100.0f, raw));
 }
 
@@ -2860,7 +2872,9 @@ inline void BuildTacticalSearchPlan(const CvPlayer& kPlayer,
                 }
             } else {
                 const int d = plotDistance(s.x, s.y, e.x, e.y);
-                if (d <= 2 && s.hp >= 45) {
+                // Bug #194: only executable adjacent attacks (engine domain/movement legality).
+                if (d == 1 && s.hp >= 45 && !s.unit->isOutOfAttacks() && s.unit->IsCanAttackWithMove() &&
+                    s.unit->canMoveOrAttackInto(*pEnPlot, CvUnit::MOVEFLAG_ATTACK)) {
                     const float effA = static_cast<float>(s.baseStr) * (0.5f + 0.5f * (static_cast<float>(s.hp) / 100.0f));
                     const float effD = static_cast<float>(e.baseStr) * (0.5f + 0.5f * (static_cast<float>(e.curHP) / static_cast<float>(e.maxHP)));
                     const int estOut = static_cast<int>(EstimateCiv5DamageF(effA, effD));
@@ -2893,8 +2907,10 @@ inline void BuildTacticalSearchPlan(const CvPlayer& kPlayer,
             std::sort(avail.begin(), avail.end(), [&](size_t a, size_t b) {
                 const int pa = strikers[a].isCity ? 0 : (strikers[a].isRanged ? 1 : 2);
                 const int pb = strikers[b].isCity ? 0 : (strikers[b].isRanged ? 1 : 2);
+                // Bug #195: damage first gives the minimum striker count; class breaks ties.
+                if (dmgMat[a * nE + ei] != dmgMat[b * nE + ei]) return dmgMat[a * nE + ei] > dmgMat[b * nE + ei];
                 if (pa != pb) return pa < pb;
-                return dmgMat[a * nE + ei] > dmgMat[b * nE + ei];
+                return a < b;
             });
             int sumD = 0;
             std::vector<size_t> chosen;
@@ -3172,13 +3188,17 @@ inline int SelectCombatCandidateTactSearch6(const CvUnit* pUnit,
         }
         case 3: // ACT_MELEE_ATTACK
         {
-            const float dmgFrac = bV2Feat ? c.feat[0] : c.feat[6];
-            const float selfDmgFrac = bV2Feat ? c.feat[1] : c.feat[7];
+            // Bug #196: decode with the melee producer schema (feat[9]=enemy city,
+            // feat[10]=can capture city; v26 preview: feat[6]/[7]=damage fractions, feat[8]=kill).
+            const bool bPreview6 = (UnitsDetail::IsV26SpaceConvEnabled() && bV2Feat);
+            const float ratio6 = std::max(0.2f, bV2Feat ? c.feat[0] : c.feat[6]);
+            const float defHpFrac6 = bV2Feat ? c.feat[4] : c.feat[8];
+            const float dmgFrac = bPreview6 ? c.feat[6] : std::min(1.0f, 0.30f * ratio6);
+            const float selfDmgFrac = bPreview6 ? c.feat[7] : std::min(1.0f, 0.30f / ratio6);
             const float selfDmgHP = selfDmgFrac * maxHP;
-            const bool isCity = (c.feat[8] > 0.5f);
-            const bool wouldKill = (c.feat[11] > 0.5f);
-            const bool isCapture = (isCity && wouldKill);
-            const bool nearDefCity = (c.feat[13] > 0.5f);
+            const bool wouldKill = bPreview6 ? (c.feat[8] > 0.5f) : (dmgFrac >= defHpFrac6);
+            const bool isCapture = (c.feat[10] > 0.5f);
+            const bool nearDefCity = bDefCityDamaged;
             const float hpAfter = curHP - selfDmgHP;
 
             if (hpAfter <= 1.0f && !isCapture) {
@@ -3249,9 +3269,10 @@ inline int SelectCombatCandidateTactSearch6(const CvUnit* pUnit,
             }
             // Positioning toward defensive city or combat engagement when healthy & safe
             if (!dstLethal && hpFrac >= 0.55f) {
-                const float towardDef = c.feat[12];
-                const float towardTarg = c.feat[13];
-                s += 10.0f * towardDef + ((bRanged || bSiege) ? 4.0f : 6.0f) * towardTarg;
+                // Bug #196: move producer schema: goal progress is feat[0] (V2) / feat[6] (V1);
+                // feat[12]/[13] are the out-of-attacks flag and terrain roughness.
+                const float goalProg6 = UnitsDetail::ClampF(bV2Feat ? c.feat[0] : c.feat[6], -2.0f, 2.0f);
+                s += ((bRanged || bSiege) ? 4.0f : 6.0f) * goalProg6;
             }
             break;
         }

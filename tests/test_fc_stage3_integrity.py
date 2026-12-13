@@ -389,6 +389,10 @@ end)
             script.write_text(lua.replace("MUTATE", "true" if mode == "true" else "false"))
             env = dict(cert.BASE_ENV, CIV5_FC_PATH2_WORKERS="0", CIV5_FC_FCT1_PATH=str(path),
                        CIV5_FC_RECORD_BC_PATH=str(work / "choices.jsonl"))
+            # Bug #197: the frontier probe must run the arm under test, not BASE_ENV defaults.
+            for knob in ("CIV5_FC_PATH2_TACTICS", "CIV5_FC_PATH2_DIPLO"):
+                if os.environ.get(knob) is not None:
+                    env[knob] = os.environ[knob]
             if mode != "primary":
                 env.update(ensemble)
             result = cert._run_local_game(work, binary=Path(binary).resolve(), checkpoint=elite,

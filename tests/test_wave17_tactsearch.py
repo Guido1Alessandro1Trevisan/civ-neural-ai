@@ -97,8 +97,8 @@ int main() {
     float hi = EstimateCiv5DamageF(40.0f, 20.0f);
     float lo = EstimateCiv5DamageF(10.0f, 20.0f);
     assert(eq > 29.5f && eq < 30.5f);
-    assert(hi > 55.0f && hi <= 100.0f);
-    assert(lo >= 1.0f && lo < 17.0f);
+    assert(hi > 51.0f && hi < 52.5f);  // Bug #193: engine curve gives 51.6 at ratio 2
+    assert(lo > 17.0f && lo < 18.0f);  // Bug #193: engine curve gives 17.4 at ratio 0.5
 
     // 2. Plan state assignment, retrieval, turn rollover, and fork reset
     ResetTacticalSearchPlanSeat(0, 75);
@@ -127,3 +127,62 @@ int main() {
     subprocess.run([compiler, "-x", "c++", "-std=c++11", "-Wall", "-Werror", "-o", str(exe), "-"],
                    input=src, text=True, check=True)
     subprocess.run([str(exe)], check=True)
+
+
+def test_bugs_192_to_197_council_engine_audit_regressions():
+    """Bug #192 FoW coastal leak; #193 damage curve; #194 melee legality; #195 min strikers; #196 feature schema."""
+    import re
+    root = V17_DIR.parents[2]
+    for d in (V17_DIR, root / "cpp" / "policy"):
+        net = (d / "CivFullControlNet.h").read_text(encoding="utf-8")
+        units = (d / "CivFullControlUnits.h").read_text(encoding="utf-8")
+        # #192: no foreign-city coastal read from unrevealed neighbours.
+        assert "pC->isCoastal()" not in net
+        assert "pEnemyCity->isCoastal()" not in units
+        helper = net[net.index("inline bool RevealedCoastalFoW("):]
+        helper = helper[:helper.index("\n}\n")]
+        assert "pAdj->isRevealed(eTeam)" in helper and "isCoastal" not in helper
+    units = (V17_DIR / "CivFullControlUnits.h").read_text(encoding="utf-8")
+    plan = units[units.index("inline void BuildTacticalSearchPlan("):units.index("inline float SimulateVisibleEnemyCounterDamage(")]
+    assert "canMoveOrAttackInto(*pEnPlot, CvUnit::MOVEFLAG_ATTACK)" in plan and "d == 1 && s.hp >= 45" in plan
+    sel = units[units.index("inline int SelectCombatCandidateTactSearch6("):units.index("inline int SelectCombatCandidate(")]
+    melee = sel[sel.index("case 3: // ACT_MELEE_ATTACK"):]
+    melee = melee[:melee.index("\n        case ", 10)]
+    assert "c.feat[11]" not in melee and "c.feat[13]" not in melee
+    assert "const bool isCapture = (c.feat[10] > 0.5f);" in melee
+    assert "const float towardDef = c.feat[12];" not in sel
+    if shutil.which("g++") is None:
+        return
+    est = units[units.index("inline float EstimateCiv5DamageF("):units.index("inline void BuildTacticalSearchPlan(")]
+    sort_body = re.search(r"std::sort\(avail\.begin\(\), avail\.end\(\), \[&\]\(size_t a, size_t b\) \{(.*?)\}\);", plan, re.S).group(1)
+    src = r'''
+#include <algorithm>
+#include <vector>
+#include <cmath>
+#include <cstdio>
+''' + est + r'''
+int engine(int a100, int d100) {  // CvUnitCombat::DoDamageMath, expected roll, 30 base
+    double r = d100 > a100 ? double(d100) / std::max(1, a100) : double(a100) / std::max(1, d100);
+    r = std::pow((r + 3) / 4, 4.0); r = std::min(1e3, (r + 1) / 2);
+    if (d100 > a100) r = 1 / r;
+    return std::max(0, std::min(100, int(30 * r)));
+}
+int main() {
+    for (int i = 25; i <= 400; ++i) {
+        int e = engine(i, 100), p = int(EstimateCiv5DamageF(float(i), 100.0f));
+        if (std::abs(e - p) > 1) { std::printf("damage %d %d %d\n", i, e, p); return 1; }
+    }
+    struct S { bool isCity, isRanged, assigned; } strikers[] = {{true, true, false}, {false, true, false}};
+    int dmgMat[] = {10, 35}; size_t nE = 1, ei = 0;
+    std::vector<size_t> avail = {0, 1};
+    std::sort(avail.begin(), avail.end(), [&](size_t a, size_t b) {''' + sort_body + r'''});
+    int sum = 0; size_t n = 0;
+    for (size_t k = 0; k < avail.size(); ++k) { sum += dmgMat[avail[k] * nE + ei]; ++n; if (sum >= 30) break; }
+    if (n != 1) { std::printf("strikers %zu\n", n); return 1; }
+    return 0;
+}
+'''
+    exe = "/tmp/test_wave17_bug193_195"
+    subprocess.run(["g++", "-x", "c++", "-std=c++11", "-Wall", "-Werror", "-", "-o", exe], input=src, text=True, check=True)
+    proc = subprocess.run([exe], capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stdout
