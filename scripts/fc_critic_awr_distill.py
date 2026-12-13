@@ -651,7 +651,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--awr-coef", type=float, default=0.35)
     ap.add_argument("--awr-beta", type=float, default=1.5)
     ap.add_argument("--awr-w-max", type=float, default=4.0)
-    ap.add_argument("--no-terminal-bootstrap", action="store_true", help="Disable terminal y_win bootstrap on final <h turns (100% pure-critic TD when terminal_alpha=0)")
+    ap.add_argument("--no-terminal-bootstrap", action="store_true", help="Disable terminal y_win bootstrap on final <h turns (100%% pure-critic TD when terminal_alpha=0)")
     ap.add_argument("--permute-outcomes-seed", type=int, default=None, help="Permute episode-level official_outcome within source_seed for airtight null controls")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--device", default="auto", choices=("auto", "cuda", "cpu"))
