@@ -4143,3 +4143,105 @@ def test_fleet_binary_upload_falls_back_to_writable_worker_dir(monkeypatch, tmp_
     assert rc == 0 and matched == "/home/guido/civ5-work/bin/v15-jobs-avx2" and reason == "ok"
 
 
+def test_bug205_eval_fleet_preempt_retry_falls_back_to_warm_sibling_vm(tmp_path: Path) -> None:
+    """Bug #205 regression: when all 44 fleet VMs are claimed by concurrent eval arms,
+    acquire_backfill returns None on a mid-run Spot preemption (rc=255). Instead of
+    aborting the arm (as happened on arb1045/eval_emperor_tact6 shard 3), wait for a
+    healthy sibling VM from the same arm to finish and retry ONCE on it (deadlock-free
+    when all shards fail, and never retrying non-preemption errors)."""
+    import time
+    import fc_eval_fleet
+
+    # Case 1: 2 of 3 shards preempted, 0 unclaimed backfill VMs -> both serialize onto vm0 cleanly.
+    chunks = [(100, 10), (110, 10), (120, 10)]
+    vms = [
+        {"name": "vm0", "zone": "z0"},
+        {"name": "vm1", "zone": "z1"},
+        {"name": "vm2", "zone": "z2"},
+    ]
+    retired: list[str] = []
+    acquired: list[tuple[int, str, bool]] = []
+    runs: list[tuple[int, str]] = []
+
+    def fake_run(vm, shard_idx, s0, cnt):
+        runs.append((shard_idx, vm["name"]))
+        if vm["name"] in ("vm1", "vm2"):
+            raise fc_eval_fleet.ShardExecutionError(
+                f"Shard {shard_idx} failed on {vm['name']} (rc=255)",
+                returncode=255,
+                shard_idx=shard_idx,
+                vm_name=vm["name"],
+            )
+        time.sleep(0.02)
+        p = tmp_path / f"shard_{shard_idx}.jsonl"
+        p.write_text("{}\n")
+        return p
+
+    paths, durs, retries = fc_eval_fleet._dispatch_shards_with_preempt_retry(
+        chunks,
+        list(vms),
+        run_shard_fn=fake_run,
+        retire_vm_fn=lambda vm: retired.append(vm["name"]),
+        acquire_backfill_fn=lambda: None,
+        on_backfill_acquired=lambda idx, vm, reused: acquired.append((idx, vm["name"], reused)),
+    )
+    assert len(paths) == 3 and len(durs) == 3 and retries == 2
+    assert set(retired) == {"vm1", "vm2"}
+    assert all(vm_name == "vm0" and reused is True for _idx, vm_name, reused in acquired)
+    assert {(idx, v) for idx, v in runs if v == "vm0"} == {(0, "vm0"), (1, "vm0"), (2, "vm0")}
+
+    # Case 2: All shards preempted with 0 backfill VMs -> wakes cleanly without deadlock and raises.
+    def all_preempt(vm, shard_idx, s0, cnt):
+        raise fc_eval_fleet.ShardExecutionError("preempt", returncode=255, shard_idx=shard_idx, vm_name=vm["name"])
+
+    with pytest.raises(fc_eval_fleet.ShardExecutionError):
+        fc_eval_fleet._dispatch_shards_with_preempt_retry(
+            chunks[:2],
+            list(vms[:2]),
+            run_shard_fn=all_preempt,
+            retire_vm_fn=lambda vm: None,
+            acquire_backfill_fn=lambda: None,
+        )
+
+    # Case 3: Non-preemption failure (rc=1) is NOT retried even when sibling VMs finish.
+    non_preempt_calls = 0
+
+    def non_preempt(vm, shard_idx, s0, cnt):
+        nonlocal non_preempt_calls
+        non_preempt_calls += 1
+        if shard_idx == 1:
+            raise fc_eval_fleet.ShardExecutionError("crash", returncode=1, shard_idx=1, vm_name=vm["name"])
+        return tmp_path / f"ok_{shard_idx}.jsonl"
+
+    with pytest.raises(fc_eval_fleet.ShardExecutionError):
+        fc_eval_fleet._dispatch_shards_with_preempt_retry(
+            chunks[:2],
+            list(vms[:2]),
+            run_shard_fn=non_preempt,
+            retire_vm_fn=lambda vm: None,
+            acquire_backfill_fn=lambda: {"name": "spare", "zone": "z9"},
+        )
+    assert non_preempt_calls == 2
+
+
+def test_bug206_eval_fleet_caps_workers_to_vcpus_and_raises_deity_timeout() -> None:
+    """Bug #206 regression: fc_eval_fleet ran workers=96 on 60-vCPU c2-standard-60 with
+    default 900s timeout on Deity, causing 14 rc=-9 timeouts on arb1045/eval_deity_off shard 3."""
+    import fc_eval_fleet
+
+    assert fc_eval_fleet.compute_vm_workers(96, physical_cores=False, machine_type="c2-standard-60") == 60
+    assert fc_eval_fleet.compute_vm_workers(96, physical_cores=False, vm_name="civ5-rl-c2-e5a") == 60
+    assert fc_eval_fleet.compute_vm_workers(96, physical_cores=False, machine_type="c2d-highcpu-56") == 56
+    assert fc_eval_fleet.compute_vm_workers(96, physical_cores=False, machine_type="n2d-highcpu-128") == 96
+    assert fc_eval_fleet.compute_vm_workers(96, physical_cores=True, machine_type="c2-standard-60") == 30
+
+    assert fc_eval_fleet.effective_eval_game_timeout("king") == 900
+    assert fc_eval_fleet.effective_eval_game_timeout("emperor") == 900
+    assert fc_eval_fleet.effective_eval_game_timeout("immortal") == 1500
+    assert fc_eval_fleet.effective_eval_game_timeout("deity") == 1500
+    assert fc_eval_fleet.effective_eval_game_timeout("king,deity") == 1500
+    assert fc_eval_fleet.effective_eval_game_timeout("deity", requested_timeout=1800) == 1800
+
+
+
+

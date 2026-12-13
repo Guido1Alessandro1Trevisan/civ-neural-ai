@@ -23,7 +23,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import AbstractSet, Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import AbstractSet, Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -267,6 +267,123 @@ def _is_preempt_rc255(exc: BaseException) -> bool:
         except (TypeError, ValueError):
             return False
     return False
+
+
+def _dispatch_shards_with_preempt_retry(
+    chunks: Sequence[Tuple[int, int]],
+    ready_vms: List[Dict[str, Any]],
+    *,
+    run_shard_fn: Callable[[Dict[str, Any], int, int, int], Path],
+    retire_vm_fn: Callable[[Dict[str, Any]], None],
+    acquire_backfill_fn: Callable[[], Optional[Dict[str, Any]]],
+    on_backfill_acquired: Optional[Callable[[int, Dict[str, Any], bool], None]] = None,
+    on_shard_done: Optional[Callable[[Path, float], None]] = None,
+) -> Tuple[List[Path], List[float], int]:
+    """Run shard jobs concurrently with Spot preemption (rc=255) recovery.
+
+    Bug #205 fix: when all 44 fleet VMs are claimed across concurrent eval arms,
+    `acquire_backfill_fn()` returns None even though this arm's own healthy
+    sibling VMs finish minutes later. Wait on a deadlock-free condition variable
+    for the first completed healthy sibling VM and retry the preempted shard ONCE
+    on that already-prepared sibling VM before giving up.
+    """
+    sibling_cond = threading.Condition()
+    idle_siblings: List[Dict[str, Any]] = []
+    busy_siblings = len(chunks)
+    preempt_retries = 0
+    retry_lock = threading.Lock()
+
+    def _finish_vm(vm: Optional[Dict[str, Any]], *, healthy: bool) -> None:
+        nonlocal busy_siblings
+        with sibling_cond:
+            busy_siblings -= 1
+            if healthy and vm is not None:
+                idle_siblings.append(vm)
+            sibling_cond.notify_all()
+
+    def _wait_for_sibling_vm() -> Optional[Dict[str, Any]]:
+        nonlocal busy_siblings
+        with sibling_cond:
+            while not idle_siblings and busy_siblings > 0:
+                sibling_cond.wait(timeout=1.0)
+            if idle_siblings:
+                vm = idle_siblings.pop(0)
+                busy_siblings += 1
+                return vm
+            return None
+
+    def _worker(shard_idx: int, s0: int, cnt: int) -> Tuple[Path, float]:
+        nonlocal preempt_retries, busy_siblings
+        vm = ready_vms[shard_idx]
+        st0 = time.monotonic()
+        try:
+            p = run_shard_fn(vm, shard_idx, s0, cnt)
+            dur_s = max(0.0, time.monotonic() - st0)
+            _finish_vm(vm, healthy=True)
+            return p, dur_s
+        except Exception as exc:
+            if not _is_preempt_rc255(exc):
+                _finish_vm(None, healthy=False)
+                raise
+            print(
+                f"[fleet] Mid-run Spot preemption (rc=255) on {vm['name']} for shard {shard_idx}; "
+                "retiring preempted VM and acquiring ONE healthy backfill VM...",
+                flush=True,
+            )
+            retire_vm_fn(vm)
+            _finish_vm(None, healthy=False)
+            replacement = acquire_backfill_fn()
+            reused_sibling = False
+            if replacement is not None:
+                with sibling_cond:
+                    busy_siblings += 1
+            else:
+                print(
+                    f"[fleet] No unclaimed backfill VM for shard {shard_idx}; "
+                    "waiting for a healthy sibling VM from this arm to finish...",
+                    flush=True,
+                )
+                replacement = _wait_for_sibling_vm()
+                reused_sibling = replacement is not None
+            if replacement is None:
+                print(
+                    f"[fleet] ERROR: No healthy backfill or sibling VM available to retry preempted shard {shard_idx}.",
+                    flush=True,
+                )
+                raise
+            with retry_lock:
+                preempt_retries += 1
+            if on_backfill_acquired is not None:
+                on_backfill_acquired(shard_idx, replacement, reused_sibling)
+            src_label = "warm sibling VM" if reused_sibling else "backfill VM"
+            print(
+                f"[fleet] Re-dispatching shard {shard_idx} ONCE onto {src_label} "
+                f"{replacement['name']} ({replacement['zone']})...",
+                flush=True,
+            )
+            rt0 = time.monotonic()
+            try:
+                p = run_shard_fn(replacement, shard_idx, s0, cnt)
+                dur_s = max(0.0, time.monotonic() - rt0)
+                _finish_vm(replacement, healthy=True)
+                return p, dur_s
+            except Exception as exc2:
+                _finish_vm(None, healthy=False)
+                if _is_preempt_rc255(exc2):
+                    retire_vm_fn(replacement)
+                raise
+
+    out_paths: List[Path] = []
+    durations: List[float] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, len(chunks))) as ex:
+        futs = [ex.submit(_worker, i, s0, cnt) for i, (s0, cnt) in enumerate(chunks)]
+        for fut in concurrent.futures.as_completed(futs):
+            p, dur_s = fut.result()
+            out_paths.append(p)
+            durations.append(dur_s)
+            if on_shard_done is not None:
+                on_shard_done(p, dur_s)
+    return sorted(out_paths), durations, preempt_retries
 
 
 def load_spot_health(path: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
@@ -538,6 +655,35 @@ def physical_cores_for_machine(
     return None
 
 
+def vcpus_for_machine(
+    machine_type: Optional[str] = None,
+    *,
+    vm_name: Optional[str] = None,
+    vcpus: Optional[int] = None,
+) -> Optional[int]:
+    """Return total vCPU count for a GCP machine type or catalog VM name (Bug #206)."""
+    if vcpus is not None and int(vcpus) > 0:
+        return int(vcpus)
+    mt = (machine_type or "").strip().lower()
+    if "/" in mt:
+        mt = mt.rsplit("/", 1)[-1]
+    if not mt and vm_name:
+        mt = VM_MACHINE_TYPES.get(vm_name, "").lower()
+    if mt:
+        m = re.search(r"-(\d+)$", mt)
+        if m:
+            return max(1, int(m.group(1)))
+    return None
+
+
+def effective_eval_game_timeout(diffs_csv: str, requested_timeout: int = 0) -> int:
+    """Return per-game timeout (sec) forwarded to fc_eval.py (auto 1500s on Immortal/Deity, Bug #206)."""
+    if int(requested_timeout or 0) > 0:
+        return int(requested_timeout)
+    diffs = {fc_eval.normalize_difficulty(d) for d in str(diffs_csv or "").split(",") if d.strip()}
+    return 1500 if (diffs & {"immortal", "deity"}) else 900
+
+
 def compute_vm_workers(
     requested_workers: int,
     *,
@@ -548,13 +694,14 @@ def compute_vm_workers(
 ) -> int:
     """Compute effective worker concurrency for one VM.
 
-    When `physical_cores=False` (default), preserves `requested_workers` unchanged.
-    When `physical_cores=True`, caps workers to physical cores (`64` on `n2d-highcpu-128`,
-    `48` on `n2-highcpu-96`) to eliminate SMT contention (~1.74x faster single-game wall-clock).
+    When `physical_cores=False` (default), caps workers to actual VM vCPUs when known
+    (Bug #206: prevents 96 workers oversubscribing 56/60/64-vCPU Spot VMs and causing
+    900s timeouts on Deity). When `physical_cores=True`, caps workers to physical cores.
     """
     req = max(1, int(requested_workers))
     if not physical_cores:
-        return req
+        vc = vcpus_for_machine(machine_type, vm_name=vm_name, vcpus=vcpus)
+        return max(1, min(req, vc)) if vc is not None else req
     phys = physical_cores_for_machine(machine_type, vm_name=vm_name, vcpus=vcpus)
     if phys is None:
         return req
@@ -1693,6 +1840,10 @@ def _run_shard(
     if env_prefix:
         py_entry = f"{env_prefix} {py_entry}"
     global_seed_start = int(getattr(args, "seed_start", seed_start))
+    raw_gt = getattr(args, "game_timeout", 0)
+    eff_game_timeout = effective_eval_game_timeout(
+        lpt_diffs, int(raw_gt) if isinstance(raw_gt, (int, float)) else 0
+    )
     cmd_parts = [
         py_entry,
         f"--mode {args.mode}",
@@ -1710,6 +1861,7 @@ def _run_shard(
         f"--temp {args.temp}",
         f"--feat-schema {args.feat_schema}",
         f"--workers {eff_workers}",
+        f"--game-timeout {eff_game_timeout}",
         '--work-dir "$FC_WORK_DIR"',
         f"--out-dir {remote_out}",
         "--shard-only",
@@ -2091,6 +2243,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--fleet-offset", type=int, default=0, help="Starting index into DEFAULT_FLEET (for disjoint parallel evals)")
     ap.add_argument("--workers-per-vm", type=int, default=96)
     ap.add_argument(
+        "--game-timeout",
+        type=int,
+        default=0,
+        help="Per-game timeout sec forwarded to fc_eval.py (0 = auto: 1500s on Immortal/Deity, 900s else)",
+    )
+    ap.add_argument(
         "--physical-cores",
         action="store_true",
         help="Cap per-VM workers to physical cores (64 on n2d-highcpu-128, 48 on n2-highcpu-96; enabled by --express)",
@@ -2428,20 +2586,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         record_spot_event(spot_health_path, cand_name, False)
                         _record_failed_vm(cand_name)
 
-                def _run_shard_with_preempt_retry(
-                    shard_idx: int,
-                    s0: int,
-                    cnt: int,
+                def _dispatch_stage(
                     *,
-                    diffs_csv: str,
-                    stage_label: str,
-                    skip_h2h: bool,
-                ) -> Tuple[Path, float]:
+                    diffs_list: Sequence[str],
+                    stage_label: str = "",
+                    skip_h2h: bool = False,
+                ) -> List[Path]:
                     nonlocal preempt_retries
-                    vm = ready_vms[shard_idx]
-                    st0 = time.monotonic()
-                    try:
-                        p = _run_shard(
+                    diffs_csv = ",".join(diffs_list)
+
+                    def _run_one(vm: Dict[str, Any], shard_idx: int, s0: int, cnt: int) -> Path:
+                        return _run_shard(
                             vm,
                             shard_idx=shard_idx,
                             seed_start=s0,
@@ -2454,87 +2609,35 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             stage_label=stage_label,
                             skip_h2h=skip_h2h,
                         )
-                        return p, max(0.0, time.monotonic() - st0)
-                    except Exception as exc:
-                        if not _is_preempt_rc255(exc):
-                            raise
-                        print(
-                            f"[fleet] Mid-run Spot preemption (rc=255) on {vm['name']} for shard {shard_idx}; "
-                            "retiring preempted VM and acquiring ONE healthy backfill VM...",
-                            flush=True,
-                        )
-                        _retire_preempted_vm(vm)
-                        replacement = _acquire_preempt_backfill_vm()
-                        if replacement is None:
-                            print(
-                                f"[fleet] ERROR: No healthy backfill VM available to retry preempted shard {shard_idx}.",
-                                flush=True,
-                            )
-                            raise
-                        with preempt_lock:
-                            preempt_retries += 1
-                            ready_vms[shard_idx] = replacement
-                            prepared_vms.append(replacement)
-                        print(
-                            f"[fleet] Re-dispatching shard {shard_idx} ONCE onto backfill VM "
-                            f"{replacement['name']} ({replacement['zone']})...",
-                            flush=True,
-                        )
-                        rt0 = time.monotonic()
-                        try:
-                            p = _run_shard(
-                                replacement,
-                                shard_idx=shard_idx,
-                                seed_start=s0,
-                                n_seeds=cnt,
-                                args=args,
-                                checkpoint_name=ckpt.name,
-                                champion_name=(champ.name if champ else None),
-                                out_dir=out_dir,
-                                difficulties_override=diffs_csv,
-                                stage_label=stage_label,
-                                skip_h2h=skip_h2h,
-                            )
-                            return p, max(0.0, time.monotonic() - rt0)
-                        except Exception as exc2:
-                            if _is_preempt_rc255(exc2):
-                                _retire_preempted_vm(replacement)
-                            raise
 
-                def _dispatch_stage(
-                    *,
-                    diffs_list: Sequence[str],
-                    stage_label: str = "",
-                    skip_h2h: bool = False,
-                ) -> List[Path]:
-                    diffs_csv = ",".join(diffs_list)
-                    out_paths: List[Path] = []
-                    with concurrent.futures.ThreadPoolExecutor(max_workers=len(chunks)) as ex:
-                        futs = [
-                            ex.submit(
-                                _run_shard_with_preempt_retry,
-                                i,
-                                s0,
-                                cnt,
-                                diffs_csv=diffs_csv,
-                                stage_label=stage_label,
-                                skip_h2h=skip_h2h,
+                    def _on_acquired(shard_idx: int, replacement: Dict[str, Any], reused_sibling: bool) -> None:
+                        with preempt_lock:
+                            ready_vms[shard_idx] = replacement
+                            if not reused_sibling:
+                                prepared_vms.append(replacement)
+
+                    def _on_done(_p: Path, dur_s: float) -> None:
+                        shard_durations.append(dur_s)
+                        if claimed_vms:
+                            renew_vm_claims(
+                                claimed_vms,
+                                claims_dir=args.claims_dir,
+                                owner=claim_owner,
+                                ttl_sec=args.claim_ttl,
+                                note=f"fc_eval_fleet:{args.tag}",
                             )
-                            for i, (s0, cnt) in enumerate(chunks)
-                        ]
-                        for fut in concurrent.futures.as_completed(futs):
-                            p, dur_s = fut.result()
-                            out_paths.append(p)
-                            shard_durations.append(dur_s)
-                            if claimed_vms:
-                                renew_vm_claims(
-                                    claimed_vms,
-                                    claims_dir=args.claims_dir,
-                                    owner=claim_owner,
-                                    ttl_sec=args.claim_ttl,
-                                    note=f"fc_eval_fleet:{args.tag}",
-                                )
-                    return sorted(out_paths)
+
+                    out_paths, _durs, stage_retries = _dispatch_shards_with_preempt_retry(
+                        chunks,
+                        ready_vms,
+                        run_shard_fn=_run_one,
+                        retire_vm_fn=_retire_preempted_vm,
+                        acquire_backfill_fn=_acquire_preempt_backfill_vm,
+                        on_backfill_acquired=_on_acquired,
+                        on_shard_done=_on_done,
+                    )
+                    preempt_retries += stage_retries
+                    return out_paths
 
                 futility_report: Optional[Dict[str, Any]] = None
                 if stage2_diffs:
