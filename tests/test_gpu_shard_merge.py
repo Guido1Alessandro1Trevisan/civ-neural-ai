@@ -197,3 +197,65 @@ def test_bug222_partition_shards_by_uncompressed_gb(tmp_path: Path):
     # Large budget keeps all 4 in 1 chunk
     chunks_all = hb.partition_shards_by_uncompressed_gb(shards, max_uncomp_gb=1.0)
     assert len(chunks_all) == 1 and chunks_all[0] == shards
+
+
+def test_bug225_resumable_chunk_state_and_spot_preemption_detection(tmp_path: Path):
+    import json
+    import fc_highbatch_rl_causal as hb
+
+    base = tmp_path / "base.cvfc"
+    base.write_bytes(b"base-weights-v0")
+    arm_dir = tmp_path / "ppo_off_real"
+    (arm_dir / "iter_0001").mkdir(parents=True)
+
+    # No chunk yet -> start at 1 from base
+    start_ci, cur_init, prior = hb.find_resumable_chunk_state(arm_dir, "real", base, n_chunks=2)
+    assert start_ci == 1 and cur_init == base and prior == []
+
+    # Rolled-back chunk (same bytes as base) MUST NOT be treated as completed
+    c1 = arm_dir / "chunk_01_real.cvfc"
+    c1.write_bytes(b"base-weights-v0")
+    (arm_dir / "iter_0001" / "metrics.json").write_text(json.dumps({"val_max_sub_kl": 0.0}))
+    start_ci, cur_init, prior = hb.find_resumable_chunk_state(arm_dir, "real", base, n_chunks=2)
+    assert start_ci == 1 and cur_init == base and prior == []
+
+    # Distinct non-rolled-back chunk + valid metrics -> resume at chunk 2
+    c1.write_bytes(b"learned-chunk1-weights")
+    (arm_dir / "iter_0001" / "metrics.json").write_text(json.dumps({"val_max_sub_kl": 0.005885}))
+    start_ci, cur_init, prior = hb.find_resumable_chunk_state(arm_dir, "real", base, n_chunks=2)
+    assert start_ci == 2 and cur_init == c1 and len(prior) == 1
+    assert prior[0]["chunk"] == 1 and prior[0]["resumed"] is True
+
+    # Spot preemption detection matches rc=255 / pam_nologin / connection reset, not logic errors
+    assert hb._is_spot_preemption_error(RuntimeError("GPU train step failed on civ5-rl-learner (rc=255): System is going down"))
+    assert hb._is_spot_preemption_error(RuntimeError("Connection reset by peer"))
+    assert not hb._is_spot_preemption_error(ValueError("bad shape"))
+
+
+def test_bug226_validate_student_supports_multichunk_and_rejects_any_chunk_rollback(tmp_path: Path):
+    import json
+    import pytest
+    import fc_highbatch_eval as hbe
+
+    base = tmp_path / "base.cvfc"
+    base.write_bytes(b"base-weights")
+    arm_dir = tmp_path / "ppo_off_real"
+    (arm_dir / "iter_0001").mkdir(parents=True)
+    (arm_dir / "iter_0002").mkdir(parents=True)
+    student = arm_dir / "student_real.cvfc"
+    student.write_bytes(b"chunk2-learned-weights")
+
+    m1 = {"last_epoch": {"epoch": 1}, "optimizer_samples": 2000000, "val_max_sub_kl": 0.0058, "out_cvfc": "/tmp/chunk_01_real.cvfc"}
+    m2 = {"last_epoch": {"epoch": 1}, "optimizer_samples": 1800000, "val_max_sub_kl": 0.0071, "out_cvfc": "/tmp/student_real.cvfc"}
+    (arm_dir / "iter_0001" / "metrics.json").write_text(json.dumps(m1))
+    (arm_dir / "iter_0002" / "metrics.json").write_text(json.dumps(m2))
+
+    # Multi-chunk student passes cleanly when all chunks are retained and final matches student.name
+    digest = hbe.validate_student(base, student, epochs=1)
+    assert len(digest) == 64
+
+    # Must STILL reject if ANY earlier chunk rolled back
+    m1_rb = dict(m1, last_epoch={"epoch": 1, "rolled_back_to_epoch": 0})
+    (arm_dir / "iter_0001" / "metrics.json").write_text(json.dumps(m1_rb))
+    with pytest.raises(RuntimeError, match="rolled back"):
+        hbe.validate_student(base, student, epochs=1)

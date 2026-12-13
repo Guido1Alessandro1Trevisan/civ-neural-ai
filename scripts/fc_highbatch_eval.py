@@ -19,18 +19,26 @@ from fc_gpu_shard_merge import official_labels
 
 
 def validate_student(base: Path, student: Path, epochs: int | None = None) -> str:
-    """Require a completed, retained update before opening the holdout."""
-    report = json.loads((student.parent / "iter_0001" / "metrics.json").read_text())
-    last = report.get("last_epoch") or {}
-    if last.get("rolled_back_to_epoch") is not None or report.get("rolled_back_to_epoch") is not None:
-        raise RuntimeError(f"{student}: rolled back, causal comparison invalid")
-    if (not last.get("epoch") or (epochs is not None and last["epoch"] != epochs)
-            or not (report.get("optimizer_samples") or 0) > 0
-            or Path(report.get("out_cvfc") or "").name != student.name):
-        raise RuntimeError(f"{student}: missing or incomplete training evidence")
-    kl = report.get("val_max_sub_kl")
-    if kl is None or not 0 <= kl <= 0.15:
-        raise RuntimeError(f"{student}: invalid validation KL {kl}")
+    """Require completed, retained non-rolled-back updates across all training chunks before opening the holdout."""
+    iter_reports = sorted(student.parent.glob("iter_*/metrics.json"))
+    if not iter_reports:
+        raise RuntimeError(f"{student}: missing iter_*/metrics.json training evidence")
+    matched_final = False
+    for rp in iter_reports:
+        report = json.loads(rp.read_text())
+        last = report.get("last_epoch") or {}
+        if last.get("rolled_back_to_epoch") is not None or report.get("rolled_back_to_epoch") is not None:
+            raise RuntimeError(f"{student} ({rp.parent.name}): rolled back, causal comparison invalid")
+        if (not last.get("epoch") or (epochs is not None and last["epoch"] != epochs)
+                or not (report.get("optimizer_samples") or 0) > 0):
+            raise RuntimeError(f"{student} ({rp.parent.name}): missing or incomplete training evidence")
+        kl = report.get("val_max_sub_kl")
+        if kl is None or not 0 <= kl <= 0.15:
+            raise RuntimeError(f"{student} ({rp.parent.name}): invalid validation KL {kl}")
+        if Path(report.get("out_cvfc") or "").name == student.name:
+            matched_final = True
+    if not matched_final:
+        raise RuntimeError(f"{student}: final metrics.json does not match {student.name}")
     digest = hashlib.sha256(student.read_bytes()).hexdigest()
     if not student.stat().st_size or digest == hashlib.sha256(base.read_bytes()).hexdigest():
         raise RuntimeError(f"{student}: empty or identical to parent")
