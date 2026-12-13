@@ -430,7 +430,7 @@ end)
         monkeypatch.setattr(cert.fc_eval, "_discover_lua_flags",
                             lambda p: discover(p) + ["--verbose", "--lua", str(script)])
 
-        def _run_pair(sx: int, sy: int, hx: int, hy: int, sub_root: Path):
+        def _run_pair(sx: int, sy: int, hx: int, hy: int, sub_root: Path, *, allow_fallback: bool = False):
             ax_q, ax_r = sx - (sy // 2), sy
             streams = []
             for mode in (("false", "true", "primary") if ensemble else ("false", "true")):
@@ -472,14 +472,21 @@ end)
                     return None
                 streams.append(cert.read_cpp_fct1_stream(path))
                 # The frontier site must actually reach the tokenizer.
-                assert any(w.turn == 11 and np.any(
+                # Bug #239 (extends #232): exploratory checkpoints can rank canonical (54,25)
+                # out of T11 top-K settle tokens while still leaving it unrevealed; fall back
+                # to dynamic discovery on canonical, and enforce strictly on dynamic pair.
+                has_site = any(w.turn == 11 and np.any(
                     (w.mask > 0) & (w.type_id == 9) & (w.hex_qr == (ax_q, ax_r)).all(axis=1)
                 ) for w in streams[-1].worlds)
+                if not has_site:
+                    if allow_fallback:
+                        return None
+                    assert has_site, f"frontier site {(ax_q, ax_r)} missing from T11 type_id==9 tokens"
             return streams
 
         run_dir = root / "canonical"
         run_dir.mkdir(parents=True, exist_ok=True)
-        streams = _run_pair(*_CANONICAL_FRONTIER_PAIR, run_dir)
+        streams = _run_pair(*_CANONICAL_FRONTIER_PAIR, run_dir, allow_fallback=True)
         if streams is None:
             # Bug #232: exploratory checkpoints may legitimately scout (54,25) before T10;
             # dynamically select a live T10/T11 frontier settle-site present in T11 tokenizer.

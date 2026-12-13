@@ -739,4 +739,176 @@ def test_small_tensor_mult_dampens_1d_biases_and_preserves_2d_weights(tmp_path):
     assert abs(dd_temp / dl_temp - 0.35) < 1e-3
 
 
+def test_anti_plateau_replays_pred0171_four_declining_gens_damps_at_gen3_and_stops_at_gen4():
+    """Exact pred_0171 (arb1073) regression: 19.25% -> 18.59% -> 17.66% -> 16.88% must damp at Gen 3 and early-stop at Gen 4."""
+    g1 = {"pop": {"wr_pct": 19.246, "cap_kept_pct": 45.966}}
+    g2 = {"pop": {"wr_pct": 18.585, "cap_kept_pct": 43.386}}
+    g3 = {"pop": {"wr_pct": 17.659, "cap_kept_pct": 41.534}}
+    g4 = {"pop": {"wr_pct": 16.876, "cap_kept_pct": 40.569}}
+
+    d1 = es.decide_es_step_action([], g1, current_step_scale=0.06, current_sigma=0.14)
+    assert d1["action"] == "accept" and not d1["should_rollback"] and not d1["should_stop"]
+    assert d1["best_gen_index"] == 1
+
+    d2 = es.decide_es_step_action([g1], g2, current_step_scale=0.06, current_sigma=0.14)
+    assert d2["action"] == "accept" and d2["health"]["status"] == "warning_decline"
+    assert d2["health"]["consecutive_declines"] == 1
+
+    # Gen 3: 2 consecutive declining gens -> rollback & halve step_scale + damp sigma!
+    d3 = es.decide_es_step_action([g1, g2], g3, current_step_scale=0.06, current_sigma=0.14)
+    assert d3["action"] == "rollback_and_damp"
+    assert d3["reason"] == "two_consecutive_declining_gens_damp"
+    assert d3["should_rollback"] is True and d3["should_stop"] is False
+    assert abs(d3["next_step_scale"] - 0.03) < 1e-6
+    assert abs(d3["next_sigma"] - 0.105) < 1e-6
+    assert d3["best_gen_index"] == 1
+
+    # Gen 4: still declining after damp -> early-stop & skip final eval on degraded checkpoint!
+    d4 = es.decide_es_step_action(
+        [g1, g2, g3], g4,
+        current_step_scale=d3["next_step_scale"],
+        current_sigma=d3["next_sigma"],
+        rollbacks_in_row=d3["next_rollbacks_in_row"],
+        damp_steps_in_row=d3["next_damp_steps_in_row"],
+    )
+    assert d4["action"] == "rollback_and_stop"
+    assert d4["reason"] == "consecutive_declining_gens_early_stop"
+    assert d4["should_rollback"] is True and d4["should_stop"] is True
+    assert d4["recommend_skip_final_eval"] is True
+    assert d4["best_gen_index"] == 1
+
+
+def test_es_two_gen_smoke_gate_plateau_early_stop_and_healthy_climb():
+    """2-gen smoke gate aborts broken scopes early; 4-gen plateau damps then stops; healthy climb resets damp counter."""
+    # 1. 2-gen smoke gate: Gen 2 drops >= 2.0pp vs Gen 1 -> immediate abort
+    smoke = es.decide_es_step_action(
+        [{"pop_wr_pct": 20.0}], {"pop_wr_pct": 17.8},
+        current_step_scale=0.06, current_sigma=0.14,
+    )
+    assert smoke["action"] == "rollback_and_stop"
+    assert smoke["reason"] == "smoke_gate_decline"
+    assert smoke["should_stop"] is True and smoke["recommend_skip_final_eval"] is True
+
+    # 2. Multi-gen plateau: 4 gens without beating Gen 1 by > flat_band_pp -> damp once, then early-stop
+    hist = [{"pop_wr_pct": 20.0}, {"pop_wr_pct": 20.1}, {"pop_wr_pct": 19.9}, {"pop_wr_pct": 20.0}]
+    p5 = es.decide_es_step_action(hist, {"pop_wr_pct": 19.8}, current_step_scale=0.06)
+    assert p5["action"] == "damp_and_continue" and p5["reason"] == "plateau_damp"
+    assert abs(p5["next_step_scale"] - 0.03) < 1e-6 and p5["should_stop"] is False
+
+    p6 = es.decide_es_step_action(
+        hist + [{"pop_wr_pct": 19.8}], {"pop_wr_pct": 19.9},
+        current_step_scale=p5["next_step_scale"],
+        damp_steps_in_row=p5["next_damp_steps_in_row"],
+    )
+    assert p6["action"] == "early_stop_plateau" and p6["should_stop"] is True
+
+    # 3. Healthy climb (arb1072-style) accepts and resets damp counter on new peak
+    climb = es.decide_es_step_action(
+        [{"pop_wr_pct": 19.8}, {"pop_wr_pct": 20.7}], {"pop_wr_pct": 22.4},
+        current_step_scale=0.06, damp_steps_in_row=1,
+    )
+    assert climb["action"] == "accept" and climb["next_damp_steps_in_row"] == 0
+    assert climb["best_gen_index"] == 3
+
+
+def test_single_pass_build_es_update_checkpoints_loads_once_and_matches_lm_ma_es_lora(tmp_path: Path, monkeypatch):
+    """Single-pass build_es_update_checkpoints loads base_ckpt once (not 3x) with LM-MA-ES + EGGROLL LoRA."""
+    m = PureCivFormer()
+    base = tmp_path / "base.cvfc"
+    export_cvfc_binary(m, str(base))
+    mb = load_cvfc_binary(str(base)).state_dict()
+    p_names, l_names = es.resolve_es_param_groups("trunk_lora", state_dict=mb)
+    lm_state = es.init_lm_ma_es_state(mb, sigma=0.14, memory=4, param_names=p_names)
+
+    load_calls = []
+    real_load = es.load_cvfc_binary
+
+    def counting_load(path: str):
+        load_calls.append(path)
+        return real_load(path)
+
+    monkeypatch.setattr(es, "load_cvfc_binary", counting_load)
+    out_r = tmp_path / "es_real.cvfc"
+    out_p = tmp_path / "es_perm.cvfc"
+    lm_out = tmp_path / "lm_next.pt"
+    meta = es.build_es_update_checkpoints(
+        base, [3001, 3002, 3003, 3004, 3005, 3006],
+        [1.2, -0.7, 0.9, -1.1, 0.4, -0.6],
+        step_scale=0.06, out_real=out_r, out_perm=out_p,
+        param_names=p_names, lm_state=lm_state, lm_state_out=lm_out,
+        lora_names=l_names, lora_rank=4, trunk_sigma_mult=0.30, small_tensor_mult=0.35,
+    )
+    assert len(load_calls) == 1, f"Expected single base_ckpt load, got {len(load_calls)}"
+    assert abs(meta["step_rms_real_mean"] - meta["step_rms_perm_mean"]) < 1e-5
+    assert meta["algo"] == "lm-ma-es" and meta["lm_n_active"] == 1
+    assert lm_out.is_file()
+    mr = real_load(str(out_r)).state_dict()
+    mp = real_load(str(out_p)).state_dict()
+    assert not torch.allclose(mr["action_blocks.0.sa_qkv.weight"], mp["action_blocks.0.sa_qkv.weight"])
+    assert torch.equal(mr["world_blocks.0.qkv.weight"], mb["world_blocks.0.qkv.weight"])
+
+
+def test_run_es_generation_emits_pop_health_and_prev_gen_summary_trend_decision(tmp_path: Path, monkeypatch):
+    """run_es_generation always writes pop_health and computes trend_decision when --prev-gen-summary is passed."""
+    import json
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    base = tmp_path / "base.cvfc"
+    export_cvfc_binary(PureCivFormer(), str(base))
+    engine = tmp_path / "bin"
+    engine.write_text("bin")
+    fleet = es.fc_eval_fleet
+    vms = [("v1", "z1")]
+    monkeypatch.setattr(fleet, "select_and_claim_vms", lambda **kw: (vms, [], "owner"))
+    monkeypatch.setattr(fleet, "_claim_heartbeat", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(fleet, "_boot_fleet_with_backfill", lambda *a, **kw: [{"name": "v1", "zone": "z1", "vcpus": 64, "usable": True}])
+    monkeypatch.setattr(fleet, "_cleanup_remote_run_dirs", lambda *a, **kw: None)
+    monkeypatch.setattr(fleet, "_stop_vms_checked", lambda nodes: (list(nodes), []))
+    monkeypatch.setattr(fleet, "clear_warm_vms", lambda *a, **kw: None)
+    monkeypatch.setattr(fleet, "release_vm_claims", lambda *a, **kw: None)
+
+    eh = es.fc_eval.sha256_file(engine)
+
+    def fake_run(vm, *, pair_idx, out_dir, **kw):
+        p = out_dir / f"pair_{pair_idx:02d}_games.jsonl"
+        lines = []
+        for s in range(100, 106):
+            for arm in ("challenger", "champion"):
+                win = (arm == "challenger" and pair_idx == 0 and s == 100)  # ~1/48 = 2.08% pop WR (declining!)
+                row = dict(
+                    seed=s, engine_hash=eh, db_hash="d", lua_hash="l",
+                    major_civs={"0": "A"}, major_leaders={"0": "a"}, seat_civ="A", seat_leader="a",
+                    map=("Pangaea", "Continents", "Archipelago")[(s - 100) % 3],
+                    difficulty="king", seat=0, rc=0, cp_leak=0, unhandled=0,
+                    official_ended=True, missing_audit=False, neural_ownership_pct=100,
+                    summary_valid=True, official_win=win, non_time_win=win, cap_lost=False, arm=arm,
+                )
+                lines.append(json.dumps(row))
+        p.write_text("\n".join(lines) + "\n")
+        return p
+
+    monkeypatch.setattr(es, "_run_pair_on_vm", fake_run)
+    prev1 = tmp_path / "g1_summary.json"
+    prev2 = tmp_path / "g2_summary.json"
+    prev1.write_text(json.dumps({"pop_health": {"pop_wr_pct": 19.2, "pop_cap_kept_pct": 46.0}}))
+    prev2.write_text(json.dumps({"pop_health": {"pop_wr_pct": 18.0, "pop_cap_kept_pct": 44.0}}))
+
+    args = SimpleNamespace(
+        base_checkpoint=base, out_dir=tmp_path / "gen03", n_pairs=4, sigma=0.14, noise_seed_base=400,
+        tag="trend_test", vms=1, fleet_offset=0, binary=str(engine),
+        seed_start=100, seeds_per_pair=6, pair_seed_stride=0, pair_chunks=1,
+        maps="Pangaea,Continents,Archipelago", step_scale=0.06, keep_warm_sec=0.0,
+        prev_gen_summary=[str(prev1), str(prev2)],
+    )
+    summary = es.run_es_generation(args)
+    assert "pop_health" in summary
+    assert summary["pop_health"]["n_paired_games"] == 48
+    assert summary["pop_health"]["wins"] == 1
+    assert "trend_decision" in summary
+    assert summary["trend_decision"]["should_rollback"] is True
+    assert summary["trend_decision"]["next_step_scale"] == 0.03
+
+
+
 

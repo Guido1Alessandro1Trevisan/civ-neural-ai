@@ -818,3 +818,211 @@ def test_bug207_stagnation_alarm_excludes_standalone_baselines_and_invalid_panel
     pa2 = sup.summarize_progress_self_awareness(db_path)
     assert pa2["consecutive_no_promote"] == 3
     assert pa2["stagnation_alarm"] is True
+
+
+def test_plateau_telemetry_and_anti_plateau_pivot_prompt_injection(tmp_path: Path) -> None:
+    """Plateau telemetry reads research_predictions.jsonl + HANDOFF.md and forces Anti-Plateau Pivot + ES Early-Stop rules."""
+    cfg = _make_cfg(tmp_path)
+    assert cfg.runs_dir is not None and cfg.handoff_path is not None
+    ledger = [
+        {"event": "PREDICT", "pred_id": "pred_0151", "tag": "v17_champ_head_v3_es", "exploration_arm": False},
+        {"event": "RESOLVE", "pred_id": "pred_0151", "tag": "v17_champ_head_v3_es", "succeeded": True, "confounded": False, "actual_cost_usd": 20.0},
+        {"event": "PREDICT", "pred_id": "pred_0153", "tag": "v17_immortal_head_v3_es", "exploration_arm": False},
+        {"event": "RESOLVE", "pred_id": "pred_0153", "tag": "v17_immortal_head_v3_es", "succeeded": False, "confounded": False, "actual_cost_usd": 24.5},
+        {"event": "PREDICT", "pred_id": "pred_0156", "tag": "v17_emp_bridge_v4_1wave_es", "exploration_arm": False},
+        {"event": "RESOLVE", "pred_id": "pred_0156", "tag": "v17_emp_bridge_v4_1wave_es", "succeeded": False, "confounded": False, "actual_cost_usd": 21.5},
+        {"event": "PREDICT", "pred_id": "pred_0168", "tag": "v17_emp_dagger_bm2_eval", "exploration_arm": False},
+        {"event": "RESOLVE", "pred_id": "pred_0168", "tag": "v17_emp_dagger_bm2_eval", "succeeded": False, "confounded": False, "actual_cost_usd": 6.0},
+        {"event": "PREDICT", "pred_id": "pred_0169", "tag": "v17_dagger_head_v4_1wave_es", "exploration_arm": False},
+        {"event": "RESOLVE", "pred_id": "pred_0169", "tag": "v17_dagger_head_v4_1wave_es", "succeeded": False, "confounded": True, "actual_cost_usd": 10.5, "observed_metric": "record Gen-6 pop WR 22.42% halted at cert"},
+        {"event": "PREDICT", "pred_id": "pred_0171", "tag": "v17_emp_trunk_lora_v4_es", "exploration_arm": False},
+    ]
+    (cfg.runs_dir / "research_predictions.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in ledger) + "\n", encoding="utf-8"
+    )
+    cfg.handoff_path.write_text("# Handoff\n\n## 1073 · 2026-12-13 21:33 UTC · supersedes 1072\n", encoding="utf-8")
+
+    pt = sup.summarize_plateau_telemetry(cfg.runs_dir, handoff_path=cfg.handoff_path)
+    assert pt["total_resolved_predictions"] == 5
+    assert pt["pending_predictions"] == 1
+    assert pt["predictions_since_last_success"] == 4
+    assert pt["runs_since_last_promotion"] == 4
+    assert pt["recent_confounded_streak"] == 1
+    assert pt["spend_since_last_success_usd"] == 62.5
+    assert pt["dominant_paradigm"] == "es"
+    assert pt["active_paradigm_counts"]["es"] == 5
+    assert pt["plateau_pivot_required"] is True
+    assert "1073" in pt["handoff_headline"]
+
+    prompt = sup.build_director_prompt(
+        cfg,
+        reasons=["fleet_idle_no_active_wave"],
+        active_waves=[],
+        newly_finished=[],
+        new_bugs=[],
+        audit_surface=None,
+        budget_state={"remaining_budget_usd": 490.0, "total_budget_usd": 1350.0},
+        plateau_telemetry=pt,
+    )
+    assert "ANTI-PLATEAU PIVOT RULE ACTIVE" in prompt
+    assert "PLATEAU TELEMETRY:" in prompt
+    assert "2-gen smoke gate" in prompt
+    assert "2-consecutive-declining-gen" in prompt
+    assert "decide_es_step_action" in prompt
+
+
+def test_high_signal_near_miss_catcher_detects_causal_kl_miss_critic_nmixed_and_confounded(tmp_path: Path) -> None:
+    """Systemic near-miss catcher flags causal-signal KL misses, critic n_mixed misses, and stranded confounds."""
+    cfg = _make_cfg(tmp_path)
+    assert cfg.runs_dir is not None
+    now = 1_797_200_000.0
+
+    # 1. pred_0170-style positive unconfounded causal signal that missed KL bar
+    r1 = cfg.runs_dir / "arb1073_pure_critic_awr_2xa100"
+    r1.mkdir()
+    (r1 / "summary.json").write_text(json.dumps({
+        "all_ok": True,
+        "real_certified": False,
+        "causal_gate": {
+            "pass_causal_gate": False,
+            "null_clean": True,
+            "kl_real": 0.0418,
+            "delta_all": 0.008294,
+            "delta_mid": 0.008202,
+        },
+    }), encoding="utf-8")
+
+    # 2. pred_0165-style critic that cleared quality metrics and missed only n_mixed_val_openings < 20
+    r2 = cfg.runs_dir / "arb1069_emp_critic"
+    r2.mkdir()
+    (r2 / "summary.json").write_text(json.dumps({
+        "arms": {
+            "emp_value_critic_frozen": {
+                "pass_critic_search_gate": False,
+                "within_acc": 0.7885,
+                "pooled_auroc": 0.7433,
+                "n_mixed_val_openings": 13,
+            }
+        }
+    }), encoding="utf-8")
+
+    # 3. Predictions ledger: pred_0157 already followed up by pred_0158 vs pred_0169 still stranded!
+    ledger = [
+        {"event": "RESOLVE", "pred_id": "pred_0157_oom", "tag": "bptt8_oom", "succeeded": False, "confounded": True, "actual_cost_usd": 0.45, "observed_metric": "OOM"},
+        {"event": "RESOLVE", "pred_id": "pred_0158_clean", "tag": "bptt8_vramguard", "succeeded": False, "confounded": False, "actual_cost_usd": 0.95, "observed_metric": "Clean rerun of pred_0157_oom failed screen"},
+        {"event": "RESOLVE", "pred_id": "pred_0169_record_pop", "tag": "dagger_head_v4_es", "succeeded": False, "confounded": True, "actual_cost_usd": 10.5, "observed_metric": "record 22.42% pop WR halted at gen6 cert"},
+    ]
+    (cfg.runs_dir / "research_predictions.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in ledger) + "\n", encoding="utf-8"
+    )
+    import os
+    os.utime(r1 / "summary.json", (now - 120, now - 120))
+    os.utime(r2 / "summary.json", (now - 300, now - 300))
+
+    nm = sup.scan_high_signal_near_misses(cfg.runs_dir, now_ts=now)
+    kinds = {x["kind"] for x in nm}
+    assert "causal_signal_kl_or_cert_miss" in kinds
+    assert "critic_gate_sample_count_miss" in kinds
+    assert "confounded_unresolved_followup" in kinds
+    conf_ids = [x["pred_id"] for x in nm if x["kind"] == "confounded_unresolved_followup"]
+    assert conf_ids == ["pred_0169_record_pop"]  # pred_0157_oom excluded because pred_0158_clean followed up!
+
+    pt = sup.summarize_plateau_telemetry(cfg.runs_dir, now_ts=now)
+    prompt = sup.build_director_prompt(
+        cfg, reasons=["gpu_track_finished:1"], active_waves=[], newly_finished=[],
+        new_bugs=[], audit_surface=None, budget_state={}, plateau_telemetry=pt,
+    )
+    assert "HIGH-SIGNAL NEAR-MISSES TO FOLLOW UP" in prompt
+    assert "arb1073_pure_critic_awr_2xa100" in prompt
+    assert "pred_0169_record_pop" in prompt
+
+
+def test_gpu_track_finished_and_queue_events_wake_director_while_cpu_es_runs(tmp_path: Path) -> None:
+    """Reproduces 21:55Z idle-A100 gap: GPU completion & failed exp_queue jobs must wake Director immediately even while CPU ES runs."""
+    import os
+    from fc_lab_coord import claim_resource
+
+    cfg = _make_cfg(tmp_path, enable_councils=True, min_dispatch_cooldown_sec=600.0, audit_interval_hours=24.0)
+    assert cfg.runs_dir is not None and cfg.state_path is not None
+    t0 = 1_797_200_000.0
+    cfg.state_path.write_text(json.dumps({"last_audit_ts": t0, "last_sci_council_ts": t0, "last_dispatch_ts": t0 - 30.0}), encoding="utf-8")
+    (cfg.runs_dir / "budget_state.json").write_text(json.dumps({"remaining_budget_usd": 490.0, "total_budget_usd": 1350.0}), encoding="utf-8")
+
+    claims = cfg.runs_dir / "claims"
+    es_owner = f"fc_es_policy_opt:arb1073_g04:{os.getpid()}"
+    gpu_owner = "online_rl:arb1073_pure_critic_awr_real"
+    assert claim_resource(claims, "civ5-rl-n2-w1b", es_owner, pid=os.getpid(), now_ts=t0, ttl_sec=600, budget_halt_path=cfg.budget_halt_lock_path)
+    assert claim_resource(claims, "civ5-rl-learner", gpu_owner, pid=os.getpid(), now_ts=t0, ttl_sec=60, budget_halt_path=cfg.budget_halt_lock_path)
+
+    # Tick 1: both CPU ES and GPU AWR active -> stays idle, records active_gpu_waves
+    r1 = sup.run_cycle(cfg, now_ts=t0, provider_runner=lambda *_: (True, "unexpected"))
+    assert r1["dispatched"] is False and r1["status"] == "idle_waves_running"
+    assert r1["active_gpu_waves"] == [gpu_owner]
+
+    # Tick 2 (70s later): GPU claim released/expired while CPU ES STILL runs!
+    # Director MUST wake up immediately with gpu_track_finished:1 and ZERO council delay!
+    prompts: List[str] = []
+    councils_called: List[str] = []
+    r2 = sup.run_cycle(
+        cfg,
+        now_ts=t0 + 70.0,
+        provider_runner=lambda _p, pr, *_a: (prompts.append(pr) or True, "ok"),
+        council_runner=lambda **kw: councils_called.append(kw["kind"]) or {"kind": kw["kind"]},
+    )
+    assert r2["dispatched"] is True
+    assert "gpu_track_finished:1" in r2["reasons"]
+    assert r2["finished_gpu_waves"] == [gpu_owner]
+    assert councils_called == []
+    assert "FINISHED GPU TRACKS (A100s NOW IDLE)" in prompts[-1]
+
+    # Tick 3 (100s later, inside 600s cooldown): a queued final_eval fails with exit_code=5 while CPU ES runs!
+    qpath = cfg.runs_dir / "exp_queue.jsonl"
+    qpath.write_text(json.dumps({
+        "id": "arb1072_final_eval",
+        "pred_id": "pred_0169",
+        "cmd": "bash runs/arb1072/final_eval.sh",
+        "status": "failed",
+        "exit_code": "5",
+        "launched_ts": t0 + 80.0,
+    }) + "\n", encoding="utf-8")
+    r3 = sup.run_cycle(
+        cfg,
+        now_ts=t0 + 100.0,
+        provider_runner=lambda _p, pr, *_a: (prompts.append(pr) or True, "ok"),
+        council_runner=lambda **kw: councils_called.append(kw["kind"]) or {"kind": kw["kind"]},
+    )
+    assert r3["dispatched"] is True
+    assert "queue_events:1" in r3["reasons"]
+    assert "NEW QUEUE EVENTS (1)" in prompts[-1]
+    assert "arb1072_final_eval" in prompts[-1]
+
+    # Tick 4 (130s later): same failed job already handled -> NO duplicate dispatch!
+    r4 = sup.run_cycle(cfg, now_ts=t0 + 130.0, provider_runner=lambda *_: (True, "unexpected"))
+    assert r4["dispatched"] is False and r4["status"] == "idle_waves_running"
+
+
+def test_run_cycle_auto_dispatches_ready_queue_job_without_false_idle_turn(tmp_path: Path) -> None:
+    """When a ready exp_queue.jsonl job exists, run_cycle dispatches it immediately instead of wasting an idle LLM turn."""
+    cfg = _make_cfg(tmp_path, audit_interval_hours=24.0, min_dispatch_cooldown_sec=0.0)
+    assert cfg.runs_dir is not None and cfg.state_path is not None
+    t0 = 1_797_200_000.0
+    cfg.state_path.write_text(json.dumps({"last_audit_ts": t0}), encoding="utf-8")
+    (cfg.runs_dir / "budget_state.json").write_text(json.dumps({"remaining_budget_usd": 450.0, "total_budget_usd": 1350.0}), encoding="utf-8")
+    dep_rc = cfg.runs_dir / "prev.rc"
+    dep_rc.write_text("0\n", encoding="utf-8")
+    (cfg.runs_dir / "exp_queue.jsonl").write_text(json.dumps({
+        "id": "ready_eval_job",
+        "pred_id": "pred_0172",
+        "cmd": "true",
+        "depends_on": ["runs/prev.rc"],
+        "status": "queued",
+    }) + "\n", encoding="utf-8")
+
+    llm_called: List[str] = []
+    res = sup.run_cycle(cfg, now_ts=t0, provider_runner=lambda p, *_: (llm_called.append(p) or True, "ok"))
+    assert res["dispatched"] is False
+    assert res["status"] == "idle_waves_running"
+    assert len(res["launched_queue_jobs"]) == 1
+    assert res["launched_queue_jobs"][0]["id"] == "ready_eval_job"
+    assert llm_called == []
+

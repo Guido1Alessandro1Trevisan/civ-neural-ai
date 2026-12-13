@@ -629,6 +629,340 @@ def export_perturbed_pair(
     return paths[0], paths[1]
 
 
+_SHA256_CACHE: Dict[Tuple[str, int, int, int], str] = {}
+
+
+def _sha256_file_cached(path: Any) -> str:
+    """Stat-keyed SHA-256 cache for immutable `.cvfc` checkpoints (monkeypatch-safe)."""
+    fn = fc_eval.sha256_file
+    try:
+        st = Path(path).stat()
+    except (OSError, TypeError):
+        return fn(path)
+    key = (str(path), int(st.st_mtime_ns), int(st.st_size), id(fn))
+    cached = _SHA256_CACHE.get(key)
+    if cached is not None:
+        return cached
+    digest = fn(path)
+    if len(_SHA256_CACHE) > 2048:
+        _SHA256_CACHE.clear()
+    _SHA256_CACHE[key] = digest
+    return digest
+
+
+def _extract_gen_metrics(rec: Mapping[str, Any]) -> Dict[str, Optional[float]]:
+    """Extract normalized `(wr_pct, cap_kept_pct, win_discordant_rate)` from a generation record.
+
+    Accepts `es_gen_summary.json` (with `pop_health` or `pairs`), `driver.py` `state.json`
+    history entries (with `pop.wr_pct`), or flat metric dicts (`pop_wr_pct` / `wr_pct`).
+    """
+    pop = rec.get("pop_health")
+    if not isinstance(pop, Mapping):
+        pop = rec.get("pop")
+    if isinstance(pop, Mapping):
+        wr = pop.get("pop_wr_pct", pop.get("wr_pct"))
+        cap = pop.get("pop_cap_kept_pct", pop.get("cap_kept_pct"))
+        disc_rate = pop.get("win_discordant_rate")
+        return {
+            "wr_pct": float(wr) if wr is not None else None,
+            "cap_kept_pct": float(cap) if cap is not None else None,
+            "win_discordant_rate": float(disc_rate) if disc_rate is not None else None,
+        }
+    if isinstance(rec.get("pairs"), Sequence) and rec.get("pairs"):
+        ph = summarize_es_generation_population(rec["pairs"], step_meta=rec.get("step_meta"))
+        return {
+            "wr_pct": ph["pop_wr_pct"],
+            "cap_kept_pct": ph["pop_cap_kept_pct"],
+            "win_discordant_rate": ph["win_discordant_rate"],
+        }
+    wr = rec.get("pop_wr_pct", rec.get("wr_pct"))
+    cap = rec.get("pop_cap_kept_pct", rec.get("cap_kept_pct"))
+    disc_rate = rec.get("win_discordant_rate")
+    return {
+        "wr_pct": float(wr) if wr is not None else None,
+        "cap_kept_pct": float(cap) if cap is not None else None,
+        "win_discordant_rate": float(disc_rate) if disc_rate is not None else None,
+    }
+
+
+def summarize_es_generation_population(
+    pair_summaries: Sequence[Mapping[str, Any]],
+    *,
+    step_meta: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Compute generation-level population health telemetry from antithetic pair summaries."""
+    n_pairs = len(pair_summaries)
+    n_paired_openings = sum(int(p.get("n_paired") or 0) for p in pair_summaries)
+    n_paired_games = 2 * n_paired_openings
+    wins = sum(int(p.get("plus_wins") or 0) + int(p.get("minus_wins") or 0) for p in pair_summaries)
+    cap_kept = sum(int(p.get("plus_cap_kept") or 0) + int(p.get("minus_cap_kept") or 0) for p in pair_summaries)
+    total_disc = sum(int(p.get("win_discordant") or 0) for p in pair_summaries)
+    abs_deltas = [abs(float(p.get("delta_fitness_mean") or 0.0)) for p in pair_summaries]
+    sm = dict(step_meta or {})
+    return {
+        "n_pairs": n_pairs,
+        "n_paired_games": n_paired_games,
+        "wins": wins,
+        "pop_wr_pct": round(100.0 * wins / max(1, n_paired_games), 3),
+        "cap_kept": cap_kept,
+        "pop_cap_kept_pct": round(100.0 * cap_kept / max(1, n_paired_games), 3),
+        "total_win_discordant": total_disc,
+        "win_discordant_rate": round(total_disc / max(1, n_paired_openings), 5),
+        "mean_abs_delta_fitness": round(float(np.mean(abs_deltas)) if abs_deltas else 0.0, 5),
+        "delta_std": sm.get("delta_std"),
+        "lm_p_sigma_ratio": sm.get("lm_p_sigma_ratio"),
+        "lm_sigma_next": sm.get("lm_sigma_next"),
+    }
+
+
+def evaluate_es_generation_health(
+    history: Sequence[Mapping[str, Any]],
+    current: Mapping[str, Any],
+    *,
+    harm_drop_pp: float = 3.5,
+    decline_min_drop_pp: float = 0.25,
+    cap_kept_drop_pp: float = 3.0,
+    flat_band_pp: float = 0.35,
+    min_win_discordant_rate: float = 0.02,
+) -> Dict[str, Any]:
+    """Evaluate ES generation trend health (declines, peak drawdown, plateau, low-SNR)."""
+    prior_metrics = [_extract_gen_metrics(h) for h in history]
+    cur = _extract_gen_metrics(current)
+    all_metrics = prior_metrics + [cur]
+    gen_index = len(all_metrics)
+
+    wr_series: List[Tuple[int, float]] = [
+        (idx + 1, float(m["wr_pct"])) for idx, m in enumerate(all_metrics) if m["wr_pct"] is not None
+    ]
+    prior_wrs = [
+        (idx + 1, float(m["wr_pct"])) for idx, m in enumerate(prior_metrics) if m["wr_pct"] is not None
+    ]
+    prior_caps = [float(m["cap_kept_pct"]) for m in prior_metrics if m["cap_kept_pct"] is not None]
+
+    cur_wr = cur["wr_pct"]
+    cur_cap = cur["cap_kept_pct"]
+    prev_wr = prior_wrs[-1][1] if prior_wrs else None
+
+    prior_peak_gen: Optional[int] = None
+    prior_peak_wr: Optional[float] = None
+    for g_idx, wr in prior_wrs:
+        if prior_peak_wr is None or wr > prior_peak_wr:
+            prior_peak_wr = wr
+            prior_peak_gen = g_idx
+
+    best_gen_index: Optional[int] = None
+    best_wr_overall: Optional[float] = None
+    for g_idx, wr in wr_series:
+        if best_wr_overall is None or wr > best_wr_overall:
+            best_wr_overall = wr
+            best_gen_index = g_idx
+
+    peak_cap = max(prior_caps) if prior_caps else cur_cap
+    delta_vs_prev = round(cur_wr - prev_wr, 3) if (cur_wr is not None and prev_wr is not None) else None
+    delta_vs_peak = round(cur_wr - prior_peak_wr, 3) if (cur_wr is not None and prior_peak_wr is not None) else None
+    delta_cap_vs_peak = (
+        round(cur_cap - peak_cap, 3) if (cur_cap is not None and peak_cap is not None) else None
+    )
+
+    # Trailing count of strictly declining generations (step-by-step drop >= decline_min_drop_pp)
+    consecutive_declines = 0
+    for i in range(len(wr_series) - 1, 0, -1):
+        if wr_series[i][1] <= wr_series[i - 1][1] - float(decline_min_drop_pp):
+            consecutive_declines += 1
+        else:
+            break
+
+    # Generations elapsed since the last meaningful new WR peak (> prior peak + flat_band_pp)
+    last_new_peak_pos = 0
+    running_peak: Optional[float] = None
+    for pos, (_g_idx, wr) in enumerate(wr_series):
+        if running_peak is None:
+            running_peak = wr
+            last_new_peak_pos = pos
+        elif wr > running_peak + float(flat_band_pp):
+            running_peak = wr
+            last_new_peak_pos = pos
+    gens_without_new_peak = max(0, (len(wr_series) - 1) - last_new_peak_pos) if wr_series else 0
+
+    hard_harm = bool(delta_vs_peak is not None and delta_vs_peak < -float(harm_drop_pp))
+    cap_kept_degraded = bool(delta_cap_vs_peak is not None and delta_cap_vs_peak < -float(cap_kept_drop_pp))
+    disc_rate = cur["win_discordant_rate"]
+    low_signal = bool(disc_rate is not None and disc_rate < float(min_win_discordant_rate))
+
+    if hard_harm:
+        status = "hard_harm"
+    elif consecutive_declines >= 2:
+        status = "degrading"
+    elif gens_without_new_peak >= 3 and (delta_vs_peak is None or delta_vs_peak <= 0.0):
+        status = "plateau"
+    elif consecutive_declines == 1:
+        status = "warning_decline"
+    elif low_signal:
+        status = "low_signal"
+    else:
+        status = "healthy"
+
+    return {
+        "gen_index": gen_index,
+        "current_wr_pct": round(cur_wr, 3) if cur_wr is not None else None,
+        "current_cap_kept_pct": round(cur_cap, 3) if cur_cap is not None else None,
+        "prev_wr_pct": round(prev_wr, 3) if prev_wr is not None else None,
+        "prior_peak_wr_pct": round(prior_peak_wr, 3) if prior_peak_wr is not None else None,
+        "prior_peak_gen_index": prior_peak_gen,
+        "best_wr_pct": round(best_wr_overall, 3) if best_wr_overall is not None else None,
+        "best_gen_index": best_gen_index,
+        "delta_vs_prev_pp": delta_vs_prev,
+        "delta_vs_peak_pp": delta_vs_peak,
+        "delta_cap_kept_vs_peak_pp": delta_cap_vs_peak,
+        "consecutive_declines": consecutive_declines,
+        "gens_without_new_peak": gens_without_new_peak,
+        "hard_harm": hard_harm,
+        "cap_kept_degraded": cap_kept_degraded,
+        "low_signal": low_signal,
+        "win_discordant_rate": disc_rate,
+        "status": status,
+    }
+
+
+def decide_es_step_action(
+    history: Sequence[Mapping[str, Any]],
+    current: Mapping[str, Any],
+    *,
+    current_step_scale: float,
+    current_sigma: Optional[float] = None,
+    rollbacks_in_row: int = 0,
+    damp_steps_in_row: int = 0,
+    harm_drop_pp: float = 3.5,
+    decline_min_drop_pp: float = 0.25,
+    max_consecutive_declines_before_damp: int = 2,
+    max_consecutive_declines_before_stop: int = 3,
+    max_gens_without_new_peak: int = 4,
+    smoke_gate_gen: int = 2,
+    smoke_max_drop_pp: float = 2.0,
+    damp_factor: float = 0.5,
+    sigma_damp_factor: float = 0.75,
+    min_step_scale: float = 0.015,
+    max_rollbacks_in_row: int = 2,
+) -> Dict[str, Any]:
+    """Reusable anti-plateau, 2-gen smoke gate, and consecutive-decline early-stop policy for ES drivers.
+
+    Prevents runs like pred_0171 from accepting 3-4 consecutive declining generations with zero damping:
+      - Hard harm (`delta_vs_peak < -harm_drop_pp`) -> `rollback_and_damp` (or `rollback_and_stop` on 2nd rollback).
+      - 2-gen smoke gate (`gen == 2` and `delta_vs_peak <= -smoke_max_drop_pp`) -> `rollback_and_stop`.
+      - 2 consecutive declining gens -> `rollback_and_damp` (halves step_scale, damps sigma); if already damped
+        or 3 consecutive declines -> `rollback_and_stop`.
+      - 4+ gens without a new peak -> `damp_and_continue` once, then `early_stop_plateau`.
+    """
+    health = evaluate_es_generation_health(
+        history,
+        current,
+        harm_drop_pp=harm_drop_pp,
+        decline_min_drop_pp=decline_min_drop_pp,
+    )
+    step_now = float(current_step_scale)
+    damped_step = max(float(min_step_scale), round(step_now * float(damp_factor), 6))
+    sigma_now = float(current_sigma) if current_sigma is not None else None
+    damped_sigma = round(sigma_now * float(sigma_damp_factor), 6) if sigma_now is not None else None
+
+    gen_idx = int(health["gen_index"])
+    delta_peak = health["delta_vs_peak_pp"]
+    consec_dec = int(health["consecutive_declines"])
+    no_peak_gens = int(health["gens_without_new_peak"])
+
+    action = "accept"
+    reason = "healthy_progress"
+    should_rollback = False
+    should_stop = False
+    next_step = step_now
+    next_sigma = sigma_now
+    next_rollbacks = 0
+    next_damps = int(damp_steps_in_row)
+
+    if health["hard_harm"]:
+        should_rollback = True
+        next_rollbacks = int(rollbacks_in_row) + 1
+        next_step = damped_step
+        next_sigma = damped_sigma
+        next_damps = int(damp_steps_in_row) + 1
+        if next_rollbacks >= int(max_rollbacks_in_row):
+            action = "rollback_and_stop"
+            should_stop = True
+            reason = "hard_harm_max_rollbacks"
+        else:
+            action = "rollback_and_damp"
+            reason = "hard_harm_rollback"
+    elif (
+        int(smoke_gate_gen) >= 2
+        and gen_idx == int(smoke_gate_gen)
+        and delta_peak is not None
+        and delta_peak <= -float(smoke_max_drop_pp)
+    ):
+        action = "rollback_and_stop"
+        reason = "smoke_gate_decline"
+        should_rollback = True
+        should_stop = True
+        next_rollbacks = int(rollbacks_in_row) + 1
+        next_step = damped_step
+        next_sigma = damped_sigma
+        next_damps = int(damp_steps_in_row) + 1
+    elif consec_dec >= int(max_consecutive_declines_before_stop) or (
+        consec_dec >= int(max_consecutive_declines_before_damp)
+        and (int(damp_steps_in_row) >= 1 or step_now <= float(min_step_scale) + 1e-12)
+    ):
+        action = "rollback_and_stop"
+        reason = "consecutive_declining_gens_early_stop"
+        should_rollback = True
+        should_stop = True
+        next_rollbacks = int(rollbacks_in_row) + 1
+        next_step = damped_step
+        next_sigma = damped_sigma
+        next_damps = int(damp_steps_in_row) + 1
+    elif consec_dec >= int(max_consecutive_declines_before_damp):
+        action = "rollback_and_damp"
+        reason = "two_consecutive_declining_gens_damp"
+        should_rollback = True
+        should_stop = False
+        next_rollbacks = int(rollbacks_in_row) + 1
+        next_step = damped_step
+        next_sigma = damped_sigma
+        next_damps = int(damp_steps_in_row) + 1
+    elif (
+        no_peak_gens >= int(max_gens_without_new_peak)
+        and (delta_peak is None or delta_peak <= 0.0)
+    ):
+        next_step = damped_step
+        next_sigma = damped_sigma
+        next_damps = int(damp_steps_in_row) + 1
+        if int(damp_steps_in_row) >= 1:
+            action = "early_stop_plateau"
+            reason = "plateau_no_new_peak"
+            should_stop = True
+        else:
+            action = "damp_and_continue"
+            reason = "plateau_damp"
+    else:
+        if delta_peak is not None and delta_peak > 0.0:
+            next_damps = 0
+
+    best_gen = health["best_gen_index"]
+    recommend_skip_final_eval = bool(
+        should_stop and (best_gen is None or int(best_gen) <= 1)
+    )
+    return {
+        "action": action,
+        "reason": reason,
+        "should_rollback": should_rollback,
+        "should_stop": should_stop,
+        "recommend_skip_final_eval": recommend_skip_final_eval,
+        "best_gen_index": best_gen,
+        "next_step_scale": next_step,
+        "next_sigma": next_sigma,
+        "next_rollbacks_in_row": next_rollbacks,
+        "next_damp_steps_in_row": next_damps,
+        "health": health,
+    }
+
+
 def derange_weights(weights: Sequence[float], seed: int = 99991) -> List[float]:
     """Return a deterministic fixed-point-free permutation (derangement) of `weights`."""
     n = len(weights)
@@ -677,55 +1011,97 @@ def build_es_update_checkpoints(
     all_active_names = list(param_names) + list(lora_names)
     lora_set = set(lora_names)
 
-    def _apply(weights: Sequence[float], out_path: Path) -> Dict[str, float]:
-        accum: Dict[str, torch.Tensor] = {
-            n: torch.zeros_like(base_sd[n], dtype=torch.float32) for n in all_active_names
-        }
-        for nseed, w in zip(pair_noise_seeds, weights):
-            if abs(float(w)) < 1e-12:
+    # Single-pass perturbation generation: build accum_real, accum_perm, and LM-MA-ES (z, d)
+    # in one loop instead of regenerating 3x perturbations & loading base_ckpt 3x from disk.
+    accum_real: Dict[str, torch.Tensor] = {
+        n: torch.zeros_like(base_sd[n], dtype=torch.float32) for n in all_active_names
+    }
+    accum_perm: Dict[str, torch.Tensor] = {
+        n: torch.zeros_like(base_sd[n], dtype=torch.float32) for n in all_active_names
+    }
+    z_list: List[torch.Tensor] = []
+    d_list: List[torch.Tensor] = []
+
+    for nseed, wr, wp in zip(pair_noise_seeds, w_real, w_perm):
+        wr_f = float(wr)
+        wp_f = float(wp)
+        need_eps = (abs(wr_f) >= 1e-12) or (abs(wp_f) >= 1e-12)
+        if lm_state is not None:
+            g = torch.Generator().manual_seed(int(nseed))
+            eps_raw: Dict[str, torch.Tensor] = {}
+            for name in param_names:
+                if name not in base_sd:
+                    raise KeyError(f"ES parameter {name!r} missing from PureCivFormer state_dict")
+                eps_raw[name] = torch.randn(base_sd[name].shape, generator=g, dtype=torch.float32)
+            z_flat = _flatten_params(eps_raw, param_names=param_names)
+            d_flat = lm_ma_es_transform(z_flat, lm_state)
+            z_list.append(z_flat)
+            d_list.append(d_flat)
+            if not need_eps:
+                continue
+            eps = _unflatten_params(d_flat, base_sd, param_names=param_names)
+            for name in lora_names:
+                if name not in base_sd:
+                    raise KeyError(f"ES LoRA parameter {name!r} missing from PureCivFormer state_dict")
+                shape = tuple(base_sd[name].shape)
+                if len(shape) != 2:
+                    raise ValueError(f"ES LoRA parameter {name!r} must be 2D, got {shape}")
+                out_dim, in_dim = shape
+                r = max(1, min(int(lora_rank), out_dim, in_dim))
+                B = torch.randn((out_dim, r), generator=g, dtype=torch.float32)
+                A = torch.randn((r, in_dim), generator=g, dtype=torch.float32)
+                eps[name] = (B @ A) / math.sqrt(float(r))
+        else:
+            if not need_eps:
                 continue
             eps = make_perturbation(
                 base_sd,
                 int(nseed),
                 param_names=param_names,
-                lm_state=lm_state,
+                lm_state=None,
                 lora_names=lora_names,
                 lora_rank=lora_rank,
             )
+        if abs(wr_f) >= 1e-12:
             for n in all_active_names:
-                accum[n].add_(eps[n], alpha=float(w))
+                accum_real[n].add_(eps[n], alpha=wr_f)
+        if abs(wp_f) >= 1e-12:
+            for n in all_active_names:
+                accum_perm[n].add_(eps[n], alpha=wp_f)
 
-        m = load_cvfc_binary(str(base_ckpt))
+    param_map = dict(m_base.named_parameters())
+
+    def _export_from_accum(accum: Mapping[str, torch.Tensor], out_path: Path) -> Dict[str, float]:
         step_norms: Dict[str, float] = {}
-        with torch.no_grad():
-            for n, p in m.named_parameters():
-                if n not in accum:
-                    continue
-                g_t = accum[n]
-                g_rms = float(g_t.pow(2).mean().sqrt().item())
-                if g_rms > 1e-12:
-                    target_rms = float(step_scale) * _param_scale_rms(
-                        n, base_sd[n], lora_set=lora_set,
-                        trunk_sigma_mult=trunk_sigma_mult, small_tensor_mult=small_tensor_mult,
-                    )
-                    delta_t = g_t * (target_rms / g_rms)
-                    p.copy_(base_sd[n] + delta_t.to(dtype=p.dtype))
-                    step_norms[n] = float(delta_t.pow(2).mean().sqrt().item())
-                else:
-                    step_norms[n] = 0.0
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        export_cvfc_binary(m, str(out_path))
+        try:
+            with torch.no_grad():
+                for n, g_t in accum.items():
+                    p = param_map[n]
+                    g_rms = float(g_t.pow(2).mean().sqrt().item())
+                    if g_rms > 1e-12:
+                        target_rms = float(step_scale) * _param_scale_rms(
+                            n, base_sd[n], lora_set=lora_set,
+                            trunk_sigma_mult=trunk_sigma_mult, small_tensor_mult=small_tensor_mult,
+                        )
+                        delta_t = g_t * (target_rms / g_rms)
+                        p.copy_(base_sd[n] + delta_t.to(dtype=p.dtype))
+                        step_norms[n] = float(delta_t.pow(2).mean().sqrt().item())
+                    else:
+                        p.copy_(base_sd[n].to(dtype=p.dtype))
+                        step_norms[n] = 0.0
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            export_cvfc_binary(m_base, str(out_path))
+        finally:
+            with torch.no_grad():
+                for n in accum:
+                    p = param_map[n]
+                    p.copy_(base_sd[n].to(dtype=p.dtype))
         return step_norms
 
-    norms_real = _apply(w_real, out_real)
-    norms_perm = _apply(w_perm, out_perm)
+    norms_real = _export_from_accum(accum_real, out_real)
+    norms_perm = _export_from_accum(accum_perm, out_perm)
     lm_meta: Dict[str, Any] = {}
     if lm_state is not None:
-        z_list = [
-            _flatten_params(make_perturbation(base_sd, int(ns), param_names=param_names, lm_state=None), param_names=param_names)
-            for ns in pair_noise_seeds
-        ]
-        d_list = [lm_ma_es_transform(zi, lm_state) for zi in z_list]
         next_state = lm_ma_es_update_state(lm_state, z_list, w_real, d_list=d_list)
         if lm_state_out is not None:
             lm_state_out.parent.mkdir(parents=True, exist_ok=True)
@@ -1169,7 +1545,7 @@ def _run_pair_on_vm(
         f'FC_WORK_DIR="{remote_work_shm}"; fi; '
         f'trap \'rm -rf "$FC_WORK_DIR"\' EXIT && '
         + " && ".join(
-            f'test "$(sha256sum {shlex.quote(rr + "/weights/" + ck.name)} | cut -d " " -f1)" = {fc_eval.sha256_file(ck)}'
+            f'test "$(sha256sum {shlex.quote(rr + "/weights/" + ck.name)} | cut -d " " -f1)" = {_sha256_file_cached(ck)}'
             for ck in (plus_ckpt, minus_ckpt)
         ) + " && " + " ".join(cmd_parts)
     )
@@ -1210,12 +1586,26 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
     n_pairs = int(args.n_pairs)
     algo = str(getattr(args, "algo", "crn-es") or "crn-es").strip().lower()
     param_scope = str(getattr(args, "param_scope", "head") or "head").strip().lower()
-    _base_sd_for_scope: Optional[Dict[str, torch.Tensor]] = None
-    if param_scope != "head" and base_ckpt.is_file():
-        _m_scope = load_cvfc_binary(str(base_ckpt))
-        _base_sd_for_scope = {k: v.detach().clone() for k, v in _m_scope.state_dict().items()}
-        del _m_scope
-    param_names, lora_names = resolve_es_param_groups(param_scope, state_dict=_base_sd_for_scope)
+    can_reuse_model = (
+        getattr(export_perturbed_pair, "__module__", "") == __name__
+        and base_ckpt.is_file()
+    )
+    need_base_sd_early = (
+        base_ckpt.is_file()
+        and (
+            param_scope != "head"
+            or (algo == "lm-ma-es" and not str(getattr(args, "lm_state_in", "") or "").strip())
+            or can_reuse_model
+        )
+    )
+    shared_base_sd: Optional[Dict[str, torch.Tensor]] = None
+    if need_base_sd_early:
+        _m_init = load_cvfc_binary(str(base_ckpt))
+        shared_base_sd = {k: v.detach().clone() for k, v in _m_init.state_dict().items()}
+        del _m_init
+    param_names, lora_names = resolve_es_param_groups(
+        param_scope, state_dict=shared_base_sd if param_scope != "head" else None
+    )
     lora_rank = int(getattr(args, "lora_rank", 4) or 4)
     trunk_sigma_mult = float(getattr(args, "trunk_sigma_mult", 0.35) or 0.35)
     small_tensor_mult = float(getattr(args, "small_tensor_mult", 1.0) or 1.0)
@@ -1234,8 +1624,11 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
                     f"lm_state_in param_names mismatch for param_scope={param_scope!r}"
                 )
         else:
-            m_b = load_cvfc_binary(str(base_ckpt))
-            base_sd = {k: v.detach().clone() for k, v in m_b.state_dict().items()}
+            if shared_base_sd is None:
+                m_b = load_cvfc_binary(str(base_ckpt))
+                shared_base_sd = {k: v.detach().clone() for k, v in m_b.state_dict().items()}
+                del m_b
+            base_sd = shared_base_sd
             warm_dirs: List[torch.Tensor] = []
             warm_spec = str(getattr(args, "lm_warm_pairs", "") or "").strip()
             if warm_spec:
@@ -1301,14 +1694,9 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
             provenance["pairs"].append([fc_eval.sha256_file(p_plus), fc_eval.sha256_file(p_minus)])
             pair_specs.append((k, nseed, p_plus, p_minus))
     else:
-        # Fast parallel pair export: load base_ckpt once per worker thread instead of 3*n_pairs times
+        # Fast parallel pair export: reuse already-loaded shared_base_sd and load one model per worker thread
         # (falls back gracefully when unit tests monkeypatch export_perturbed_pair with a mock).
-        can_reuse_model = (
-            getattr(export_perturbed_pair, "__module__", "") == __name__
-            and base_ckpt.is_file()
-        )
-        shared_base_sd: Optional[Dict[str, torch.Tensor]] = None
-        if can_reuse_model:
+        if can_reuse_model and shared_base_sd is None:
             _m0 = load_cvfc_binary(str(base_ckpt))
             shared_base_sd = {k: v.detach().clone() for k, v in _m0.state_dict().items()}
             del _m0
@@ -1336,7 +1724,7 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
                     lora_names=lora_names, lora_rank=lora_rank, trunk_sigma_mult=trunk_sigma_mult,
                     small_tensor_mult=small_tensor_mult,
                 )
-            hashes = [fc_eval.sha256_file(p_plus), fc_eval.sha256_file(p_minus)]
+            hashes = [_sha256_file_cached(p_plus), _sha256_file_cached(p_minus)]
             return (k, nseed, p_plus, p_minus, hashes)
 
         n_export_workers = min(max(1, os.cpu_count() or 1), 4, max(1, n_pairs)) if can_reuse_model else 1
@@ -1628,7 +2016,8 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
         small_tensor_mult=small_tensor_mult,
     )
 
-    summary = {
+    pop_health = summarize_es_generation_population(pair_summaries, step_meta=step_meta)
+    summary: Dict[str, Any] = {
         "tag": args.tag,
         "base_checkpoint": str(base_ckpt),
         "binary": str(args.binary),
@@ -1647,13 +2036,48 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
         "total_win_discordant": total_win_disc,
         "out_real": str(out_real),
         "out_perm": str(out_perm),
+        "pop_health": pop_health,
         "step_meta": step_meta,
         "pairs": pair_summaries,
     }
+    prev_raw = getattr(args, "prev_gen_summary", None) or []
+    if isinstance(prev_raw, (str, Path)):
+        prev_paths = [Path(s.strip()) for s in str(prev_raw).split(",") if s.strip()]
+    else:
+        prev_paths = [
+            Path(s.strip())
+            for item in prev_raw
+            for s in str(item).split(",")
+            if s.strip()
+        ]
+    if prev_paths:
+        prior_history: List[Dict[str, Any]] = []
+        for pp in prev_paths:
+            if pp.is_file():
+                obj = json.loads(pp.read_text(encoding="utf-8"))
+                if isinstance(obj, dict):
+                    prior_history.append(obj)
+        trend_decision = decide_es_step_action(
+            prior_history,
+            summary,
+            current_step_scale=float(args.step_scale),
+            current_sigma=float(eff_sigma),
+            rollbacks_in_row=int(getattr(args, "rollbacks_in_row", 0) or 0),
+            damp_steps_in_row=int(getattr(args, "damp_steps_in_row", 0) or 0),
+        )
+        summary["trend_decision"] = trend_decision
+        h = trend_decision["health"]
+        print(
+            f"[crn-es] HEALTH: action={trend_decision['action']} reason={trend_decision['reason']} "
+            f"pop_wr={h['current_wr_pct']}% peak={h['prior_peak_wr_pct']}% "
+            f"consec_declines={h['consecutive_declines']} next_step={trend_decision['next_step_scale']} "
+            f"should_stop={trend_decision['should_stop']}",
+            flush=True,
+        )
     (out_dir / "es_gen_summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     print(
-        f"[crn-es] DONE: valid_pairs={len(valid_seeds)}/{n_pairs} win_disc={total_win_disc} "
-        f"delta_std={step_meta['delta_std']:.4f} -> {out_real.name}, {out_perm.name}",
+        f"[crn-es] DONE: valid_pairs={len(valid_seeds)}/{n_pairs} pop_wr={pop_health['pop_wr_pct']}% "
+        f"win_disc={total_win_disc} delta_std={step_meta['delta_std']:.4f} -> {out_real.name}, {out_perm.name}",
         flush=True,
     )
     return summary
@@ -1709,6 +2133,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="Optional damping multiplier (<1.0, e.g. 0.35) + 0.01 RMS floor on 1D/small biases/norms/temps (default: 1.0 legacy)")
     ap.add_argument("--fitness-mode", default="v1", choices=ES_FITNESS_MODES,
                     help="ES terminal fitness mode: v1 (default) or v2_tempo (multiplicative survival*tempo for high difficulties)")
+    ap.add_argument("--prev-gen-summary", action="append", default=[],
+                    help="Optional prior es_gen_summary.json path(s) (repeatable or comma-separated) for built-in anti-plateau/early-stop trend evaluation")
+    ap.add_argument("--rollbacks-in-row", type=int, default=0,
+                    help="Prior consecutive rollback count forwarded to trend health decision")
+    ap.add_argument("--damp-steps-in-row", type=int, default=0,
+                    help="Prior consecutive damping count forwarded to trend health decision")
     args = ap.parse_args(argv)
     run_es_generation(args)
     return 0

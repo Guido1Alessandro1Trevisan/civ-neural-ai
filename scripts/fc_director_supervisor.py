@@ -298,6 +298,87 @@ def scan_online_rl_waves(
     return active, finished
 
 
+def scan_active_gpu_waves(
+    runs_dir: Path,
+    *,
+    now_ts: float,
+) -> List[str]:
+    """Return sorted active claim owners currently holding Spot GPU resources."""
+    claims = list_active_claims(runs_dir / "claims", now_ts=now_ts, purge_expired=False)
+    gpu_owners = set()
+    for resource, claim in claims.items():
+        rlow = str(resource).lower()
+        if rlow == "gpu" or rlow.startswith(("civ5-rl-learner", "civ5-rl-gpu")):
+            owner = str(claim.get("owner") or resource)
+            if owner:
+                gpu_owners.add(owner)
+    return sorted(gpu_owners)
+
+
+def scan_exp_queue_events(
+    runs_dir: Path,
+    *,
+    now_ts: float,
+    max_age_hours: float = 24.0,
+) -> List[Dict[str, Any]]:
+    """Detect newly failed, blocked, exited_unknown, or terminal-completed `runs/exp_queue.jsonl` jobs."""
+    qpath = runs_dir / "exp_queue.jsonl"
+    if not qpath.is_file():
+        return []
+    try:
+        q_mtime = qpath.stat().st_mtime
+        raw_lines = [ln for ln in qpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    except OSError:
+        return []
+    jobs: List[Dict[str, Any]] = []
+    for ln in raw_lines:
+        try:
+            obj = json.loads(ln)
+            if isinstance(obj, dict):
+                jobs.append(obj)
+        except json.JSONDecodeError:
+            continue
+    queued_dep_text = " ".join(
+        str(d)
+        for j in jobs
+        if str(j.get("status") or "queued").lower() == "queued"
+        for d in (j.get("depends_on") or [])
+    )
+    events: List[Dict[str, Any]] = []
+    cutoff_sec = float(max_age_hours) * 3600.0
+    for j in jobs:
+        status = str(j.get("status") or "queued").lower()
+        if status not in ("failed", "blocked_dep_nonzero", "exited_unknown", "completed"):
+            continue
+        jid = str(j.get("id") or "").strip()
+        if not jid:
+            continue
+        ts_ref = float(j.get("launched_ts") or q_mtime)
+        if cutoff_sec > 0 and (now_ts - ts_ref) > cutoff_sec:
+            continue
+        if status == "completed":
+            # Only wake Director on terminal completed jobs (no queued downstream job waiting on this step).
+            log_rel = str(j.get("log_path") or "")
+            run_stem = Path(log_rel).parent.name if log_rel else ""
+            has_queued_child = bool(
+                (jid and jid in queued_dep_text)
+                or (run_stem and run_stem not in ("", "runs", "queue_logs") and run_stem in queued_dep_text)
+            )
+            if has_queued_child:
+                continue
+        ec = j.get("exit_code")
+        bdep = j.get("blocked_dep")
+        events.append({
+            "id": jid,
+            "pred_id": str(j.get("pred_id") or ""),
+            "status": status,
+            "exit_code": str(ec) if ec is not None else "",
+            "blocked_dep": str(bdep or ""),
+            "sig": f"{jid}:{status}:{ec if ec is not None else (bdep or '')}",
+        })
+    return events
+
+
 def scan_open_bugs(registry_db: Path) -> List[Dict[str, Any]]:
     """Read open bugs from `runs/scientific_registry.db` (zero side effects)."""
     if not registry_db.is_file():
@@ -497,6 +578,296 @@ def summarize_progress_self_awareness(registry_db: Path) -> Dict[str, Any]:
     return out
 
 
+def _classify_prediction_paradigm(tag: str) -> str:
+    """Bucket a prediction tag into its coarse research paradigm family for plateau diversity telemetry."""
+    t = str(tag or "").strip().lower()
+    if any(tok in t for tok in ("_es", "crn_es", "lmmes", "lm_ma_es", "trunk_lora", "bridge_v", "head_v", "1wave_es")):
+        return "es"
+    if any(tok in t for tok in ("distill", "dagger")):
+        return "distill_dagger"
+    if any(tok in t for tok in ("ismcts", "mcts", "value_critic", "critic_search", "counterfactual", "tactsearch")):
+        return "critic_search"
+    if any(tok in t for tok in ("ppo", "cispo", "awr", "bptt", "online_rl")):
+        return "rl_ppo_awr"
+    if any(tok in t for tok in ("ens2", "ens3", "ensemble", "soup")):
+        return "ensemble"
+    return "other"
+
+
+def _load_prediction_ledger(runs_dir: Path) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
+    """Load `runs/research_predictions.jsonl` (and optional `runs/predictions.jsonl`) into PREDICT map + RESOLVE list."""
+    predicts: Dict[str, Dict[str, Any]] = {}
+    resolves: List[Dict[str, Any]] = []
+    seen_resolve_ids: set[str] = set()
+    for fname in ("research_predictions.jsonl", "predictions.jsonl"):
+        p = runs_dir / fname
+        if not p.is_file():
+            continue
+        try:
+            lines = p.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for ln in lines:
+            if not ln.strip():
+                continue
+            try:
+                obj = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            ev = str(obj.get("event") or "").upper()
+            pid = str(obj.get("pred_id") or "").strip()
+            if not pid:
+                continue
+            if ev == "PREDICT":
+                predicts[pid] = obj
+            elif ev == "RESOLVE":
+                if pid not in seen_resolve_ids:
+                    seen_resolve_ids.add(pid)
+                    resolves.append(obj)
+    return predicts, resolves
+
+
+def scan_high_signal_near_misses(
+    runs_dir: Path,
+    *,
+    now_ts: Optional[float] = None,
+    max_age_hours: float = 48.0,
+    recent_window: int = 12,
+) -> List[Dict[str, Any]]:
+    """Catch stranded high-signal near-misses so the autonomous lab follows up instead of dropping them.
+
+    Detects:
+      1. Recent `runs/*/summary.json` runs with clean positive causal signal (`null_clean=True`,
+         `delta >= 0.002`) that missed only KL/cert thresholds, or value-critic runs that beat
+         ranking/AUROC thresholds while missing only `n_mixed_val_openings < 20`.
+      2. Recent `CONFOUNDED` resolved predictions (e.g. cert-blocked record-pop checkpoints or
+         null-control bugs) that have no follow-up prediction yet.
+    """
+    now = time.time() if now_ts is None else float(now_ts)
+    cutoff_sec = float(max_age_hours) * 3600.0
+    near_misses: List[Dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    # 1. Inspect recent structured summary.json files in runs/*
+    try:
+        summary_paths = sorted(
+            runs_dir.glob("*/summary.json"),
+            key=lambda p: p.stat().st_mtime if p.is_file() else 0.0,
+            reverse=True,
+        )
+    except OSError:
+        summary_paths = []
+
+    for sp in summary_paths[:40]:
+        try:
+            mtime = sp.stat().st_mtime
+        except OSError:
+            continue
+        if cutoff_sec > 0 and (now - mtime) > cutoff_sec:
+            continue
+        s = _load_json(sp)
+        if not s:
+            continue
+        rname = sp.parent.name
+        cg = s.get("causal_gate")
+        if isinstance(cg, Mapping):
+            null_clean = cg.get("null_clean") is True
+            d_all = float(cg.get("delta_all") or 0.0)
+            d_mid = float(cg.get("delta_mid") or 0.0)
+            pass_gate = cg.get("pass_causal_gate") is True
+            real_cert = s.get("real_certified")
+            if null_clean and max(d_all, d_mid) >= 0.002 and (not pass_gate or real_cert is False):
+                key = f"causal:{rname}"
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    near_misses.append({
+                        "kind": "causal_signal_kl_or_cert_miss",
+                        "run_dir": rname,
+                        "delta_all": round(d_all, 6),
+                        "delta_mid": round(d_mid, 6),
+                        "kl_real": cg.get("kl_real"),
+                        "real_certified": real_cert,
+                        "action_hint": "Positive unconfounded causal signal missed only KL/cert bar: tighten KL or cert-recheck before retiring.",
+                    })
+        # Check critic gate missed solely on holdout mixed-opening sample count
+        arm_dicts: List[Tuple[str, Mapping[str, Any]]] = []
+        if "pass_critic_search_gate" in s:
+            arm_dicts.append((rname, s))
+        arms = s.get("arms")
+        if isinstance(arms, Mapping):
+            for aname, aval in arms.items():
+                if isinstance(aval, Mapping):
+                    arm_dicts.append((f"{rname}/{aname}", aval))
+        for label, ad in arm_dicts:
+            if ad.get("pass_critic_search_gate") is False:
+                w_acc = float(ad.get("within_acc") or ad.get("t100_199_within_acc") or 0.0)
+                auroc = float(ad.get("pooled_auroc") or ad.get("auroc") or 0.0)
+                n_mix = ad.get("n_mixed_val_openings")
+                if n_mix is not None and int(n_mix) < 20 and w_acc >= 0.65 and auroc >= 0.70:
+                    key = f"critic_n:{label}"
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        near_misses.append({
+                            "kind": "critic_gate_sample_count_miss",
+                            "run_dir": label,
+                            "within_acc": round(w_acc, 4),
+                            "auroc": round(auroc, 4),
+                            "n_mixed_val_openings": int(n_mix),
+                            "action_hint": "Critic cleared quality metrics and missed only holdout n_mixed>=20: reserve >=5 holdout shards.",
+                        })
+
+    # 2. Recent confounded predictions from research_predictions.jsonl / predictions.jsonl
+    predicts, resolves = _load_prediction_ledger(runs_dir)
+    resolved_ids = {str(r.get("pred_id") or "") for r in resolves}
+    pending_records = [p for pid, p in predicts.items() if pid not in resolved_ids]
+    recent_resolves = resolves[-max(1, int(recent_window)) :]
+    for idx_rev, r in enumerate(reversed(recent_resolves)):
+        if r.get("confounded") is True and r.get("succeeded") is False:
+            pid = str(r.get("pred_id") or "")
+            tag = str(r.get("tag") or "")
+            # Skip if a newer prediction or resolution already references this pred_id or tag
+            later_resolves = recent_resolves[len(recent_resolves) - idx_rev :]
+            later_blob = " ".join(
+                f"{x.get('pred_id', '')} {x.get('tag', '')} {x.get('hypothesis', '')} {x.get('observed_metric', '')}"
+                for x in (*later_resolves, *pending_records)
+            ).lower()
+            if (pid and pid.lower() in later_blob) or (tag and tag.lower() in later_blob):
+                continue
+            key = f"conf:{pid}"
+            if key not in seen_keys:
+                seen_keys.add(key)
+                near_misses.append({
+                    "kind": "confounded_unresolved_followup",
+                    "pred_id": pid,
+                    "tag": tag,
+                    "actual_cost_usd": r.get("actual_cost_usd"),
+                    "observed_metric": str(r.get("observed_metric") or "")[:180],
+                    "action_hint": "Confounded run never cleanly tested or cert-blocked: verify $0 local salvage/re-cert or clean unconfounded rerun before abandoning.",
+                })
+        if len(near_misses) >= 5:
+            break
+
+    return near_misses[:5]
+
+
+def summarize_plateau_telemetry(
+    runs_dir: Path,
+    *,
+    progress_awareness: Optional[Mapping[str, Any]] = None,
+    handoff_path: Optional[Path] = None,
+    recent_window: int = 12,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Compute live multi-run plateau telemetry from predictions ledger, HANDOFF.md, and DB progress."""
+    pa = dict(progress_awareness or {})
+    predicts, resolves = _load_prediction_ledger(runs_dir)
+    resolved_ids = {str(r.get("pred_id") or "") for r in resolves}
+    pending = [p for pid, p in predicts.items() if pid not in resolved_ids]
+
+    preds_since_success = 0
+    spend_since_success = 0.0
+    falsified_streak = 0
+    confounded_streak = 0
+    falsified_open = True
+    confounded_open = True
+    for r in reversed(resolves):
+        ok = r.get("succeeded") is True
+        conf = r.get("confounded") is True
+        if ok:
+            break
+        preds_since_success += 1
+        spend_since_success += float(r.get("actual_cost_usd") or 0.0)
+        if falsified_open:
+            if not conf:
+                falsified_streak += 1
+            else:
+                falsified_open = False
+        if confounded_open:
+            if conf:
+                confounded_streak += 1
+            else:
+                confounded_open = False
+
+    win_res = resolves[-max(1, int(recent_window)) :]
+    win_succeeded = sum(1 for r in win_res if r.get("succeeded") is True)
+    win_confounded = sum(1 for r in win_res if r.get("confounded") is True)
+    win_falsified = sum(1 for r in win_res if r.get("succeeded") is False and r.get("confounded") is not True)
+    win_spend = round(sum(float(r.get("actual_cost_usd") or 0.0) for r in win_res), 2)
+
+    paradigm_counts: Counter[str] = Counter()
+    exp_arms = 0
+    window_items: List[Tuple[str, Optional[Mapping[str, Any]]]] = [
+        (str(r.get("tag") or ""), predicts.get(str(r.get("pred_id") or ""))) for r in win_res
+    ]
+    for p in pending[-4:]:
+        window_items.append((str(p.get("tag") or ""), p))
+    for tag, pred_rec in window_items:
+        paradigm_counts[_classify_prediction_paradigm(tag)] += 1
+        if pred_rec and pred_rec.get("exploration_arm") is True:
+            exp_arms += 1
+
+    total_p = sum(paradigm_counts.values())
+    dom_paradigm: Optional[str] = None
+    dom_share = 0.0
+    if paradigm_counts:
+        dom_paradigm, dom_cnt = paradigm_counts.most_common(1)[0]
+        dom_share = round(dom_cnt / max(1, total_p), 3)
+
+    db_no_promote = int(pa.get("consecutive_no_promote") or 0)
+    runs_since_last_promotion = max(db_no_promote, preds_since_success)
+
+    handoff_headline = ""
+    hp = handoff_path or (runs_dir / "HANDOFF.md")
+    if hp.is_file():
+        try:
+            for ln in hp.read_text(encoding="utf-8").splitlines():
+                s = ln.strip()
+                if s.startswith("## ") and "supersedes" in s.lower():
+                    handoff_headline = s[:160]
+                    break
+            if not handoff_headline:
+                for ln in hp.read_text(encoding="utf-8").splitlines():
+                    s = ln.strip()
+                    if s.startswith("## "):
+                        handoff_headline = s[:160]
+                        break
+        except OSError:
+            pass
+
+    near_misses = scan_high_signal_near_misses(runs_dir, now_ts=now_ts, recent_window=recent_window)
+    pivot_required = bool(
+        runs_since_last_promotion >= 5
+        or preds_since_success >= 4
+        or confounded_streak >= 2
+        or (dom_share >= 0.45 and preds_since_success >= 3)
+        or bool(pa.get("stagnation_alarm"))
+    )
+
+    return {
+        "total_resolved_predictions": len(resolves),
+        "pending_predictions": len(pending),
+        "runs_since_last_promotion": runs_since_last_promotion,
+        "predictions_since_last_success": preds_since_success,
+        "recent_falsified_streak": falsified_streak,
+        "recent_confounded_streak": confounded_streak,
+        "spend_since_last_success_usd": round(spend_since_success, 2),
+        "recent_window_n": len(win_res),
+        "recent_window_succeeded": win_succeeded,
+        "recent_window_falsified": win_falsified,
+        "recent_window_confounded": win_confounded,
+        "recent_window_spend_usd": win_spend,
+        "active_paradigm_counts": dict(sorted(paradigm_counts.items())),
+        "dominant_paradigm": dom_paradigm,
+        "dominant_paradigm_share": dom_share,
+        "exploration_share_recent": round(exp_arms / max(1, len(window_items)), 3) if window_items else 0.0,
+        "handoff_headline": handoff_headline,
+        "high_signal_near_misses": near_misses,
+        "plateau_pivot_required": pivot_required,
+    }
+
+
 def build_director_prompt(
     cfg: DirectorConfig,
     *,
@@ -510,8 +881,12 @@ def build_director_prompt(
     progress_awareness: Optional[Mapping[str, Any]] = None,
     specialist_digest: str = "",
     researcher_calibration: Optional[Mapping[str, Any]] = None,
+    plateau_telemetry: Optional[Mapping[str, Any]] = None,
+    new_queue_events: Sequence[Dict[str, Any]] = (),
+    finished_gpu_waves: Sequence[str] = (),
 ) -> str:
     pa = dict(progress_awareness or {})
+    pt = dict(plateau_telemetry or {})
     lines = [
         "You are the autonomous Cloud Research Director (Stage-3 Empirical Arbitration, Strategic Methodology Authority & Production Integration) on civ5-controller for CivRL.",
         "ULTIMATE OBJECTIVE (Owner-Owned): Build the strongest possible legitimate vanilla-BNW Civ V AI capable of consistently beating Deity under strict human-information FoW constraints. "
@@ -543,14 +918,42 @@ def build_director_prompt(
             "(or enqueue multi-step preregistered follow-ups in `runs/exp_queue.jsonl` with `id`, `pred_id`, `cmd`, `depends_on`, `status: queued` — auto-dispatched every minute without waiting on LLM turns!)! !!!",
             "",
         ])
+    if pt.get("plateau_pivot_required"):
+        lines.extend([
+            f"!!! ANTI-PLATEAU PIVOT RULE ACTIVE: runs_since_last_promotion={pt.get('runs_since_last_promotion', 0)}, "
+            f"predictions_since_last_success={pt.get('predictions_since_last_success', 0)}, "
+            f"recent_falsified_streak={pt.get('recent_falsified_streak', 0)}, "
+            f"recent_confounded_streak={pt.get('recent_confounded_streak', 0)}, "
+            f"spend_since_last_success=${pt.get('spend_since_last_success_usd', 0.0)}, "
+            f"dominant_paradigm={pt.get('dominant_paradigm')} ({int(round(100 * float(pt.get('dominant_paradigm_share') or 0.0)))}%). "
+            "STOP launching minor parameter/scope tweaks in a stagnant paradigm: force a STRUCTURAL PARADIGM SWITCH "
+            "(e.g. Value-Critic-guided turning-point counterfactual search / FoW-safe belief-consistent ISMCTS, cross-paradigm ensembles, or unconfounded decision-level credit assignment) "
+            "and retire paradigms that failed to promote across multiple clean attempts! !!!",
+            "",
+        ])
+    near_misses = list(pt.get("high_signal_near_misses") or [])
+    if near_misses:
+        lines.extend([
+            f"HIGH-SIGNAL NEAR-MISSES TO FOLLOW UP (DO NOT LEAVE STRANDED — {len(near_misses)} detected): "
+            f"{json.dumps(near_misses, sort_keys=True)}",
+            "",
+        ])
     lines.extend([
         f"TRIGGER REASONS: {', '.join(reasons)}",
         f"PROGRESS SELF-AWARENESS: {json.dumps(pa, sort_keys=True)}",
+    ])
+    if pt:
+        lines.append(f"PLATEAU TELEMETRY: {json.dumps(pt, sort_keys=True)}")
+    lines.extend([
         f"BUDGET STATE: remaining=${budget_state.get('remaining_budget_usd', 'unknown')} / cap=${budget_state.get('total_budget_usd', 1350.0)} (reserve=${budget_state.get('reserve_floor_usd', 20.0)})",
         f"ACTIVE WAVES ({len(active_waves)}): {json.dumps(list(active_waves), sort_keys=True)}",
         f"NEWLY FINISHED WAVES ({len(newly_finished)}): {json.dumps(list(newly_finished), sort_keys=True)}",
         f"NEW OPEN BUGS ({len(new_bugs)}): {json.dumps(list(new_bugs), sort_keys=True)}",
     ])
+    if new_queue_events:
+        lines.append(f"NEW QUEUE EVENTS ({len(new_queue_events)}): {json.dumps(list(new_queue_events), sort_keys=True)}")
+    if finished_gpu_waves:
+        lines.append(f"FINISHED GPU TRACKS (A100s NOW IDLE): {json.dumps(list(finished_gpu_waves), sort_keys=True)}")
     if researcher_calibration:
         lines.append(
             f"RESEARCHER SELF-SCORECARD (Prediction Calibration & Meta-Learning): {json.dumps(dict(researcher_calibration), sort_keys=True)}"
@@ -580,6 +983,7 @@ def build_director_prompt(
         "4. Level-2 Autonomous Methodological Improvement (improve the research process, not just the Civ AI): critically weigh the Independent Research Critic (Council Seat 2)'s paradigm challenges — explicitly answer why the current direction should continue vs be replaced, distinguish parameter tuning from paradigm innovation, and treat clean falsifications as discoveries. For every significant run or micro-run batch (>=$0.50 total), append an IMMUTABLE pre-registered prediction via `python3 scripts/fc_lab_memory.py --predict ...`, then append its resolution + any contradictory evidence via `--resolve-prediction ...`. Periodically consolidate non-dogmatic principles into docs/RESEARCH_TASTE.md, protect unseen/sealed eval sets from overfitting, keep ~10% budget for alternative/anti-dogma methodologies, and do NOT add new harness infrastructure unless an empirically proven bottleneck requires it.",
         "5. Targeted External Strategy & AI Research (depth & applicability over volume): research expert vanilla-BNW Civ V Deity strategy (CivFanatics, Zigzagzigal, PC J Law, FilthyRobot — strictly separating unmodified BNW Quick speed from mods/Standard) plus external AI/RL/search/planning/evolution literature (Expert Iteration, DAgger, ISMCTS, portfolio/league teachers, counterfactual training) for empirically observed weaknesses. Log hypotheses + contradictory evidence in docs/STRATEGY_REGISTRY.jsonl, and validate whether short-horizon improvements translate into full-game unseen victories.",
         "6. Hard limits (Owner-Owned): maintain $1,350 cap / $20 reserve floor (+$300 new diagnostic tranche authorized 2026-12-13 with $262 scaling reserve + $20 floor = $282 STILL LOCKED until reproducible compounding unseen-game playing-strength lift is proven; short Spot A100 bursts + parallel GPUs and `--keep-warm-sec 180..300` warm CPU VM reuse for back-to-back steps ARE authorized), never reduce CPU/GPU capacity or weaken verification, enforce strict vanilla BNW rules + zero cheating + zero artificial bonuses + verified hidden-state FoW invariance (`passed: true` local FoW cert before any cloud arm launch) + practical turn latency + untouched promotion (`970001..970072`) & sealed Deity (`900001..900036`) panels, track both strongest unrestricted legitimate agent and strongest search-free neural agent separately, append concise empirical learnings to docs/LAB_BOOK.md (committed & pushed to main), and update runs/HANDOFF.md before exiting cleanly.",
+        "7. ES Anti-Waste & Early-Stop Standard (MANDATORY for every new ES scope or driver): wire `fc_es_policy_opt.decide_es_step_action()` (or `--prev-gen-summary`) so every climb enforces (a) a **2-gen smoke gate** (abort immediately if Gen 2 drops >= 2.0pp below Gen 1), (b) **2-consecutive-declining-gen rollback & damping** (never accept 3+ straight declining gens: after 2 consecutive declining gens, roll back to best base and halve `step_scale` / damp `sigma`; early-stop if the next gen still declines or after 4 gens without a new peak), and (c) **skip `final_eval.sh`** when `recommend_skip_final_eval` is True (only pay for cloud eval on peak/improving checkpoints). Also triage any flagged `HIGH-SIGNAL NEAR-MISSES` (cert-blocked record-pop checkpoints, positive causal signals with KL/cert miss, or critic sample-count misses) before letting them go stale.",
     ])
     return "\n".join(lines)
 
@@ -613,14 +1017,38 @@ def run_cycle(
                 write_json_atomic(cfg.state_path, state)
             return {"status": "budget_halted", "ts": now, "dispatched": False}
 
+        launched_queue_jobs: List[Dict[str, Any]] = []
+        if not dry_run and (cfg.runs_dir / "exp_queue.jsonl").is_file():
+            launched_queue_jobs = dispatch_ready_queue_jobs(
+                cfg.runs_dir,
+                cfg.repo_dir,
+                budget_state,
+                budget_halt_lock_path=cfg.budget_halt_lock_path,
+                now_ts=now,
+            )
+
         active_waves, finished_waves = scan_online_rl_waves(
             cfg.runs_dir,
             now_ts=now,
             stale_sec=cfg.active_manifest_stale_sec,
             max_finished_age_hours=cfg.max_finished_age_hours,
         )
+        for lj in launched_queue_jobs:
+            active_waves.append({"lineage_id": f"exp_queue:{lj['id']}", "status": "launched", "pid": lj["pid"]})
         handled_waves = set(state.get("handled_waves") or [])
         newly_finished = [w for w in finished_waves if w["sig"] not in handled_waves]
+
+        current_gpu_waves = scan_active_gpu_waves(cfg.runs_dir, now_ts=now)
+        prev_gpu_waves = set(state.get("active_gpu_waves") or [])
+        finished_gpu_waves = sorted(prev_gpu_waves - set(current_gpu_waves))
+
+        queue_events = scan_exp_queue_events(
+            cfg.runs_dir,
+            now_ts=now,
+            max_age_hours=cfg.max_finished_age_hours,
+        )
+        handled_queue_jobs = set(state.get("handled_queue_jobs") or [])
+        new_queue_events = [e for e in queue_events if e["sig"] not in handled_queue_jobs]
 
         open_bugs = scan_open_bugs(cfg.registry_db)
         handled_bugs = set(int(x) for x in (state.get("handled_bugs") or []))
@@ -641,6 +1069,10 @@ def run_cycle(
         reasons: List[str] = []
         if newly_finished:
             reasons.append(f"finished_waves:{len(newly_finished)}")
+        if new_queue_events:
+            reasons.append(f"queue_events:{len(new_queue_events)}")
+        if finished_gpu_waves:
+            reasons.append(f"gpu_track_finished:{len(finished_gpu_waves)}")
         if new_bugs:
             reasons.append(f"new_open_bugs:{len(new_bugs)}")
         if not active_waves:
@@ -650,13 +1082,15 @@ def run_cycle(
 
         last_dispatch_ts = float(state.get("last_dispatch_ts") or 0.0)
         cooldown_active = (now - last_dispatch_ts) < cfg.min_dispatch_cooldown_sec
-        if not reasons or (cooldown_active and not newly_finished and not new_bugs):
+        urgent_trigger = bool(newly_finished or new_bugs or new_queue_events or finished_gpu_waves)
+        if not reasons or (cooldown_active and not urgent_trigger):
             state.update(
                 {
                     "status": "idle_waves_running" if active_waves else "cooldown_wait",
                     "last_poll_ts": now,
                     "pid": os.getpid(),
                     "active_waves": [w["lineage_id"] for w in active_waves],
+                    "active_gpu_waves": current_gpu_waves,
                 }
             )
             if not dry_run:
@@ -666,6 +1100,8 @@ def run_cycle(
                 "ts": now,
                 "dispatched": False,
                 "active_waves": [w["lineage_id"] for w in active_waves],
+                "active_gpu_waves": current_gpu_waves,
+                "launched_queue_jobs": launched_queue_jobs,
                 "reasons": reasons,
             }
 
@@ -691,6 +1127,12 @@ def run_cycle(
             }
 
         progress_awareness = summarize_progress_self_awareness(cfg.registry_db)
+        plateau_telemetry = summarize_plateau_telemetry(
+            cfg.runs_dir,
+            progress_awareness=progress_awareness,
+            handoff_path=cfg.handoff_path,
+            now_ts=now,
+        )
         researcher_calibration = lab_mem.summarize_researcher_calibration(db_path=cfg.registry_db)
         council_cycle_idx = int(state.get("council_cycle_idx") or 0)
         specialist_result: Dict[str, Any] = {}
@@ -715,10 +1157,13 @@ def run_cycle(
             spec_ctx = f" specialist_analysts={specialist_digest};" if specialist_digest else ""
             ctx_summary = (
                 f"reasons={reasons}; progress_awareness={json.dumps(progress_awareness, sort_keys=True)}; "
+                f"plateau_telemetry={json.dumps(plateau_telemetry, sort_keys=True)}; "
                 f"researcher_calibration={json.dumps(dict(researcher_calibration or {}), sort_keys=True)}; "
                 f"budget_remaining=${budget_state.get('remaining_budget_usd', 'unknown')}; "
                 f"active_waves={[w['lineage_id'] for w in active_waves]}; "
                 f"newly_finished={[w['sig'] for w in newly_finished]}; "
+                f"new_queue_events={[e['sig'] for e in new_queue_events]}; "
+                f"finished_gpu_waves={finished_gpu_waves}; "
                 f"new_bugs={[(b['id'], b['severity'], b['title']) for b in new_bugs]};{spec_ctx} "
                 f"READ docs/LAB_BOOK.md, docs/RESEARCH_TASTE.md, and docs/STRATEGY_REGISTRY.jsonl FIRST to avoid repeating documented dead ends and build on calibrated priors."
             )
@@ -754,6 +1199,9 @@ def run_cycle(
             progress_awareness=progress_awareness,
             specialist_digest=specialist_digest,
             researcher_calibration=researcher_calibration,
+            plateau_telemetry=plateau_telemetry,
+            new_queue_events=new_queue_events,
+            finished_gpu_waves=finished_gpu_waves,
         )
 
         cooldowns: Dict[str, float] = {
@@ -784,12 +1232,15 @@ def run_cycle(
         state["pid"] = os.getpid()
         state["last_attempts"] = attempts
         state["last_reasons"] = reasons
+        state["active_waves"] = [w["lineage_id"] for w in active_waves]
         if chosen_provider is not None:
             state["status"] = "dispatched_ok"
             state["active_provider"] = chosen_provider
             state["last_success_ts"] = now
             state["consecutive_failures"] = 0
+            state["active_gpu_waves"] = current_gpu_waves
             state["handled_waves"] = sorted(handled_waves | {w["sig"] for w in newly_finished})[-200:]
+            state["handled_queue_jobs"] = sorted(handled_queue_jobs | {e["sig"] for e in new_queue_events})[-200:]
             state["handled_bugs"] = sorted(handled_bugs | {int(b["id"]) for b in new_bugs})[-200:]
             if councils_to_run:
                 state["council_cycle_idx"] = council_cycle_idx + 1
@@ -807,6 +1258,8 @@ def run_cycle(
         else:
             state["status"] = "all_providers_exhausted_safe_mode"
             state["consecutive_failures"] = int(state.get("consecutive_failures") or 0) + 1
+            if not finished_gpu_waves:
+                state["active_gpu_waves"] = current_gpu_waves
 
         write_json_atomic(cfg.state_path, state)
         return {
@@ -817,6 +1270,11 @@ def run_cycle(
             "reasons": reasons,
             "councils": [d.get("kind") for d in council_dossiers],
             "specialists_ran": list(specialist_result.get("ran") or []),
+            "launched_queue_jobs": launched_queue_jobs,
+            "new_queue_events": [e["sig"] for e in new_queue_events],
+            "finished_gpu_waves": finished_gpu_waves,
+            "plateau_pivot_required": bool(plateau_telemetry.get("plateau_pivot_required")),
+            "near_misses": len(plateau_telemetry.get("high_signal_near_misses") or []),
             "attempts": attempts,
         }
     finally:
@@ -868,10 +1326,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         now = time.time()
         assert cfg.runs_dir and cfg.state_path and cfg.registry_db
         _, fin = scan_online_rl_waves(cfg.runs_dir, now_ts=now, stale_sec=cfg.active_manifest_stale_sec, max_finished_age_hours=cfg.max_finished_age_hours)
+        qev = scan_exp_queue_events(cfg.runs_dir, now_ts=now, max_age_hours=cfg.max_finished_age_hours)
         bugs = scan_open_bugs(cfg.registry_db)
         st = _load_json(cfg.state_path)
         st["handled_waves"] = sorted(set(st.get("handled_waves") or []) | {w["sig"] for w in fin})[-200:]
+        st["handled_queue_jobs"] = sorted(set(st.get("handled_queue_jobs") or []) | {e["sig"] for e in qev})[-200:]
         st["handled_bugs"] = sorted(set(int(x) for x in (st.get("handled_bugs") or [])) | {int(b["id"]) for b in bugs})[-200:]
+        st["active_gpu_waves"] = scan_active_gpu_waves(cfg.runs_dir, now_ts=now)
         st.setdefault("last_audit_ts", now)
         st["status"] = "seeded"
         st["last_poll_ts"] = now
