@@ -54,14 +54,27 @@ def build_difficulty_mix(difficulty: str = "king") -> Dict[str, Any]:
     }
 
 
-def validate_actor_telemetry(meta: Dict[str, Any], games: int, difficulty: str = "king") -> None:
+def validate_actor_telemetry(
+    meta: Dict[str, Any],
+    games: int,
+    difficulty: str = "king",
+    *,
+    expect_ensemble: bool = False,
+) -> None:
     if meta.get("cp_leak") != 0:
         raise RuntimeError(f"missing or nonzero actor cp_leak: {meta.get('cp_leak')}")
     diff = str(difficulty or "king").strip().lower()
     diff_key = f"{diff}_n"
-    required = ("games_attempted", "games_completed") + ((diff_key,) if diff_key in meta or diff in ("king", "emperor") else ())
+    required = ("games_attempted", "games_completed") + (
+        (diff_key,) if diff_key in meta or diff in ("king", "emperor", "immortal", "deity") else ()
+    )
     if any(meta.get(k) != games for k in required):
         raise RuntimeError(f"incomplete or off-difficulty actor shard (diff={diff}, required={required})")
+    if expect_ensemble and meta.get("ensemble_weights_active") is not True:
+        raise RuntimeError(
+            "expected ensemble_weights_active=True in actor telemetry, got "
+            f"{meta.get('ensemble_weights_active')!r} (ensemble env was stripped or inactive)"
+        )
 
 
 def _collect_shard_on_vm(
@@ -110,7 +123,7 @@ def _collect_shard_on_vm(
         f"CIV5_FC_V23_INTERFACE=1 CIV5_FC_V24_PLAN_PERSIST=1 CIV5_FC_V24_PLAN_EMA=0.15 "
         f"CIV5_FC_V24_RIVAL_OBS=1 CIV5_FC_V25_NAVAL_ECON=1 CIV5_FC_V25_SAFE_EMERG_SS=0 "
         f"CIV5_FC_VARLEN_WORLD=1 CIV5_FC_V26_SPACE_CONV=1 CIV5_FC_STRICT_AUDIT=1 "
-        f"CIV5_FC_PATH2_SPACE=0 CIV5_FC_PATH2_MACRO=0 CIV5_FC_PATH2_TACTICS=0 CIV5_FC_PATH2_DIPLO=0 CIV5_FC_PATH2_WORKERS=0 "
+        f"CIV5_FC_PATH2_SPACE=0 CIV5_FC_PATH2_MACRO=0 CIV5_FC_PATH2_TACTICS=0 CIV5_FC_PATH2_DIPLO=0 CIV5_FC_PATH2_WORKERS=0 CIV5_FC_PATH2_WAR_PORTFOLIO=off "
         f"{ens_env}"
         f"python3 {rr}/scripts/fc_online_actor_worker.py "
         f"--mode collect-batch "
@@ -148,7 +161,7 @@ def _collect_shard_on_vm(
         f"{meta.get('decisions')} rows, cp_leak={meta.get('cp_leak')}) done in {dt:.1f}s",
         flush=True,
     )
-    validate_actor_telemetry(meta, int(args.games_per_vm), difficulty=diff)
+    validate_actor_telemetry(meta, int(args.games_per_vm), difficulty=diff, expect_ensemble=bool(ens_path_raw))
     fc_eval_fleet._scp_from(ip, f"{remote_out}/batch.npz", local_npz)
     return local_npz
 
@@ -593,7 +606,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             raise RuntimeError(f"Expected {args.n_shards} existing shards in {shards_dir}, found {len(shards)}")
         for sp in shards:
             meta = json.loads(sp.with_suffix(".json").read_text(encoding="utf-8"))
-            validate_actor_telemetry(meta, int(args.games_per_vm), difficulty=diff)
+            validate_actor_telemetry(meta, int(args.games_per_vm), difficulty=diff, expect_ensemble=bool(ens_path_raw))
         print(f"[hb-rl] Reusing {len(shards)} verified zero-leak shards from {shards_dir} (zero CPU cost)", flush=True)
     else:
         shards_dir = out_dir / "shards"

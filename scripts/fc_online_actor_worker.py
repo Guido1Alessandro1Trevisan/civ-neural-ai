@@ -2156,11 +2156,11 @@ def build_jobs_from_mix_spec(
     n_seeds = max(1, int(math.ceil(float(n_games) / float(k))))
 
     diff_w_raw = mix_spec.get("difficulty_weights") or {"prince": 0.60, "king": 0.40}
-    diffs_order = ("prince", "king", "emperor", "deity")
+    diffs_order = ("prince", "king", "emperor", "immortal", "deity")
     diff_w = {d: max(0.0, float(diff_w_raw.get(d, 0.0) or 0.0)) for d in diffs_order}
     tot_dw = sum(diff_w.values())
     if tot_dw <= 0.0:
-        diff_w = {"prince": 0.60, "king": 0.40, "emperor": 0.0, "deity": 0.0}
+        diff_w = {"prince": 0.60, "king": 0.40, "emperor": 0.0, "immortal": 0.0, "deity": 0.0}
         tot_dw = 1.0
     diff_w = {d: v / tot_dw for d, v in diff_w.items()}
 
@@ -2254,7 +2254,7 @@ def build_jobs_from_mix_spec(
             diff_queues[anchor_diff] = merged_same
 
         seed_plan = []
-        prio_order = ("king", "emperor", "deity", "prince")
+        prio_order = ("king", "emperor", "immortal", "deity", "prince")
         target_cnt = {d: len(diff_queues[d]) for d in prio_order if diff_queues.get(d)}
         emitted_cnt = {d: 0 for d in target_cnt}
         total_plan = sum(target_cnt.values())
@@ -2568,6 +2568,29 @@ def _discover_lua_flags(lua_root: Path) -> List[str]:
     return flags
 
 
+PASSTHROUGH_CIV5_ENV_KEYS: Tuple[str, ...] = (
+    "CIV5_FC_ENSEMBLE_WEIGHTS",
+    "CIV5_FC_ENSEMBLE_MODE",
+    "CIV5_FC_PATH2_SPACE",
+    "CIV5_FC_PATH2_MACRO",
+    "CIV5_FC_PATH2_TACTICS",
+    "CIV5_FC_PATH2_DIPLO",
+    "CIV5_FC_PATH2_WORKERS",
+    "CIV5_FC_PATH2_WAR_PORTFOLIO",
+)
+
+
+def resolve_passthrough_civ5_env(environ: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+    """Preserve explicitly allowed ensemble and Path-2 policy env overrides across CIV5_* sanitization."""
+    src = os.environ if environ is None else environ
+    out: Dict[str, str] = {}
+    for key in PASSTHROUGH_CIV5_ENV_KEYS:
+        val = str(src.get(key, "") or "").strip()
+        if val != "":
+            out[key] = val
+    return out
+
+
 def run_one_game_job(
     job: Mapping[str, Any],
     *,
@@ -2602,6 +2625,7 @@ def run_one_game_job(
 
         env = {k: v for k, v in os.environ.items() if not k.startswith("CIV5_")}
         env.update(build_engine_env(engine_profile, db_path=str(db_local), lua_path=str(lua_path)))
+        env.update(resolve_passthrough_civ5_env(os.environ))
         env.update(
             {
                 "CIV5_FULL_CONTROL_MASK": "1",
@@ -2985,7 +3009,9 @@ def aggregate_telemetry(
     prince_wins, prince_n, prince_wr = _diff_stats("prince")
     king_wins, king_n, king_wr = _diff_stats("king")
     emperor_wins, emperor_n, emperor_wr = _diff_stats("emperor")
+    immortal_wins, immortal_n, immortal_wr = _diff_stats("immortal")
     deity_wins, deity_n, deity_wr = _diff_stats("deity")
+    passthrough_env = resolve_passthrough_civ5_env(os.environ)
 
     arch_games = [g for g in base_games if "archipelago" in str(g.get("map", "")).lower()]
     arch_n = len(arch_games)
@@ -3119,9 +3145,14 @@ def aggregate_telemetry(
         "emperor_wr": emperor_wr,
         "emperor_wins": int(emperor_wins),
         "emperor_n": int(emperor_n),
+        "immortal_wr": immortal_wr,
+        "immortal_wins": int(immortal_wins),
+        "immortal_n": int(immortal_n),
         "deity_wr": deity_wr,
         "deity_wins": int(deity_wins),
         "deity_n": int(deity_n),
+        "ensemble_weights_active": bool(passthrough_env.get("CIV5_FC_ENSEMBLE_WEIGHTS")),
+        "ensemble_mode": str(passthrough_env.get("CIV5_FC_ENSEMBLE_MODE", "")),
         "archipelago_wr": arch_wr,
         "archipelago_wins": int(arch_wins),
         "archipelago_n": int(arch_n),
@@ -3866,6 +3897,9 @@ def run_streaming_actor(
             "emperor_wr": tel["emperor_wr"],
             "emperor_wins": tel["emperor_wins"],
             "emperor_n": tel["emperor_n"],
+            "immortal_wr": tel["immortal_wr"],
+            "immortal_wins": tel["immortal_wins"],
+            "immortal_n": tel["immortal_n"],
             "deity_wr": tel["deity_wr"],
             "deity_wins": tel["deity_wins"],
             "deity_n": tel["deity_n"],

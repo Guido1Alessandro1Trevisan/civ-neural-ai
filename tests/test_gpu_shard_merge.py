@@ -359,6 +359,7 @@ def test_highbatch_emperor_difficulty_and_ensemble_non_colliding_upload(tmp_path
             Path(dst).write_text(json.dumps({
                 "cp_leak": 0, "games_attempted": 32, "games_completed": 32,
                 "emperor_n": 32, "decisions": 100,
+                "ensemble_weights_active": True, "ensemble_mode": "prob",
             }))
         else:
             Path(dst).write_bytes(b"NPZ")
@@ -398,7 +399,68 @@ def test_highbatch_emperor_difficulty_and_ensemble_non_colliding_upload(tmp_path
     assert any(dest == "/tmp/rr/weights/ens_member_es_real.cvfc" for _, dest in scp_calls)
     assert "CIV5_FC_ENSEMBLE_WEIGHTS=/tmp/rr/weights/ens_member_es_real.cvfc" in ssh_cmds[0]
     assert "CIV5_FC_ENSEMBLE_MODE=prob" in ssh_cmds[0]
+    assert "CIV5_FC_PATH2_WAR_PORTFOLIO=off" in ssh_cmds[0]
     assert '"emperor": 1.0' in ssh_cmds[0]
+
+
+def test_bug236_actor_worker_preserves_ensemble_env_and_immortal_and_failclosed_telemetry():
+    """Bug #236 regression: fc_online_actor_worker must preserve CIV5_FC_ENSEMBLE_* & Path-2 flags,
+    support immortal difficulty in build_curriculum_jobs, and fc_highbatch_rl_causal must fail closed
+    if ensemble_weights_active is missing/False when expect_ensemble=True."""
+    import pytest
+    import fc_highbatch_rl_causal as hb
+    import fc_online_actor_worker as aw
+
+    # 1. Passthrough env preserves ensemble & Path-2 overrides while blocking unrelated CIV5_* vars
+    fake_env = {
+        "CIV5_FC_ENSEMBLE_WEIGHTS": "/tmp/ens.cvfc",
+        "CIV5_FC_ENSEMBLE_MODE": "prob",
+        "CIV5_FC_PATH2_TACTICS": "0",
+        "CIV5_FC_PATH2_WAR_PORTFOLIO": "off",
+        "CIV5_STOP_ON_SEAT0_DEAD": "1",
+        "CIV5_FC_WEIGHTS": "/tmp/should_not_leak.cvfc",
+    }
+    pt = aw.resolve_passthrough_civ5_env(fake_env)
+    assert pt == {
+        "CIV5_FC_ENSEMBLE_WEIGHTS": "/tmp/ens.cvfc",
+        "CIV5_FC_ENSEMBLE_MODE": "prob",
+        "CIV5_FC_PATH2_TACTICS": "0",
+        "CIV5_FC_PATH2_WAR_PORTFOLIO": "off",
+    }
+
+    # 2. Immortal difficulty is preserved (previously dropped from diffs_order -> Prince/King fallback)
+    jobs = aw.build_jobs_from_mix_spec(
+        hb.build_difficulty_mix("immortal"),
+        total_games=12,
+        group_k=4,
+        seed_start=2400001,
+        turns=330,
+        temp=0.20,
+    )
+    assert len(jobs) == 12
+    assert all(j["difficulty"] == "immortal" and j["opp_handicap"] == "HANDICAP_IMMORTAL" for j in jobs)
+
+    # 3. Fail-closed telemetry guard when ensemble was requested but stripped
+    with pytest.raises(RuntimeError, match="ensemble_weights_active"):
+        hb.validate_actor_telemetry(
+            {"cp_leak": 0, "games_attempted": 32, "games_completed": 32, "emperor_n": 32},
+            32,
+            difficulty="emperor",
+            expect_ensemble=True,
+        )
+    hb.validate_actor_telemetry(
+        {
+            "cp_leak": 0,
+            "games_attempted": 32,
+            "games_completed": 32,
+            "emperor_n": 32,
+            "ensemble_weights_active": True,
+        },
+        32,
+        difficulty="emperor",
+        expect_ensemble=True,
+    )
+
 
 
 
