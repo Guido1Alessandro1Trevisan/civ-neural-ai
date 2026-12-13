@@ -166,7 +166,7 @@ def resolve_es_param_groups(
     scope = str(param_scope or "head").strip().lower()
     if scope == "head":
         full, lora = ES_HEAD_NAMES, ()
-    elif scope == "bridge":
+    elif scope in ("bridge", "bridge_head"):
         full, lora = ES_BRIDGE_NAMES, ()
     elif scope == "trunk_lora":
         full, lora = ES_BRIDGE_NAMES, ES_TRUNK_LORA_NAMES
@@ -531,6 +531,309 @@ def lm_ma_es_update_state(
     }
 
 
+# ============================================================================
+# Guided Evolutionary Strategies (GES — Maheswaranathan et al., ICML 2019)
+# ============================================================================
+def parse_guided_delta_specs(raw: Any) -> List[Tuple[Path, Optional[Path]]]:
+    """Parse repeatable `--guided-delta-ckpt` specs (`target.cvfc` or `target.cvfc:base.cvfc`)."""
+    if not raw:
+        return []
+    if isinstance(raw, (str, Path)):
+        items = [str(raw)]
+    else:
+        items = [str(x) for x in raw]
+    specs: List[Tuple[Path, Optional[Path]]] = []
+    for item in items:
+        s = item.strip()
+        if not s:
+            continue
+        if ":" in s:
+            target_s, ref_s = s.split(":", 1)
+            t_p, r_p = target_s.strip(), ref_s.strip()
+            if not t_p or not r_p:
+                raise ValueError(f"invalid --guided-delta-ckpt spec {item!r}")
+            specs.append((Path(t_p), Path(r_p)))
+        else:
+            specs.append((Path(s), None))
+    return specs
+
+
+def resolve_ges_alpha(args: Any, *, has_guided: bool) -> float:
+    """Resolve and validate GES isotropic variance fraction `alpha in (0, 1]`.
+
+    Defaults to `0.5` (Maheswaranathan et al. ICML 2019 bias-variance sweet spot) when
+    guided deltas are supplied, and `1.0` (pure isotropic ES) otherwise.
+    """
+    raw = getattr(args, "ges_alpha", None)
+    alpha = (0.5 if has_guided else 1.0) if raw is None else float(raw)
+    if not math.isfinite(alpha) or alpha <= 0.0 or alpha > 1.0:
+        raise ValueError(f"--ges-alpha must be in (0, 1], got {alpha!r}")
+    return alpha
+
+
+def _load_guided_checkpoint_or_direction(path: Path) -> Tuple[str, Any]:
+    """Load a `.cvfc` checkpoint or `.pt`/`.pth` checkpoint/delta/gradient artifact."""
+    p = Path(path)
+    if p.suffix.lower() in (".pt", ".pth"):
+        obj = torch.load(str(p), map_location="cpu", weights_only=False)
+        if isinstance(obj, torch.Tensor):
+            return ("tensor", obj.detach().float())
+        if isinstance(obj, Mapping):
+            for key in ("delta", "grad", "direction"):
+                val = obj.get(key)
+                if isinstance(val, torch.Tensor):
+                    return ("tensor", val.detach().float())
+                if isinstance(val, Mapping):
+                    return ("delta_dict", {k: v.detach().float() for k, v in val.items() if isinstance(v, torch.Tensor)})
+            for key in ("state_dict", "model_state_dict"):
+                val = obj.get(key)
+                if isinstance(val, Mapping):
+                    return ("state_dict", {k: v.detach().float() for k, v in val.items() if isinstance(v, torch.Tensor)})
+            if all(isinstance(v, torch.Tensor) for v in obj.values()):
+                return ("state_dict", {k: v.detach().float() for k, v in obj.items()})
+        raise ValueError(f"unsupported .pt guided direction format in {p}")
+    mdl = load_cvfc_binary(str(p))
+    return ("state_dict", {k: v.detach().float() for k, v in mdl.state_dict().items()})
+
+
+def _whiten_scoped_delta(
+    delta_by_key: Mapping[str, torch.Tensor],
+    base_sd: Mapping[str, torch.Tensor],
+    scope_keys: Sequence[str],
+    *,
+    lora_set: Set[str],
+    trunk_sigma_mult: float = 0.35,
+    small_tensor_mult: float = 1.0,
+) -> torch.Tensor:
+    parts: List[torch.Tensor] = []
+    for n in scope_keys:
+        bt = base_sd[n]
+        scale = _param_scale_rms(
+            n, bt, lora_set=lora_set,
+            trunk_sigma_mult=trunk_sigma_mult, small_tensor_mult=small_tensor_mult,
+        )
+        dt = delta_by_key.get(n)
+        if dt is None:
+            parts.append(torch.zeros(int(bt.numel()), dtype=torch.float64))
+        else:
+            if tuple(dt.shape) != tuple(bt.shape):
+                raise ValueError(f"guided delta shape mismatch for {n!r}: {tuple(dt.shape)} != {tuple(bt.shape)}")
+            parts.append((dt.detach().to(dtype=torch.float64) / float(scale)).reshape(-1))
+    return torch.cat(parts) if parts else torch.zeros(0, dtype=torch.float64)
+
+
+def build_guided_subspace_basis(
+    base_sd: Mapping[str, torch.Tensor],
+    scope_keys: Sequence[str],
+    *,
+    delta_checkpoints: Optional[Sequence[Any]] = None,
+    direction_tensors: Optional[Sequence[Any]] = None,
+    lora_names: Sequence[str] = (),
+    trunk_sigma_mult: float = 0.35,
+    small_tensor_mult: float = 1.0,
+    orth_tol: float = 1e-6,
+) -> torch.Tensor:
+    """Build an orthonormal guiding subspace basis `U` of shape `(d, k)` over `scope_keys`.
+
+    Computes whitened parameter deltas `(target - ref) / _param_scale_rms(base)` from surrogate
+    gradient checkpoints (e.g. `pure_critic_awr_real.cvfc` vs `init.cvfc`) and/or explicit
+    `direction_tensors` (1D vectors of length `d` or per-key delta/gradient dicts), then
+    orthonormalizes via two-pass Modified Gram-Schmidt in float64 (dropping zero/collinear
+    directions cleanly) so `U.T @ U == I_k`. Compatible with `head`, `bridge`, `trunk_lora`.
+    """
+    keys = tuple(scope_keys)
+    for n in keys:
+        if n not in base_sd:
+            raise KeyError(f"GES scope parameter {n!r} missing from base_sd")
+    dim = sum(int(base_sd[n].numel()) for n in keys)
+    lora_set = set(lora_names)
+    candidates: List[torch.Tensor] = []
+
+    if delta_checkpoints:
+        for item in delta_checkpoints:
+            target_obj: Any
+            ref_obj: Any = None
+            if isinstance(item, (str, Path)):
+                s = str(item).strip()
+                if ":" in s:
+                    t_s, r_s = s.split(":", 1)
+                    target_obj, ref_obj = Path(t_s.strip()), Path(r_s.strip())
+                else:
+                    target_obj = Path(s)
+            elif isinstance(item, tuple) and len(item) == 2:
+                target_obj, ref_obj = item
+            elif isinstance(item, Mapping):
+                target_obj = item
+            else:
+                raise ValueError(f"unsupported delta_checkpoint entry: {item!r}")
+
+            if isinstance(target_obj, Mapping):
+                kind, payload = "state_dict", {k: v.detach().float() for k, v in target_obj.items() if isinstance(v, torch.Tensor)}
+            else:
+                kind, payload = _load_guided_checkpoint_or_direction(Path(target_obj))
+
+            if kind == "tensor":
+                v = payload.reshape(-1).to(dtype=torch.float64)
+                if int(v.numel()) != dim:
+                    raise ValueError(f"guided tensor dim mismatch: {int(v.numel())} != {dim}")
+                candidates.append(v)
+            elif kind == "delta_dict":
+                candidates.append(
+                    _whiten_scoped_delta(
+                        payload, base_sd, keys, lora_set=lora_set,
+                        trunk_sigma_mult=trunk_sigma_mult, small_tensor_mult=small_tensor_mult,
+                    )
+                )
+            else:
+                if ref_obj is None:
+                    ref_sd = base_sd
+                elif isinstance(ref_obj, Mapping):
+                    ref_sd = ref_obj
+                else:
+                    ref_kind, ref_payload = _load_guided_checkpoint_or_direction(Path(ref_obj))
+                    if ref_kind != "state_dict":
+                        raise ValueError(f"guided ref checkpoint must be a state_dict, got {ref_kind!r}")
+                    ref_sd = ref_payload
+                delta_map: Dict[str, torch.Tensor] = {}
+                for n in keys:
+                    if n not in payload or n not in ref_sd:
+                        raise KeyError(f"guided checkpoint missing scope parameter {n!r}")
+                    delta_map[n] = payload[n].detach().float() - ref_sd[n].detach().float()
+                candidates.append(
+                    _whiten_scoped_delta(
+                        delta_map, base_sd, keys, lora_set=lora_set,
+                        trunk_sigma_mult=trunk_sigma_mult, small_tensor_mult=small_tensor_mult,
+                    )
+                )
+
+    if direction_tensors:
+        for d_item in direction_tensors:
+            if isinstance(d_item, torch.Tensor):
+                v = d_item.detach().to(dtype=torch.float64).reshape(-1)
+                if int(v.numel()) != dim:
+                    raise ValueError(f"guided direction_tensor dim mismatch: {int(v.numel())} != {dim}")
+                candidates.append(v)
+            elif isinstance(d_item, Mapping):
+                candidates.append(
+                    _whiten_scoped_delta(
+                        d_item, base_sd, keys, lora_set=lora_set,
+                        trunk_sigma_mult=trunk_sigma_mult, small_tensor_mult=small_tensor_mult,
+                    )
+                )
+            else:
+                raise ValueError(f"unsupported direction_tensor entry: {type(d_item).__name__}")
+
+    # Two-pass Modified Gram-Schmidt in float64 for machine-precision orthonormality
+    basis_cols: List[torch.Tensor] = []
+    for raw_v in candidates:
+        v_norm = float(raw_v.norm().item())
+        if not math.isfinite(v_norm) or v_norm <= 1e-12:
+            continue
+        v = raw_v / v_norm
+        for _pass in range(2):
+            for u in basis_cols:
+                v = v - torch.dot(u, v) * u
+        rem_norm = float(v.norm().item())
+        if math.isfinite(rem_norm) and rem_norm > float(orth_tol):
+            basis_cols.append(v / rem_norm)
+
+    if not basis_cols:
+        return torch.zeros((dim, 0), dtype=torch.float32)
+    return torch.stack(basis_cols, dim=1).to(dtype=torch.float32)
+
+
+def sample_guided_es_perturbation(
+    base_state: Mapping[str, torch.Tensor],
+    scope_keys: Sequence[str],
+    guided_basis: Optional[torch.Tensor],
+    *,
+    alpha: float = 0.5,
+    seed: Optional[int] = None,
+    eps_iso: Optional[Mapping[str, torch.Tensor]] = None,
+    z_sub: Optional[torch.Tensor] = None,
+    lora_names: Sequence[str] = (),
+    lora_rank: int = 4,
+    generator: Optional[torch.Generator] = None,
+) -> Dict[str, torch.Tensor]:
+    """Sample exact variance-preserving Guided ES perturbation (Maheswaranathan et al., ICML 2019).
+
+    With orthonormal subspace basis `U` of shape `(d, k)` (`U.T @ U = I_k`) and `alpha in (0, 1]`:
+        `eps_ges = sqrt(alpha) * eps_iso + sqrt(1 - alpha) * (U @ z_sub) * sqrt(d / k)`
+    where `E[||eps_iso||^2] = d` and `z_sub ~ N(0, I_k)` are independent, yielding exact covariance
+    `Sigma = alpha * I_d + (1 - alpha) * (d / k) * U U^T` with `E[||eps_ges||^2] = d` (unit RMS).
+    Compatible with full-rank (`head`, `bridge`) and EGGROLL rank-r (`trunk_lora`) base noise.
+    """
+    alpha_f = float(alpha)
+    if not math.isfinite(alpha_f) or alpha_f <= 0.0 or alpha_f > 1.0:
+        raise ValueError(f"GES alpha must be in (0, 1], got {alpha!r}")
+    keys = tuple(scope_keys)
+    lora_set = set(lora_names)
+
+    g = generator
+    if eps_iso is None:
+        if g is None:
+            if seed is None:
+                raise ValueError("sample_guided_es_perturbation requires seed, generator, or eps_iso")
+            g = torch.Generator().manual_seed(int(seed))
+        eps_base: Dict[str, torch.Tensor] = {}
+        for name in keys:
+            if name not in base_state:
+                raise KeyError(f"ES parameter {name!r} missing from base_state")
+            if name in lora_set:
+                shape = tuple(base_state[name].shape)
+                if len(shape) != 2:
+                    raise ValueError(f"ES LoRA parameter {name!r} must be 2D, got {shape}")
+                out_dim, in_dim = shape
+                r = max(1, min(int(lora_rank), out_dim, in_dim))
+                B = torch.randn((out_dim, r), generator=g, dtype=torch.float32)
+                A = torch.randn((r, in_dim), generator=g, dtype=torch.float32)
+                eps_base[name] = (B @ A) / math.sqrt(float(r))
+            else:
+                eps_base[name] = torch.randn(base_state[name].shape, generator=g, dtype=torch.float32)
+    else:
+        eps_base = {name: eps_iso[name] for name in keys}
+
+    if guided_basis is None or int(guided_basis.numel()) == 0 or guided_basis.ndim != 2 or int(guided_basis.shape[1]) == 0 or alpha_f >= 1.0:
+        return {name: eps_base[name].clone() for name in keys}
+
+    dim = sum(int(base_state[n].numel()) for n in keys)
+    k = int(guided_basis.shape[1])
+    if int(guided_basis.shape[0]) != dim:
+        raise ValueError(f"guided_basis dim mismatch: {int(guided_basis.shape[0])} != {dim}")
+
+    if z_sub is None:
+        if g is None:
+            if seed is None:
+                raise ValueError("sample_guided_es_perturbation requires seed, generator, or z_sub")
+            g = torch.Generator().manual_seed(int(seed))
+        z_s = torch.randn((k,), generator=g, dtype=torch.float32)
+    else:
+        z_s = z_sub.detach().float().reshape(-1)
+        if int(z_s.numel()) != k:
+            raise ValueError(f"z_sub length mismatch: {int(z_s.numel())} != {k}")
+
+    iso_flat = _flatten_params(eps_base, param_names=keys)
+    sub_scale = math.sqrt(max(0.0, 1.0 - alpha_f)) * math.sqrt(float(dim) / float(k))
+    sub_vec = torch.mv(guided_basis.detach().float(), z_s)
+    mixed_flat = math.sqrt(alpha_f) * iso_flat + sub_scale * sub_vec
+    return _unflatten_params(mixed_flat, base_state, param_names=keys)
+
+
+def compute_subspace_overlap_cosine(
+    vec: torch.Tensor,
+    basis: Optional[torch.Tensor],
+) -> float:
+    """Return cosine similarity `||U^T v||_2 / ||v||_2 in [0, 1]` between `vec` and orthonormal `basis`."""
+    if basis is None or int(basis.numel()) == 0 or basis.ndim != 2 or int(basis.shape[1]) == 0:
+        return 0.0
+    v = vec.detach().float().reshape(-1)
+    v_norm = float(v.norm().item())
+    if not math.isfinite(v_norm) or v_norm <= 1e-12:
+        return 0.0
+    proj = torch.mv(basis.detach().float().T, v)
+    return float(min(1.0, max(0.0, float(proj.norm().item()) / v_norm)))
+
+
 def make_perturbation(
     base_state: Mapping[str, torch.Tensor],
     seed: int,
@@ -538,8 +841,10 @@ def make_perturbation(
     lm_state: Optional[Mapping[str, Any]] = None,
     lora_names: Sequence[str] = (),
     lora_rank: int = 4,
+    guided_basis: Optional[torch.Tensor] = None,
+    ges_alpha: float = 1.0,
 ) -> Dict[str, torch.Tensor]:
-    """Deterministically generate unit-RMS noise tensors (full-rank + optional EGGROLL rank-r LoRA)."""
+    """Deterministically generate unit-RMS noise tensors (full-rank + optional EGGROLL LoRA + optional GES)."""
     g = torch.Generator().manual_seed(int(seed))
     eps: Dict[str, torch.Tensor] = {}
     for name in param_names:
@@ -561,6 +866,16 @@ def make_perturbation(
         B = torch.randn((out_dim, r), generator=g, dtype=torch.float32)
         A = torch.randn((r, in_dim), generator=g, dtype=torch.float32)
         eps[name] = (B @ A) / math.sqrt(float(r))
+    if guided_basis is not None and guided_basis.ndim == 2 and int(guided_basis.shape[1]) > 0 and float(ges_alpha) < 1.0:
+        scope_keys = tuple(param_names) + tuple(lora_names)
+        eps = sample_guided_es_perturbation(
+            base_state,
+            scope_keys,
+            guided_basis,
+            alpha=float(ges_alpha),
+            eps_iso=eps,
+            generator=g,
+        )
     return eps
 
 
@@ -577,6 +892,8 @@ def export_perturbed_pair(
     lora_rank: int = 4,
     trunk_sigma_mult: float = 0.35,
     small_tensor_mult: float = 1.0,
+    guided_basis: Optional[torch.Tensor] = None,
+    ges_alpha: float = 1.0,
     base_sd: Optional[Mapping[str, torch.Tensor]] = None,
     model: Optional[Any] = None,
 ) -> Tuple[Path, Path]:
@@ -599,6 +916,8 @@ def export_perturbed_pair(
         lm_state=lm_state,
         lora_names=lora_names,
         lora_rank=lora_rank,
+        guided_basis=guided_basis,
+        ges_alpha=ges_alpha,
     )
     lora_set = set(lora_names)
 
@@ -993,6 +1312,8 @@ def build_es_update_checkpoints(
     lora_rank: int = 4,
     trunk_sigma_mult: float = 0.35,
     small_tensor_mult: float = 1.0,
+    guided_basis: Optional[torch.Tensor] = None,
+    ges_alpha: float = 1.0,
 ) -> Dict[str, Any]:
     """Construct `es_real.cvfc` and `es_perm.cvfc` with IDENTICAL per-tensor RMS step norm."""
     if len(pair_noise_seeds) != len(pair_deltas) or not pair_deltas:
@@ -1010,6 +1331,12 @@ def build_es_update_checkpoints(
     base_sd = {k: v.detach().clone() for k, v in m_base.state_dict().items()}
     all_active_names = list(param_names) + list(lora_names)
     lora_set = set(lora_names)
+    ges_active = (
+        guided_basis is not None
+        and guided_basis.ndim == 2
+        and int(guided_basis.shape[1]) > 0
+        and float(ges_alpha) < 1.0
+    )
 
     # Single-pass perturbation generation: build accum_real, accum_perm, and LM-MA-ES (z, d)
     # in one loop instead of regenerating 3x perturbations & loading base_ckpt 3x from disk.
@@ -1051,6 +1378,15 @@ def build_es_update_checkpoints(
                 B = torch.randn((out_dim, r), generator=g, dtype=torch.float32)
                 A = torch.randn((r, in_dim), generator=g, dtype=torch.float32)
                 eps[name] = (B @ A) / math.sqrt(float(r))
+            if ges_active:
+                eps = sample_guided_es_perturbation(
+                    base_sd,
+                    all_active_names,
+                    guided_basis,
+                    alpha=float(ges_alpha),
+                    eps_iso=eps,
+                    generator=g,
+                )
         else:
             if not need_eps:
                 continue
@@ -1061,6 +1397,8 @@ def build_es_update_checkpoints(
                 lm_state=None,
                 lora_names=lora_names,
                 lora_rank=lora_rank,
+                guided_basis=guided_basis,
+                ges_alpha=ges_alpha,
             )
         if abs(wr_f) >= 1e-12:
             for n in all_active_names:
@@ -1070,25 +1408,32 @@ def build_es_update_checkpoints(
                 accum_perm[n].add_(eps[n], alpha=wp_f)
 
     param_map = dict(m_base.named_parameters())
+    collect_white = guided_basis is not None and guided_basis.ndim == 2 and int(guided_basis.shape[1]) > 0
 
-    def _export_from_accum(accum: Mapping[str, torch.Tensor], out_path: Path) -> Dict[str, float]:
+    def _export_from_accum(accum: Mapping[str, torch.Tensor], out_path: Path) -> Tuple[Dict[str, float], Optional[torch.Tensor]]:
         step_norms: Dict[str, float] = {}
+        white_parts: List[torch.Tensor] = []
         try:
             with torch.no_grad():
                 for n, g_t in accum.items():
                     p = param_map[n]
                     g_rms = float(g_t.pow(2).mean().sqrt().item())
+                    param_rms = _param_scale_rms(
+                        n, base_sd[n], lora_set=lora_set,
+                        trunk_sigma_mult=trunk_sigma_mult, small_tensor_mult=small_tensor_mult,
+                    )
                     if g_rms > 1e-12:
-                        target_rms = float(step_scale) * _param_scale_rms(
-                            n, base_sd[n], lora_set=lora_set,
-                            trunk_sigma_mult=trunk_sigma_mult, small_tensor_mult=small_tensor_mult,
-                        )
+                        target_rms = float(step_scale) * param_rms
                         delta_t = g_t * (target_rms / g_rms)
                         p.copy_(base_sd[n] + delta_t.to(dtype=p.dtype))
                         step_norms[n] = float(delta_t.pow(2).mean().sqrt().item())
+                        if collect_white:
+                            white_parts.append((delta_t / float(param_rms)).reshape(-1))
                     else:
                         p.copy_(base_sd[n].to(dtype=p.dtype))
                         step_norms[n] = 0.0
+                        if collect_white:
+                            white_parts.append(torch.zeros(int(base_sd[n].numel()), dtype=torch.float32))
             out_path.parent.mkdir(parents=True, exist_ok=True)
             export_cvfc_binary(m_base, str(out_path))
         finally:
@@ -1096,10 +1441,11 @@ def build_es_update_checkpoints(
                 for n in accum:
                     p = param_map[n]
                     p.copy_(base_sd[n].to(dtype=p.dtype))
-        return step_norms
+        white_vec = torch.cat(white_parts) if (collect_white and white_parts) else None
+        return step_norms, white_vec
 
-    norms_real = _export_from_accum(accum_real, out_real)
-    norms_perm = _export_from_accum(accum_perm, out_perm)
+    norms_real, white_real = _export_from_accum(accum_real, out_real)
+    norms_perm, white_perm = _export_from_accum(accum_perm, out_perm)
     lm_meta: Dict[str, Any] = {}
     if lm_state is not None:
         next_state = lm_ma_es_update_state(lm_state, z_list, w_real, d_list=d_list)
@@ -1113,6 +1459,22 @@ def build_es_update_checkpoints(
             "lm_sigma_next": round(float(next_state["sigma"]), 6),
             "lm_p_sigma_ratio": next_state.get("last_p_sigma_ratio"),
         }
+    ges_meta: Dict[str, Any] = {}
+    if collect_white and guided_basis is not None:
+        raw_accum_vec = _flatten_params(accum_real, param_names=all_active_names)
+        ges_meta = {
+            "subspace_dim": int(guided_basis.shape[1]),
+            "ges_alpha": round(float(ges_alpha), 6),
+            "subspace_overlap_cosine": round(
+                compute_subspace_overlap_cosine(white_real, guided_basis) if white_real is not None else 0.0, 6
+            ),
+            "subspace_overlap_cosine_perm": round(
+                compute_subspace_overlap_cosine(white_perm, guided_basis) if white_perm is not None else 0.0, 6
+            ),
+            "grad_subspace_overlap_cosine": round(
+                compute_subspace_overlap_cosine(raw_accum_vec, guided_basis), 6
+            ),
+        }
     return {
         "n_pairs": len(pair_deltas),
         "delta_mean": round(float(np.mean(deltas)), 5),
@@ -1123,6 +1485,7 @@ def build_es_update_checkpoints(
         "step_rms_real_mean": round(float(np.mean(list(norms_real.values()))), 6),
         "step_rms_perm_mean": round(float(np.mean(list(norms_perm.values()))), 6),
         **lm_meta,
+        **ges_meta,
     }
 
 
@@ -1303,22 +1666,58 @@ def summarize_antithetic_pair(
     plus_cap_kept = 0
     minus_cap_kept = 0
     win_discordant = 0
+    by_diff_accum: Dict[str, Dict[str, Any]] = {}
     for s in common:
         rp = plus_by_seed[s]
         rm = minus_by_seed[s]
         fp = compute_es_fitness(rp, fitness_mode=fitness_mode)
         fm = compute_es_fitness(rm, fitness_mode=fitness_mode)
-        deltas.append(fp - fm)
+        d_f = fp - fm
+        deltas.append(d_f)
         wp = bool(rp.get("official_win"))
         wm = bool(rm.get("official_win"))
         plus_wins += int(wp)
         minus_wins += int(wm)
         if wp != wm:
             win_discordant += 1
-        plus_cap_kept += int(not rp.get("cap_lost"))
-        minus_cap_kept += int(not rm.get("cap_lost"))
+        ck_p = int(not rp.get("cap_lost"))
+        ck_m = int(not rm.get("cap_lost"))
+        plus_cap_kept += ck_p
+        minus_cap_kept += ck_m
+        diff_raw = str(rp.get("difficulty") or rm.get("difficulty") or "").strip().lower()
+        if diff_raw:
+            bucket = by_diff_accum.setdefault(diff_raw, {
+                "deltas": [],
+                "plus_wins": 0,
+                "minus_wins": 0,
+                "win_discordant": 0,
+                "plus_cap_kept": 0,
+                "minus_cap_kept": 0,
+            })
+            bucket["deltas"].append(d_f)
+            bucket["plus_wins"] += int(wp)
+            bucket["minus_wins"] += int(wm)
+            if wp != wm:
+                bucket["win_discordant"] += 1
+            bucket["plus_cap_kept"] += ck_p
+            bucket["minus_cap_kept"] += ck_m
 
-    return {
+    by_difficulty: Dict[str, Dict[str, Any]] = {}
+    for diff_key in fc_eval.sort_difficulties_lpt(list(by_diff_accum.keys())):
+        b = by_diff_accum[diff_key]
+        ds = b["deltas"]
+        by_difficulty[diff_key] = {
+            "n_paired": len(ds),
+            "delta_fitness_mean": float(np.mean(ds)) if ds else 0.0,
+            "delta_fitness_std": float(np.std(ds)) if ds else 0.0,
+            "plus_wins": int(b["plus_wins"]),
+            "minus_wins": int(b["minus_wins"]),
+            "win_discordant": int(b["win_discordant"]),
+            "plus_cap_kept": int(b["plus_cap_kept"]),
+            "minus_cap_kept": int(b["minus_cap_kept"]),
+        }
+
+    out: Dict[str, Any] = {
         "n_paired": len(common),
         "bad_rows": bad_rows,
         "cp_leaks": cp_leaks,
@@ -1330,9 +1729,308 @@ def summarize_antithetic_pair(
         "plus_cap_kept": plus_cap_kept,
         "minus_cap_kept": minus_cap_kept,
     }
+    if by_difficulty:
+        out["by_difficulty"] = by_difficulty
+    return out
 
 
 ES_DIFFICULTIES = ("king", "emperor", "immortal", "deity")
+
+SEALED_DEITY_SEED_RANGE: Tuple[int, int] = (900001, 900036)
+PROMOTION_PANEL_SEED_RANGE: Tuple[int, int] = (970001, 970072)
+PROTECTED_SEED_RANGES: Tuple[Tuple[str, int, int], ...] = (
+    ("sealed_deity", 900001, 900036),
+    ("promotion_panel", 970001, 970072),
+)
+
+
+def validate_es_training_seeds(seeds: Iterable[int]) -> None:
+    """Hard guard rejecting any overlap with sealed Deity (900001..900036) or promotion panel (970001..970072)."""
+    for s in seeds:
+        si = int(s)
+        for label, lo, hi in PROTECTED_SEED_RANGES:
+            if lo <= si <= hi:
+                raise ValueError(
+                    f"REFUSING to use protected {label} seed {si} ({lo}..{hi}) in ES training!"
+                )
+
+
+def validate_es_generation_seed_plan(args: argparse.Namespace) -> None:
+    """Verify every pair's planned seed range is strictly disjoint from all protected evaluation panels."""
+    n_pairs = int(args.n_pairs)
+    seeds_per_pair = int(args.seeds_per_pair)
+    for k in range(n_pairs):
+        start = pair_seed_start(args, k)
+        end = start + seeds_per_pair - 1
+        for label, lo, hi in PROTECTED_SEED_RANGES:
+            if not (end < lo or start > hi):
+                bad = max(start, lo)
+                raise ValueError(
+                    f"REFUSING to use protected {label} seed {bad} ({lo}..{hi}) in ES training (pair {k}: {start}..{end})!"
+                )
+
+
+def parse_difficulty_mix(spec: Optional[str]) -> List[Tuple[str, float]]:
+    """Parse & validate `--difficulty-mix` (e.g. 'emperor:0.50,immortal:0.35,deity:0.15').
+
+    Returns normalized `(difficulty, weight)` pairs in deterministic LPT order (hardest first:
+    `deity -> immortal -> emperor -> king`) summing to `1.0`. Empty string returns `[]`.
+    """
+    raw = str(spec or "").strip()
+    if not raw:
+        return []
+    weights: Dict[str, float] = {}
+    for token in raw.split(","):
+        part = token.strip()
+        if not part:
+            continue
+        if ":" not in part:
+            raise ValueError(f"invalid --difficulty-mix entry {part!r}; expected 'difficulty:weight'")
+        diff_s, w_s = part.split(":", 1)
+        try:
+            canon = fc_eval.normalize_difficulty(diff_s.strip())
+        except ValueError as exc:
+            raise ValueError(f"unsupported difficulty {diff_s.strip()!r} in --difficulty-mix") from exc
+        if canon not in ES_DIFFICULTIES:
+            raise ValueError(
+                f"--difficulty-mix difficulty must be one of {ES_DIFFICULTIES}, got {canon!r}"
+            )
+        if canon in weights:
+            raise ValueError(f"duplicate difficulty {canon!r} in --difficulty-mix")
+        try:
+            w = float(w_s.strip())
+        except ValueError as exc:
+            raise ValueError(f"invalid weight {w_s.strip()!r} for {canon!r} in --difficulty-mix") from exc
+        if not math.isfinite(w) or w <= 0.0:
+            raise ValueError(f"--difficulty-mix weight for {canon!r} must be > 0, got {w!r}")
+        weights[canon] = w
+    if not weights:
+        return []
+    total = sum(weights.values())
+    ordered = fc_eval.sort_difficulties_lpt(list(weights.keys()))
+    return [(d, float(weights[d]) / total) for d in ordered]
+
+
+def allocate_difficulty_counts(
+    n_seeds: int,
+    difficulty_mix: Sequence[Tuple[str, float]],
+) -> List[Tuple[str, int]]:
+    """Allocate integer per-difficulty seed counts summing to `n_seeds` (Hamilton largest-remainder)."""
+    n = int(n_seeds)
+    if n <= 0:
+        raise ValueError(f"n_seeds must be > 0, got {n}")
+    if not difficulty_mix:
+        raise ValueError("difficulty_mix must be non-empty")
+    if n < len(difficulty_mix):
+        raise ValueError(
+            f"seeds_per_pair ({n}) must be >= number of difficulties in --difficulty-mix ({len(difficulty_mix)})"
+        )
+    raw = [(d, float(w) * n) for d, w in difficulty_mix]
+    counts: Dict[str, int] = {d: max(1, int(math.floor(x))) for d, x in raw}
+    delta = n - sum(counts.values())
+    if delta > 0:
+        order = sorted(raw, key=lambda item: (item[1] - counts[item[0]], item[1]), reverse=True)
+        for d, _x in order[:delta]:
+            counts[d] += 1
+    elif delta < 0:
+        while delta < 0:
+            cands = [(d, x - counts[d]) for d, x in raw if counts[d] > 1]
+            cands.sort(key=lambda item: item[1])
+            counts[cands[0][0]] -= 1
+            delta += 1
+    return [(d, int(counts[d])) for d, _w in difficulty_mix]
+
+
+def assign_pair_seed_difficulties(
+    seed_start: int,
+    seeds_per_pair: int,
+    difficulty_mix: Sequence[Tuple[str, float]],
+) -> Tuple[Dict[int, str], List[Tuple[str, int, int]]]:
+    """Deterministically assign per-seed difficulties as LPT-ordered contiguous segments.
+
+    Because `fc_eval.assign_map_for_seed` cycles `maps[(seed - global_seed_start) % len(maps)]`,
+    each contiguous segment `(diff, seg_start, seg_n)` is automatically balanced across all maps
+    to within at most 1 opening (exact when `seg_n % len(maps) == 0`) and maps 1-to-1 onto
+    standard `fc_eval.py --difficulties <diff> --seed-start <seg_start> --n-seeds <seg_n>` calls.
+    Rejects any overlap with sealed Deity (900001..900036) or promotion panel (970001..970072).
+    """
+    s0 = int(seed_start)
+    n = int(seeds_per_pair)
+    validate_es_training_seeds(range(s0, s0 + n))
+    counts = allocate_difficulty_counts(n, difficulty_mix)
+    segments: List[Tuple[str, int, int]] = []
+    seed_to_diff: Dict[int, str] = {}
+    cur = s0
+    for diff, cnt in counts:
+        segments.append((diff, cur, cnt))
+        for s in range(cur, cur + cnt):
+            seed_to_diff[s] = diff
+        cur += cnt
+    return seed_to_diff, segments
+
+
+def slice_difficulty_segments(
+    segments: Sequence[Tuple[str, int, int]],
+    chunk_start: int,
+    chunk_n: int,
+) -> List[Tuple[str, int, int]]:
+    """Intersect pair-level `(diff, seg_start, seg_n)` segments with a sub-pair chunk `[chunk_start, chunk_start + chunk_n)`."""
+    c_lo = int(chunk_start)
+    c_hi = c_lo + int(chunk_n)
+    out: List[Tuple[str, int, int]] = []
+    for diff, seg_s, seg_n in segments:
+        lo = max(c_lo, int(seg_s))
+        hi = min(c_hi, int(seg_s) + int(seg_n))
+        if hi > lo:
+            out.append((diff, lo, hi - lo))
+    return out
+
+
+def allocate_segment_workers(
+    total_workers: int,
+    segments: Sequence[Tuple[str, int, int]],
+) -> List[int]:
+    """Allocate per-segment `--workers` budgets summing to `<= total_workers` (LPT priority, zero oversubscription)."""
+    if not segments:
+        return []
+    n_segs = len(segments)
+    cap = max(1, int(total_workers))
+    if n_segs == 1:
+        return [cap]
+    demands = [max(1, 2 * int(seg_n)) for _d, _s, seg_n in segments]
+    if sum(demands) <= cap:
+        return demands
+    if cap <= n_segs:
+        return [1] * n_segs
+    alloc = [1] * n_segs
+    remaining = cap - n_segs
+    tot_demand = sum(demands)
+    for i, dem in enumerate(demands):
+        extra = min(dem - 1, int(math.floor(remaining * (dem / float(tot_demand)))))
+        alloc[i] += extra
+    remaining = cap - sum(alloc)
+    for i, dem in enumerate(demands):
+        if remaining <= 0:
+            break
+        room = dem - alloc[i]
+        if room > 0:
+            add = min(room, remaining)
+            alloc[i] += add
+            remaining -= add
+    return alloc
+
+
+def compute_stratified_es_deltas(
+    pair_summaries: Sequence[Mapping[str, Any]],
+    difficulty_mix: Sequence[Tuple[str, float]],
+    *,
+    clip_z: float = 3.0,
+) -> Tuple[List[float], Dict[str, Any]]:
+    """Compute within-difficulty RMS-standardized antithetic pair fitness deltas.
+
+    Standardizing each difficulty stratum by its own cross-pair RMS `sqrt(mean(delta_{k,d}^2))`
+    preserves exact antithetic sign-flip invariance (zero-centered without sample-mean bias)
+    while preventing high-variance Emperor win flips from swamping dense Dev-Deity tempo signal.
+    """
+    n_pairs = len(pair_summaries)
+    if n_pairs == 0:
+        return [], {}
+    if not difficulty_mix:
+        return [float(p.get("delta_fitness_mean") or 0.0) for p in pair_summaries], {}
+
+    weight_map = {d: float(w) for d, w in difficulty_mix}
+    per_diff_vals: Dict[str, List[float]] = {}
+    per_diff_rms: Dict[str, float] = {}
+    active_weight_sum = 0.0
+
+    for diff, _w in difficulty_mix:
+        vals: List[float] = []
+        present = 0
+        for p in pair_summaries:
+            bd = p.get("by_difficulty")
+            if isinstance(bd, Mapping) and diff in bd:
+                vals.append(float(bd[diff].get("delta_fitness_mean") or 0.0))
+                present += 1
+            else:
+                vals.append(0.0)
+        arr = np.asarray(vals, dtype=np.float64)
+        rms = float(np.sqrt(np.mean(arr * arr))) if present > 0 else 0.0
+        per_diff_vals[diff] = vals
+        per_diff_rms[diff] = rms
+        if rms > 1e-12:
+            active_weight_sum += weight_map[diff]
+
+    combined = np.zeros(n_pairs, dtype=np.float64)
+    strata_meta: Dict[str, Any] = {}
+    for diff, cfg_w in difficulty_mix:
+        rms = per_diff_rms[diff]
+        eff_w = (cfg_w / active_weight_sum) if (rms > 1e-12 and active_weight_sum > 1e-12) else 0.0
+        if eff_w > 0.0:
+            arr = np.asarray(per_diff_vals[diff], dtype=np.float64)
+            z = np.clip(arr / rms, -float(clip_z), float(clip_z))
+            combined += eff_w * z
+        strata_meta[diff] = {
+            "configured_weight": round(float(cfg_w), 6),
+            "effective_weight": round(float(eff_w), 6),
+            "delta_rms": round(float(rms), 6),
+        }
+
+    return [float(x) for x in combined.tolist()], strata_meta
+
+
+def summarize_es_by_difficulty(
+    pair_summaries: Sequence[Mapping[str, Any]],
+    *,
+    difficulty_mix: Sequence[Tuple[str, float]] = (),
+    default_difficulty: Optional[str] = None,
+) -> Dict[str, Dict[str, Any]]:
+    """Aggregate generation-level population metrics broken down by difficulty stratum."""
+    mix_weights = {d: float(w) for d, w in difficulty_mix}
+    buckets: Dict[str, Dict[str, Any]] = {}
+    for p in pair_summaries:
+        bd = p.get("by_difficulty")
+        if isinstance(bd, Mapping) and bd:
+            items = bd.items()
+        elif default_difficulty:
+            items = [(default_difficulty, p)]
+        else:
+            continue
+        for diff, st in items:
+            d = str(diff).strip().lower()
+            b = buckets.setdefault(d, {
+                "n_paired_openings": 0,
+                "wins": 0,
+                "cap_kept": 0,
+                "total_win_discordant": 0,
+                "pair_deltas": [],
+            })
+            b["n_paired_openings"] += int(st.get("n_paired") or 0)
+            b["wins"] += int(st.get("plus_wins") or 0) + int(st.get("minus_wins") or 0)
+            b["cap_kept"] += int(st.get("plus_cap_kept") or 0) + int(st.get("minus_cap_kept") or 0)
+            b["total_win_discordant"] += int(st.get("win_discordant") or 0)
+            b["pair_deltas"].append(float(st.get("delta_fitness_mean") or 0.0))
+
+    out: Dict[str, Dict[str, Any]] = {}
+    for d in fc_eval.sort_difficulties_lpt(list(buckets.keys())):
+        b = buckets[d]
+        n_open = int(b["n_paired_openings"])
+        n_games = 2 * n_open
+        deltas = np.asarray(b["pair_deltas"], dtype=np.float64)
+        rms = float(np.sqrt(np.mean(deltas * deltas))) if deltas.size else 0.0
+        out[d] = {
+            "n_paired_openings": n_open,
+            "n_paired_games": n_games,
+            "wins": int(b["wins"]),
+            "pop_wr_pct": round(100.0 * b["wins"] / max(1, n_games), 3),
+            "cap_kept": int(b["cap_kept"]),
+            "pop_cap_kept_pct": round(100.0 * b["cap_kept"] / max(1, n_games), 3),
+            "total_win_discordant": int(b["total_win_discordant"]),
+            "win_discordant_rate": round(b["total_win_discordant"] / max(1, n_open), 5),
+            "mean_abs_delta_fitness": round(float(np.mean(np.abs(deltas))) if deltas.size else 0.0, 5),
+            "delta_rms": round(rms, 5),
+            "mix_weight": round(mix_weights.get(d, 1.0 if not mix_weights else 0.0), 6),
+        }
+    return out
 
 
 def drop_crashed_seed_pairs(
@@ -1421,7 +2119,35 @@ def effective_es_game_timeout(args: argparse.Namespace) -> int:
     raw = int(getattr(args, "game_timeout", 0) or 0)
     if raw > 0:
         return raw
+    mix = parse_difficulty_mix(getattr(args, "difficulty_mix", ""))
+    if mix:
+        return 1500 if any(d in ("immortal", "deity") for d, _w in mix) else 900
     return 1500 if es_difficulty(args) in ("immortal", "deity") else 900
+
+
+def _effective_segment_timeout(args: argparse.Namespace, difficulty: str) -> int:
+    raw = int(getattr(args, "game_timeout", 0) or 0)
+    if raw > 0:
+        return raw
+    return 1500 if str(difficulty).strip().lower() in ("immortal", "deity") else 900
+
+
+def build_pair_eval_segments(
+    args: argparse.Namespace,
+    *,
+    chunk_seed_start: int,
+    chunk_n_seeds: int,
+    global_seed_start: int,
+) -> List[Tuple[str, int, int]]:
+    """Resolve `(difficulty, seg_seed_start, seg_n_seeds)` segments for a pair or sub-pair chunk."""
+    mix = parse_difficulty_mix(getattr(args, "difficulty_mix", ""))
+    if not mix:
+        validate_es_training_seeds(range(int(chunk_seed_start), int(chunk_seed_start) + int(chunk_n_seeds)))
+        return [(es_difficulty(args), int(chunk_seed_start), int(chunk_n_seeds))]
+    _seed_map, pair_segs = assign_pair_seed_difficulties(
+        int(global_seed_start), int(args.seeds_per_pair), mix,
+    )
+    return slice_difficulty_segments(pair_segs, int(chunk_seed_start), int(chunk_n_seeds))
 
 
 def resolve_es_pair_chunks(args: argparse.Namespace) -> int:
@@ -1513,31 +2239,121 @@ def _run_pair_on_vm(
     if env_prefix:
         py_entry = f"{env_prefix} {py_entry}"
 
-    cmd_parts = [
-        py_entry,
-        "--mode fishtest",
-        f"--binary {eff_binary}",
-        f"--db-path {args.db_path}",
-        f"--lua-root {args.lua_root}",
-        f"--checkpoint {rr}/weights/{plus_ckpt.name}",
-        f"--champion {rr}/weights/{minus_ckpt.name}",
-        f"--tag {args.tag}_p{pair_idx:02d}{suffix}",
-        f"--difficulties {es_difficulty(args)}",
-        f"--maps {args.maps}",
-        f"--seed-start {s_start}",
-        f"--global-seed-start {g_start}",
-        f"--n-seeds {n_seeds}",
-        f"--turns {args.turns}",
-        f"--timeout {game_timeout}",
-        "--temp 0.0",
-        "--feat-schema 2",
-        f"--workers {eff_workers}",
-        '--work-dir "$FC_WORK_DIR"',
-        f"--out-dir {remote_out}",
-        "--no-record-fct1",
-        "--skip-h2h",
-        "--shard-only",
-    ]
+    mix = parse_difficulty_mix(getattr(args, "difficulty_mix", ""))
+    if not mix:
+        cmd_parts = [
+            py_entry,
+            "--mode fishtest",
+            f"--binary {eff_binary}",
+            f"--db-path {args.db_path}",
+            f"--lua-root {args.lua_root}",
+            f"--checkpoint {rr}/weights/{plus_ckpt.name}",
+            f"--champion {rr}/weights/{minus_ckpt.name}",
+            f"--tag {args.tag}_p{pair_idx:02d}{suffix}",
+            f"--difficulties {es_difficulty(args)}",
+            f"--maps {args.maps}",
+            f"--seed-start {s_start}",
+            f"--global-seed-start {g_start}",
+            f"--n-seeds {n_seeds}",
+            f"--turns {args.turns}",
+            f"--timeout {game_timeout}",
+            "--temp 0.0",
+            "--feat-schema 2",
+            f"--workers {eff_workers}",
+            '--work-dir "$FC_WORK_DIR"',
+            f"--out-dir {remote_out}",
+            "--no-record-fct1",
+            "--skip-h2h",
+            "--shard-only",
+        ]
+        eval_body = " ".join(cmd_parts)
+    else:
+        segments = build_pair_eval_segments(
+            args, chunk_seed_start=s_start, chunk_n_seeds=n_seeds, global_seed_start=g_start,
+        )
+        if len(segments) == 1:
+            seg_diff, seg_start, seg_n = segments[0]
+            seg_timeout = _effective_segment_timeout(args, seg_diff)
+            cmd_parts = [
+                py_entry,
+                "--mode fishtest",
+                f"--binary {eff_binary}",
+                f"--db-path {args.db_path}",
+                f"--lua-root {args.lua_root}",
+                f"--checkpoint {rr}/weights/{plus_ckpt.name}",
+                f"--champion {rr}/weights/{minus_ckpt.name}",
+                f"--tag {args.tag}_p{pair_idx:02d}{suffix}",
+                f"--difficulties {seg_diff}",
+                f"--maps {args.maps}",
+                f"--seed-start {seg_start}",
+                f"--global-seed-start {g_start}",
+                f"--n-seeds {seg_n}",
+                f"--turns {args.turns}",
+                f"--timeout {seg_timeout}",
+                "--temp 0.0",
+                "--feat-schema 2",
+                f"--workers {eff_workers}",
+                '--work-dir "$FC_WORK_DIR"',
+                f"--out-dir {remote_out}",
+                "--no-record-fct1",
+                "--skip-h2h",
+                "--shard-only",
+            ]
+            eval_body = " ".join(cmd_parts)
+        else:
+            run_parallel = eff_workers >= len(segments)
+            seg_workers_list = (
+                allocate_segment_workers(eff_workers, segments)
+                if run_parallel
+                else [eff_workers] * len(segments)
+            )
+            seg_cmds: List[str] = []
+            seg_outs: List[str] = []
+            for seg_i, ((seg_diff, seg_start, seg_n), seg_w) in enumerate(zip(segments, seg_workers_list)):
+                seg_out = f"{remote_out}_seg{seg_i}"
+                seg_outs.append(f"{seg_out}/eval_games.jsonl")
+                seg_timeout = _effective_segment_timeout(args, seg_diff)
+                sc = " ".join([
+                    py_entry,
+                    "--mode fishtest",
+                    f"--binary {eff_binary}",
+                    f"--db-path {args.db_path}",
+                    f"--lua-root {args.lua_root}",
+                    f"--checkpoint {rr}/weights/{plus_ckpt.name}",
+                    f"--champion {rr}/weights/{minus_ckpt.name}",
+                    f"--tag {args.tag}_p{pair_idx:02d}{suffix}_d{seg_i}_{seg_diff}",
+                    f"--difficulties {seg_diff}",
+                    f"--maps {args.maps}",
+                    f"--seed-start {seg_start}",
+                    f"--global-seed-start {g_start}",
+                    f"--n-seeds {seg_n}",
+                    f"--turns {args.turns}",
+                    f"--timeout {seg_timeout}",
+                    "--temp 0.0",
+                    "--feat-schema 2",
+                    f"--workers {seg_w}",
+                    f'--work-dir "$FC_WORK_DIR/seg_{seg_i}"',
+                    f"--out-dir {seg_out}",
+                    "--no-record-fct1",
+                    "--skip-h2h",
+                    "--shard-only",
+                ])
+                seg_cmds.append(f"mkdir -p {seg_out} && {sc}")
+            if run_parallel:
+                launch_parts = [f'( {c} ) & pids="$pids $!"' for c in seg_cmds]
+                eval_body = (
+                    '{ pids=""; '
+                    + "; ".join(launch_parts)
+                    + '; fail=0; for p in $pids; do wait "$p" || fail=1; done; '
+                    + f'test "$fail" -eq 0 && cat {" ".join(seg_outs)} > {remote_out}/eval_games.jsonl; }}'
+                )
+            else:
+                eval_body = (
+                    "{ "
+                    + " && ".join(seg_cmds)
+                    + f" && cat {' '.join(seg_outs)} > {remote_out}/eval_games.jsonl; }}"
+                )
+
     remote_cmd = (
         f"set -euo pipefail && unset CIV5_STOP_ON_SEAT0_DEAD && mkdir -p {remote_out} && "
         f'FC_WORK_DIR={remote_work_fallback}; '
@@ -1547,7 +2363,7 @@ def _run_pair_on_vm(
         + " && ".join(
             f'test "$(sha256sum {shlex.quote(rr + "/weights/" + ck.name)} | cut -d " " -f1)" = {_sha256_file_cached(ck)}'
             for ck in (plus_ckpt, minus_ckpt)
-        ) + " && " + " ".join(cmd_parts)
+        ) + " && " + eval_body
     )
 
     t0 = time.time()
@@ -1577,6 +2393,14 @@ def _run_pair_on_vm(
 
 def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
     fc_eval_fleet.assert_no_stop_on_seat0_dead()
+    validate_es_generation_seed_plan(args)
+    difficulty_mix = parse_difficulty_mix(getattr(args, "difficulty_mix", ""))
+    if difficulty_mix:
+        # Validate seeds_per_pair >= len(difficulty_mix) before claiming VMs or exporting checkpoints.
+        allocate_difficulty_counts(int(args.seeds_per_pair), difficulty_mix)
+    guided_specs = parse_guided_delta_specs(getattr(args, "guided_delta_ckpt", None))
+    eff_ges_alpha = resolve_ges_alpha(args, has_guided=bool(guided_specs))
+
     base_ckpt = Path(args.base_checkpoint).resolve()
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1594,6 +2418,7 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
         base_ckpt.is_file()
         and (
             param_scope != "head"
+            or bool(guided_specs)
             or (algo == "lm-ma-es" and not str(getattr(args, "lm_state_in", "") or "").strip())
             or can_reuse_model
         )
@@ -1612,6 +2437,24 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
     fitness_mode = str(getattr(args, "fitness_mode", "v1") or "v1").strip().lower()
     if fitness_mode not in ES_FITNESS_MODES:
         raise ValueError(f"unsupported ES fitness_mode: {fitness_mode!r}")
+
+    guided_basis: Optional[torch.Tensor] = None
+    if guided_specs:
+        if shared_base_sd is None:
+            _m_g = load_cvfc_binary(str(base_ckpt))
+            shared_base_sd = {k: v.detach().clone() for k, v in _m_g.state_dict().items()}
+            del _m_g
+        scope_keys = tuple(param_names) + tuple(lora_names)
+        guided_basis = build_guided_subspace_basis(
+            shared_base_sd,
+            scope_keys,
+            delta_checkpoints=guided_specs,
+            lora_names=lora_names,
+            trunk_sigma_mult=trunk_sigma_mult,
+            small_tensor_mult=small_tensor_mult,
+        )
+        if int(guided_basis.shape[1]) == 0:
+            raise ValueError("--guided-delta-ckpt produced a zero-rank subspace (all deltas were zero)")
 
     lm_state: Optional[Dict[str, Any]] = None
     lm_state_out: Optional[Path] = None
@@ -1652,10 +2495,12 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
     else:
         eff_sigma = float(args.sigma)
 
+    ges_dim = int(guided_basis.shape[1]) if guided_basis is not None else 0
+    mix_desc = ",".join(f"{d}:{w:.2f}" for d, w in difficulty_mix) if difficulty_mix else es_difficulty(args)
     print(
         f"[{algo}] Exporting {n_pairs} antithetic pairs (scope={param_scope}, lora_rank={lora_rank if lora_names else 0}, "
-        f"fitness={fitness_mode}, sigma={eff_sigma}, noise_seed_base={args.noise_seed_base}, "
-        f"lm_active={lm_state['n_active'] if lm_state else 0}) from {base_ckpt}...",
+        f"fitness={fitness_mode}, diff={mix_desc}, sigma={eff_sigma}, noise_seed_base={args.noise_seed_base}, "
+        f"lm_active={lm_state['n_active'] if lm_state else 0}, ges_k={ges_dim}, ges_alpha={eff_ges_alpha}) from {base_ckpt}...",
         flush=True,
     )
     replay = getattr(args, "aggregate_only", False)
@@ -1667,6 +2512,8 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
                       stride=int(getattr(args, "pair_seed_stride", 0)), size=args.seeds_per_pair,
                       maps=getattr(args, "maps", None), turns=getattr(args, "turns", None),
                       step_scale=float(args.step_scale), pairs=[])
+    if difficulty_mix:
+        provenance["difficulty_mix"] = [[d, round(float(w), 6)] for d, w in difficulty_mix]
     if param_scope != "head":
         provenance["param_scope"] = param_scope
         if lora_names:
@@ -1676,6 +2523,15 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
         provenance["fitness_mode"] = fitness_mode
     if small_tensor_mult != 1.0:
         provenance["small_tensor_mult"] = small_tensor_mult
+    if guided_basis is not None and ges_dim > 0:
+        provenance["ges"] = {
+            "alpha": round(float(eff_ges_alpha), 6),
+            "subspace_dim": ges_dim,
+            "delta_ckpts": [
+                [fc_eval.sha256_file(t_p), fc_eval.sha256_file(r_p) if r_p is not None else None]
+                for t_p, r_p in guided_specs
+            ],
+        }
     if lm_state is not None:
         provenance["lm"] = dict(memory=getattr(args, "lm_memory", 10),
                                 state=fc_eval.sha256_file(Path(lm_in)) if lm_in else None,
@@ -1705,6 +2561,11 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
 
         def _export_one(k: int) -> Tuple[int, int, Path, Path, List[str]]:
             nseed = int(args.noise_seed_base) + k
+            ges_kw: Dict[str, Any] = (
+                {"guided_basis": guided_basis, "ges_alpha": eff_ges_alpha}
+                if (guided_basis is not None and ges_dim > 0)
+                else {}
+            )
             if can_reuse_model:
                 mdl = getattr(tl, "model", None)
                 if mdl is None:
@@ -1716,6 +2577,7 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
                     lora_names=lora_names, lora_rank=lora_rank, trunk_sigma_mult=trunk_sigma_mult,
                     small_tensor_mult=small_tensor_mult,
                     base_sd=shared_base_sd, model=mdl,
+                    **ges_kw,
                 )
             else:
                 p_plus, p_minus = export_perturbed_pair(
@@ -1723,6 +2585,7 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
                     param_names=param_names, lm_state=lm_state,
                     lora_names=lora_names, lora_rank=lora_rank, trunk_sigma_mult=trunk_sigma_mult,
                     small_tensor_mult=small_tensor_mult,
+                    **ges_kw,
                 )
             hashes = [_sha256_file_cached(p_plus), _sha256_file_cached(p_minus)]
             return (k, nseed, p_plus, p_minus, hashes)
@@ -1974,11 +2837,31 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
             rows, range(start, start + args.seeds_per_pair), int(getattr(args, "max_invalid_seeds_per_pair", 0)))
         if crashed:
             print(f"[crn-es] pair {k}: dropped crashed openings {crashed} from both directions", flush=True)
-        fc_eval.validate_matched_panel(
-            {a: [r for r in rows if r.get("arm") == a] for a in ("challenger", "champion")},
-            seeds=kept_seeds, difficulty=es_difficulty(args),
-            engine_hash=engine_hash,
-        )
+        if difficulty_mix:
+            seed_to_diff, _segs = assign_pair_seed_difficulties(start, int(args.seeds_per_pair), difficulty_mix)
+            for r in rows:
+                exp_diff = seed_to_diff.get(int(r.get("seed", -1)))
+                if r.get("difficulty") != exp_diff:
+                    raise ValueError(
+                        f"pair {k} CRN difficulty mismatch for seed {r.get('seed')}: "
+                        f"got {r.get('difficulty')!r}, expected {exp_diff!r}"
+                    )
+            for diff, _w in difficulty_mix:
+                d_seeds = [s for s in kept_seeds if seed_to_diff.get(s) == diff]
+                if not d_seeds:
+                    continue
+                d_rows = [r for r in rows if r.get("difficulty") == diff]
+                fc_eval.validate_matched_panel(
+                    {a: [r for r in d_rows if r.get("arm") == a] for a in ("challenger", "champion")},
+                    seeds=d_seeds, difficulty=diff,
+                    engine_hash=engine_hash,
+                )
+        else:
+            fc_eval.validate_matched_panel(
+                {a: [r for r in rows if r.get("arm") == a] for a in ("challenger", "champion")},
+                seeds=kept_seeds, difficulty=es_difficulty(args),
+                engine_hash=engine_hash,
+            )
         st = summarize_antithetic_pair(rows, fitness_mode=fitness_mode)
         if st["bad_rows"] or st["n_paired"] != len(kept_seeds):
             raise RuntimeError(f"invalid antithetic pair {k}")
@@ -1997,8 +2880,21 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
     if len(valid_seeds) != n_pairs or len(valid_seeds) < 4:
         raise RuntimeError(f"Too few valid antithetic pairs ({len(valid_seeds)}/{n_pairs}) to form ES step")
 
+    strat_meta: Dict[str, Any] = {}
+    if difficulty_mix:
+        strat_deltas, strat_meta = compute_stratified_es_deltas(pair_summaries, difficulty_mix)
+        for p_st, s_val in zip(pair_summaries, strat_deltas):
+            p_st["raw_delta_fitness_mean"] = p_st["delta_fitness_mean"]
+            p_st["stratified_delta_fitness"] = round(float(s_val), 6)
+        valid_deltas = strat_deltas
+
     out_real = out_dir / "es_real.cvfc"
     out_perm = out_dir / "es_perm.cvfc"
+    ges_update_kw: Dict[str, Any] = (
+        {"guided_basis": guided_basis, "ges_alpha": eff_ges_alpha}
+        if (guided_basis is not None and ges_dim > 0)
+        else {}
+    )
     step_meta = build_es_update_checkpoints(
         base_ckpt,
         valid_seeds,
@@ -2014,9 +2910,15 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
         lora_rank=lora_rank,
         trunk_sigma_mult=trunk_sigma_mult,
         small_tensor_mult=small_tensor_mult,
+        **ges_update_kw,
     )
 
     pop_health = summarize_es_generation_population(pair_summaries, step_meta=step_meta)
+    by_difficulty = summarize_es_by_difficulty(
+        pair_summaries,
+        difficulty_mix=difficulty_mix,
+        default_difficulty=None if difficulty_mix else es_difficulty(args),
+    )
     summary: Dict[str, Any] = {
         "tag": args.tag,
         "base_checkpoint": str(base_ckpt),
@@ -2036,10 +2938,17 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
         "total_win_discordant": total_win_disc,
         "out_real": str(out_real),
         "out_perm": str(out_perm),
+        "subspace_dim": ges_dim,
+        "ges_alpha": round(float(eff_ges_alpha), 6),
+        "subspace_overlap_cosine": step_meta.get("subspace_overlap_cosine"),
         "pop_health": pop_health,
+        "by_difficulty": by_difficulty,
         "step_meta": step_meta,
         "pairs": pair_summaries,
     }
+    if difficulty_mix:
+        summary["difficulty_mix"] = {d: round(float(w), 6) for d, w in difficulty_mix}
+        summary["difficulty_stratification"] = strat_meta
     prev_raw = getattr(args, "prev_gen_summary", None) or []
     if isinstance(prev_raw, (str, Path)):
         prev_paths = [Path(s.strip()) for s in str(prev_raw).split(",") if s.strip()]
@@ -2103,6 +3012,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="Per-game timeout sec forwarded to fc_eval.py (0 = auto: 1500 for immortal/deity, 900 else)")
     ap.add_argument("--difficulty", default="king", choices=ES_DIFFICULTIES,
                     help="Opponent difficulty for training openings (neural seat stays Prince)")
+    ap.add_argument("--difficulty-mix", default="",
+                    help="Optional mixed-difficulty curriculum weights (e.g. 'emperor:0.50,immortal:0.35,deity:0.15'); activates within-difficulty standardized fitness & by_difficulty reporting")
+    ap.add_argument("--guided-delta-ckpt", action="append", default=[],
+                    help="Repeatable Guided ES (GES) surrogate-gradient delta spec: 'target.cvfc' (vs --base-checkpoint), 'target.cvfc:base.cvfc', or a '.pt' direction file")
+    ap.add_argument("--ges-alpha", type=float, default=None,
+                    help="GES isotropic variance fraction alpha in (0, 1] (default: 0.5 when --guided-delta-ckpt supplied, 1.0 otherwise)")
     ap.add_argument("--max-invalid-seeds-per-pair", type=int, default=0,
                     help="Opt-in: drop up to N crashed/timed-out openings per pair from both directions (0 = strict)")
     ap.add_argument("--aggregate-only", action="store_true",

@@ -47,6 +47,11 @@ REPO_ROOT = (
 )
 
 ROTATING_AUDIT_SURFACES: Tuple[str, ...] = council.BUG_AUDIT_SURFACES
+METHOD_ROI_FAMILIES: Tuple[str, ...] = council.METHOD_ROI_FAMILIES
+HYPERBAND_RUNG_PROTOCOL: str = council.HYPERBAND_RUNG_PROTOCOL
+classify_method_family = council.classify_method_family
+compute_method_roi_ledger = council.compute_method_roi_ledger
+format_method_roi_and_hyperband_block = council.format_method_roi_and_hyperband_block
 
 PROVIDER_FAILURE_MARKERS: Tuple[str, ...] = (
     "individual quota reached",
@@ -882,11 +887,17 @@ def build_director_prompt(
     specialist_digest: str = "",
     researcher_calibration: Optional[Mapping[str, Any]] = None,
     plateau_telemetry: Optional[Mapping[str, Any]] = None,
+    method_roi_ledger: Optional[Mapping[str, Any]] = None,
     new_queue_events: Sequence[Dict[str, Any]] = (),
     finished_gpu_waves: Sequence[str] = (),
 ) -> str:
     pa = dict(progress_awareness or {})
     pt = dict(plateau_telemetry or {})
+    eff_roi = (
+        dict(method_roi_ledger)
+        if method_roi_ledger is not None
+        else (compute_method_roi_ledger(cfg.runs_dir) if cfg.runs_dir is not None else compute_method_roi_ledger(cfg.repo_dir / "runs"))
+    )
     lines = [
         "You are the autonomous Cloud Research Director (Stage-3 Empirical Arbitration, Strategic Methodology Authority & Production Integration) on civ5-controller for CivRL.",
         "ULTIMATE OBJECTIVE (Owner-Owned): Build the strongest possible legitimate vanilla-BNW Civ V AI capable of consistently beating Deity under strict human-information FoW constraints. "
@@ -926,11 +937,19 @@ def build_director_prompt(
             f"recent_confounded_streak={pt.get('recent_confounded_streak', 0)}, "
             f"spend_since_last_success=${pt.get('spend_since_last_success_usd', 0.0)}, "
             f"dominant_paradigm={pt.get('dominant_paradigm')} ({int(round(100 * float(pt.get('dominant_paradigm_share') or 0.0)))}%). "
-            "STOP launching minor parameter/scope tweaks in a stagnant paradigm: force a STRUCTURAL PARADIGM SWITCH "
-            "(e.g. Value-Critic-guided turning-point counterfactual search / FoW-safe belief-consistent ISMCTS, cross-paradigm ensembles, or unconfounded decision-level credit assignment) "
-            "and retire paradigms that failed to promote across multiple clean attempts! !!!",
+            "REQUIRED FIRST STEP: Diagnose champion losses via `scripts/fc_causal_loss_triage.py` (Rung 0 causal loss triage) BEFORE launching another blind parameter sweep! "
+            "STOP launching minor parameter/scope tweaks in a stagnant configuration: force a STRUCTURAL PARADIGM SWITCH "
+            "(e.g. Value-Critic-guided turning-point counterfactual search / FoW-safe belief-consistent ISMCTS, Guided ES, cross-paradigm QD ensembles, or unconfounded decision-level credit assignment) "
+            "following the Retire-Config-Not-Family Rule! !!!",
             "",
         ])
+    lines.extend([
+        format_method_roi_and_hyperband_block(
+            eff_roi,
+            plateau_pivot_required=bool(pt.get("plateau_pivot_required")),
+        ),
+        "",
+    ])
     near_misses = list(pt.get("high_signal_near_misses") or [])
     if near_misses:
         lines.extend([
@@ -1133,6 +1152,7 @@ def run_cycle(
             handoff_path=cfg.handoff_path,
             now_ts=now,
         )
+        method_roi_ledger = compute_method_roi_ledger(cfg.runs_dir)
         researcher_calibration = lab_mem.summarize_researcher_calibration(db_path=cfg.registry_db)
         council_cycle_idx = int(state.get("council_cycle_idx") or 0)
         specialist_result: Dict[str, Any] = {}
@@ -1158,6 +1178,7 @@ def run_cycle(
             ctx_summary = (
                 f"reasons={reasons}; progress_awareness={json.dumps(progress_awareness, sort_keys=True)}; "
                 f"plateau_telemetry={json.dumps(plateau_telemetry, sort_keys=True)}; "
+                f"method_roi_top={json.dumps(method_roi_ledger.get('top_recommended_families', []), sort_keys=True)}; "
                 f"researcher_calibration={json.dumps(dict(researcher_calibration or {}), sort_keys=True)}; "
                 f"budget_remaining=${budget_state.get('remaining_budget_usd', 'unknown')}; "
                 f"active_waves={[w['lineage_id'] for w in active_waves]}; "
@@ -1200,6 +1221,7 @@ def run_cycle(
             specialist_digest=specialist_digest,
             researcher_calibration=researcher_calibration,
             plateau_telemetry=plateau_telemetry,
+            method_roi_ledger=method_roi_ledger,
             new_queue_events=new_queue_events,
             finished_gpu_waves=finished_gpu_waves,
         )

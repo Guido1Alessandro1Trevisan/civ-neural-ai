@@ -14,6 +14,7 @@ import collections
 import concurrent.futures
 import contextlib
 import json
+import math
 import os
 import re
 import shlex
@@ -38,6 +39,299 @@ import fc_lab_coord  # noqa: E402
 # Re-export canonical LPT job ordering & Stage-1 futility helper from fc_eval (zero-torch)
 sort_jobs_lpt = fc_eval.sort_jobs_lpt
 evaluate_stage1_futility = fc_eval.evaluate_stage1_futility
+
+# ---------------------------------------------------------------------------
+# Anytime-Valid Sequential Early-Stopping & Multiple-Testing Guard (zero-torch)
+# ---------------------------------------------------------------------------
+# Fixed, data-independent geometric betting grid over theta in (0, 1) for the
+# exact Waudby-Smith & Ramdas (2024) / Howard et al. (2021) hedged-capital
+# martingale confidence sequence on paired trinary outcomes X_i in {-1, 0, +1}.
+_CS_BETTING_THETAS: Tuple[float, ...] = tuple(
+    0.005 * (170.0 ** (k / 14.0)) for k in range(15)
+)
+_CS_LOG_WEIGHT: float = -math.log(len(_CS_BETTING_THETAS))
+
+
+def _log_sum_exp(vals: Sequence[float]) -> float:
+    m = max(vals)
+    if not math.isfinite(m):
+        return m
+    return m + math.log(sum(math.exp(v - m) for v in vals))
+
+
+def _log_betting_wealth_plus(b: int, c: int, n: int, delta: float) -> float:
+    """Log mixture betting martingale against H0: E[X] <= delta (strictly decreasing in delta)."""
+    if delta <= -1.0:
+        return float("-inf")
+    n0 = n - b - c
+    denom = 1.0 + delta
+    terms: List[float] = []
+    for th in _CS_BETTING_THETAS:
+        lam = th / denom
+        t_pos = b * math.log(max(1e-300, 1.0 + lam * (1.0 - delta))) if b else 0.0
+        t_neg = c * math.log(max(1e-300, 1.0 - th)) if c else 0.0
+        t_zero = n0 * math.log(max(1e-300, 1.0 - lam * delta)) if n0 else 0.0
+        terms.append(_CS_LOG_WEIGHT + t_pos + t_neg + t_zero)
+    return _log_sum_exp(terms)
+
+
+def _log_betting_wealth_minus(b: int, c: int, n: int, delta: float) -> float:
+    """Log mixture betting martingale against H0: E[X] >= delta (strictly increasing in delta)."""
+    if delta >= 1.0:
+        return float("-inf")
+    n0 = n - b - c
+    denom = 1.0 - delta
+    terms: List[float] = []
+    for th in _CS_BETTING_THETAS:
+        lam = th / denom
+        t_pos = b * math.log(max(1e-300, 1.0 - th)) if b else 0.0
+        t_neg = c * math.log(max(1e-300, 1.0 + lam * (1.0 + delta))) if c else 0.0
+        t_zero = n0 * math.log(max(1e-300, 1.0 + lam * delta)) if n0 else 0.0
+        terms.append(_CS_LOG_WEIGHT + t_pos + t_neg + t_zero)
+    return _log_sum_exp(terms)
+
+
+def compute_paired_confidence_sequence(
+    cand_only_wins: int,
+    base_only_wins: int,
+    n_pairs: int,
+    alpha: float = 0.05,
+    n_hypotheses: int = 1,
+) -> Dict[str, Any]:
+    """Compute an anytime-valid confidence sequence `[lower, upper]` on paired win-rate delta
+    `(cand_only_wins - base_only_wins) / n_pairs` plus exact Beta-Binomial McNemar e-value
+    and anytime-valid sequential p-value on discordant pairs `(b, c)`.
+
+    Mathematical guarantees (Howard et al. 2021; Waudby-Smith & Ramdas 2024):
+      - Valid simultaneously for ALL sample sizes `n_pairs >= 1` and data-dependent stopping times
+        (zero p-hacking or peeking inflation via Ville's inequality).
+      - Variance-adaptive to the true discordant pair rate `(b + c) / n_pairs` without Gaussian
+        approximations or worst-case Hoeffding looseness.
+      - Family-wise error rate control across `n_hypotheses` tested arms via Bonferroni/Holm
+        effective alpha `effective_alpha = alpha / max(1, n_hypotheses)`.
+    """
+    b = int(cand_only_wins)
+    c = int(base_only_wins)
+    n = int(n_pairs)
+    a_raw = float(alpha)
+    if not (0.0 < a_raw < 1.0):
+        raise ValueError(f"alpha must be strictly in (0, 1), got {alpha!r}")
+    if b < 0 or c < 0:
+        raise ValueError(f"Discordant win counts must be non-negative, got b={b}, c={c}")
+    if n < 0:
+        raise ValueError(f"n_pairs must be non-negative, got {n}")
+    if b + c > n:
+        raise ValueError(f"cand_only_wins + base_only_wins ({b + c}) cannot exceed n_pairs ({n})")
+
+    eff_n_hyp = max(1, int(n_hypotheses))
+    eff_alpha = a_raw / float(eff_n_hyp)
+
+    if n == 0:
+        return {
+            "delta": 0.0,
+            "lower": -1.0,
+            "upper": 1.0,
+            "delta_pp": 0.0,
+            "cs_lower_pp": -100.0,
+            "cs_upper_pp": 100.0,
+            "e_value": 1.0,
+            "anytime_p": 1.0,
+            "adjusted_anytime_p": 1.0,
+            "alpha": a_raw,
+            "n_hypotheses": eff_n_hyp,
+            "effective_alpha": round(eff_alpha, 8),
+            "n_pairs": 0,
+            "cand_only_wins": 0,
+            "base_only_wins": 0,
+            "discordant_pairs": 0,
+            "method": "hedged_betting_cs_mcnemar_eprocess",
+        }
+
+    d_hat = float(b - c) / float(n)
+    thr = math.log(2.0 / eff_alpha)
+
+    # Lower CS bound: smallest delta in [-1, d_hat] where E_plus(delta) < 2 / eff_alpha
+    if _log_betting_wealth_plus(b, c, n, -1.0 + 1e-12) < thr:
+        lo = -1.0
+    else:
+        lo_s, hi_s = -1.0 + 1e-12, d_hat
+        for _ in range(52):
+            mid = 0.5 * (lo_s + hi_s)
+            if _log_betting_wealth_plus(b, c, n, mid) >= thr:
+                lo_s = mid
+            else:
+                hi_s = mid
+        lo = hi_s
+
+    # Upper CS bound: largest delta in [d_hat, 1] where E_minus(delta) < 2 / eff_alpha
+    if _log_betting_wealth_minus(b, c, n, 1.0 - 1e-12) < thr:
+        hi = 1.0
+    else:
+        lo_s, hi_s = d_hat, 1.0 - 1e-12
+        for _ in range(52):
+            mid = 0.5 * (lo_s + hi_s)
+            if _log_betting_wealth_minus(b, c, n, mid) >= thr:
+                hi_s = mid
+            else:
+                lo_s = mid
+        hi = lo_s
+
+    lo = max(-1.0, min(d_hat, lo))
+    hi = min(1.0, max(d_hat, hi))
+
+    # Exact Beta(1, 1) mixture-SPRT (Bayes factor) e-process on discordant pairs under H0: p=0.5
+    d = b + c
+    if d == 0:
+        e_val = 1.0
+    else:
+        log_e_mc = (
+            math.lgamma(b + 1)
+            + math.lgamma(c + 1)
+            - math.lgamma(d + 2)
+            + float(d) * math.log(2.0)
+        )
+        e_val = math.exp(min(700.0, log_e_mc))
+    anytime_p = min(1.0, 1.0 / max(1e-300, e_val))
+    adj_anytime_p = min(1.0, anytime_p * float(eff_n_hyp))
+
+    return {
+        "delta": round(d_hat, 6),
+        "lower": round(lo, 6),
+        "upper": round(hi, 6),
+        "delta_pp": round(d_hat * 100.0, 3),
+        "cs_lower_pp": round(lo * 100.0, 3),
+        "cs_upper_pp": round(hi * 100.0, 3),
+        "e_value": round(e_val, 6) if e_val < 1e12 else float(e_val),
+        "anytime_p": round(anytime_p, 6),
+        "adjusted_anytime_p": round(adj_anytime_p, 6),
+        "alpha": a_raw,
+        "n_hypotheses": eff_n_hyp,
+        "effective_alpha": round(eff_alpha, 8),
+        "n_pairs": n,
+        "cand_only_wins": b,
+        "base_only_wins": c,
+        "discordant_pairs": d,
+        "method": "hedged_betting_cs_mcnemar_eprocess",
+    }
+
+
+def evaluate_sequential_futility(
+    cand_only_wins: int,
+    base_only_wins: int,
+    n_pairs: int,
+    *,
+    min_pairs: int = 180,
+    min_improvement_pp: float = 0.0,
+    alpha: float = 0.05,
+    n_hypotheses: int = 1,
+) -> Dict[str, Any]:
+    """Evaluate anytime-valid sequential futility / superiority stopping on paired evaluations.
+
+    Stops for futility (`decision="stop_futile"`) ONLY when BOTH `n_pairs >= min_pairs` AND
+    `cs_upper_pp < min_improvement_pp` (provable statistical futility — never noisy 2-point dips).
+    Signals `decision="stop_promote_ready"` when `n_pairs >= min_pairs` AND
+    `cs_lower_pp > min_improvement_pp`. Otherwise returns `decision="continue"`.
+    """
+    cs = compute_paired_confidence_sequence(
+        cand_only_wins,
+        base_only_wins,
+        n_pairs,
+        alpha=alpha,
+        n_hypotheses=n_hypotheses,
+    )
+    min_p = max(1, int(min_pairs))
+    min_imp = float(min_improvement_pp)
+
+    if cs["n_pairs"] < min_p:
+        decision = "continue"
+        reason = (
+            f"below_min_pairs ({cs['n_pairs']} < {min_p}); "
+            f"CS=[{cs['cs_lower_pp']:+.2f}, {cs['cs_upper_pp']:+.2f}]pp"
+        )
+    elif cs["cs_upper_pp"] < min_imp:
+        decision = "stop_futile"
+        reason = (
+            f"anytime_valid_futility: cs_upper_pp={cs['cs_upper_pp']:+.2f}pp < "
+            f"min_improvement_pp={min_imp:+.2f}pp (n_pairs={cs['n_pairs']}, "
+            f"e={cs['e_value']:.2f}, p_seq={cs['anytime_p']:.5f}, alpha_eff={cs['effective_alpha']:.5f})"
+        )
+    elif cs["cs_lower_pp"] > min_imp:
+        decision = "stop_promote_ready"
+        reason = (
+            f"anytime_valid_superiority: cs_lower_pp={cs['cs_lower_pp']:+.2f}pp > "
+            f"min_improvement_pp={min_imp:+.2f}pp (n_pairs={cs['n_pairs']}, "
+            f"e={cs['e_value']:.2f}, p_seq={cs['anytime_p']:.5f}, alpha_eff={cs['effective_alpha']:.5f})"
+        )
+    else:
+        decision = "continue"
+        reason = (
+            f"inconclusive: CS=[{cs['cs_lower_pp']:+.2f}, {cs['cs_upper_pp']:+.2f}]pp "
+            f"straddles {min_imp:+.2f}pp (n_pairs={cs['n_pairs']})"
+        )
+
+    return {
+        "decision": decision,
+        "delta_pp": cs["delta_pp"],
+        "cs_lower_pp": cs["cs_lower_pp"],
+        "cs_upper_pp": cs["cs_upper_pp"],
+        "anytime_p": cs["anytime_p"],
+        "adjusted_anytime_p": cs["adjusted_anytime_p"],
+        "e_value": cs["e_value"],
+        "effective_alpha": cs["effective_alpha"],
+        "n_pairs": cs["n_pairs"],
+        "cand_only_wins": cs["cand_only_wins"],
+        "base_only_wins": cs["base_only_wins"],
+        "min_pairs": min_p,
+        "min_improvement_pp": min_imp,
+        "n_hypotheses": cs["n_hypotheses"],
+        "reason": reason,
+    }
+
+
+def count_paired_outcomes_from_rows(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    metric: str = "official_win",
+    target_difficulty: Optional[str] = None,
+) -> Tuple[int, int, int]:
+    """Extract `(cand_only_wins, base_only_wins, n_pairs)` from matched challenger/champion rows."""
+    c_rows = [r for r in rows if r.get("arm") == "challenger" and r.get("rc", 0) == 0]
+    h_rows = [r for r in rows if r.get("arm") == "champion" and r.get("rc", 0) == 0]
+    if target_difficulty:
+        td = fc_eval.normalize_difficulty(target_difficulty)
+        c_rows = [r for r in c_rows if str(r.get("difficulty", "")).lower() == td]
+        h_rows = [r for r in h_rows if str(r.get("difficulty", "")).lower() == td]
+    if not c_rows or not h_rows:
+        return 0, 0, 0
+    matched = fc_eval._pair_rows_by_key(c_rows, h_rows)
+    if not matched:
+        return 0, 0, 0
+    cand_only = 0
+    base_only = 0
+    for cr, hr in matched:
+        cw = bool(cr.get(metric, cr.get("official_win", False)))
+        hw = bool(hr.get(metric, hr.get("official_win", False)))
+        if cw and not hw:
+            cand_only += 1
+        elif hw and not cw:
+            base_only += 1
+    return cand_only, base_only, len(matched)
+
+
+def plan_sequential_seed_waves(
+    seed_start: int,
+    n_seeds: int,
+    *,
+    n_waves: int = 1,
+    align: int = 3,
+) -> List[Tuple[int, int]]:
+    """Split `[seed_start, seed_start + n_seeds)` into `n_waves` progressive map-balanced seed waves."""
+    if n_seeds <= 0:
+        return []
+    eff_waves = max(1, int(n_waves))
+    if eff_waves <= 1:
+        return [(int(seed_start), int(n_seeds))]
+    return partition_seeds(int(seed_start), int(n_seeds), eff_waves, align=align)
 
 # All 44 provisioned Spot CPU VMs (4,224 vCPUs / 2,142 physical cores across 11 US+Canada regions)
 DEFAULT_FLEET: Tuple[Tuple[str, str], ...] = (
@@ -2094,6 +2388,7 @@ def merge_and_summarize(
     wall_s: float,
     fleet_used: Sequence[str],
     futility_report: Optional[Dict[str, Any]] = None,
+    sequential_futility_report: Optional[Dict[str, Any]] = None,
     fleet_overhead: Optional[Dict[str, Any]] = None,
     engine_env: Optional[Mapping[str, str]] = None,
     experiment_ledger_path: Optional[Path] = None,
@@ -2141,6 +2436,58 @@ def merge_and_summarize(
         for fr in futility_report.get("reasons", []):
             if fr not in gate_reasons:
                 gate_reasons.append(fr)
+        gate["reasons"] = gate_reasons
+
+    # Anytime-valid sequential confidence sequence & multiple-testing stats for paired evals
+    seq_n_hyp = max(1, int(getattr(args, "n_hypotheses", 1) or 1))
+    seq_alpha = float(getattr(args, "sequential_alpha", 0.05) or 0.05)
+    seq_min_pairs = max(1, int(getattr(args, "min_futility_pairs", 180) or 180))
+    seq_min_imp = float(getattr(args, "sequential_min_improvement_pp", 0.0) or 0.0)
+    sequential_stats: Optional[Dict[str, Any]] = None
+    paired_ci = gate.get("paired_ci") if isinstance(gate, Mapping) else None
+    if isinstance(paired_ci, Mapping) and int(paired_ci.get("n_pairs") or 0) > 0:
+        seq_b = int(paired_ci.get("n01") or 0)
+        seq_c = int(paired_ci.get("n10") or 0)
+        seq_n = int(paired_ci.get("n_pairs") or 0)
+        if seq_b + seq_c <= seq_n:
+            sequential_stats = evaluate_sequential_futility(
+                seq_b,
+                seq_c,
+                seq_n,
+                min_pairs=seq_min_pairs,
+                min_improvement_pp=seq_min_imp,
+                alpha=seq_alpha,
+                n_hypotheses=seq_n_hyp,
+            )
+    elif champ_cp_rows:
+        eff_metric = str((gate.get("checks") or {}).get("gate_metric") or getattr(args, "gate_metric", "official_win"))
+        seq_b, seq_c, seq_n = count_paired_outcomes_from_rows(
+            rows,
+            metric=eff_metric,
+            target_difficulty=(getattr(args, "target_difficulty", "") or None),
+        )
+        if seq_n > 0:
+            sequential_stats = evaluate_sequential_futility(
+                seq_b,
+                seq_c,
+                seq_n,
+                min_pairs=seq_min_pairs,
+                min_improvement_pp=seq_min_imp,
+                alpha=seq_alpha,
+                n_hypotheses=seq_n_hyp,
+            )
+
+    if sequential_futility_report is not None and sequential_futility_report.get("decision") == "stop_futile":
+        gate["verdict"] = "NO-PROMOTE"
+        gate["two_tier_verdict"] = "NO-PROMOTE"
+        gate["dev_anchor"] = False
+        if isinstance(gate.get("checks"), dict):
+            gate["checks"]["two_tier_verdict"] = "NO-PROMOTE"
+            gate["checks"]["dev_anchor_eligible"] = False
+        gate["sequential_futility_early_stop"] = True
+        gate_reasons = [r for r in gate.get("reasons", []) if r != "ALL_COUNCIL_GUARDS_PASSED"]
+        if "SEQUENTIAL_FUTILITY_EARLY_STOP" not in gate_reasons:
+            gate_reasons.append("SEQUENTIAL_FUTILITY_EARLY_STOP")
         gate["reasons"] = gate_reasons
 
     h2h_summary = None
@@ -2194,6 +2541,10 @@ def merge_and_summarize(
     }
     if futility_report is not None:
         payload["futility_early_stop"] = futility_report
+    if sequential_stats is not None:
+        payload["sequential_stats"] = sequential_stats
+    if sequential_futility_report is not None:
+        payload["sequential_futility_early_stop"] = sequential_futility_report
     if fleet_overhead is not None:
         payload["fleet_overhead"] = fleet_overhead
         payload["eval_waste_frac"] = fleet_overhead["waste_frac"]
@@ -2231,6 +2582,14 @@ def merge_and_summarize(
         f"=== PROMOTION GATE === VERDICT={gate['verdict']} deity_milestone={gate.get('deity_milestone', 'NONE')} "
         f"reasons={gate['reasons']}"
     )
+    if sequential_stats is not None:
+        print(
+            f"=== SEQUENTIAL CS === decision={sequential_stats['decision']} "
+            f"n_pairs={sequential_stats['n_pairs']} delta={sequential_stats['delta_pp']:+.2f}pp "
+            f"CS=[{sequential_stats['cs_lower_pp']:+.2f}, {sequential_stats['cs_upper_pp']:+.2f}]pp "
+            f"e={sequential_stats['e_value']:.2f} p_seq={sequential_stats['anytime_p']:.5f} "
+            f"alpha_eff={sequential_stats['effective_alpha']:.5f} (K={sequential_stats['n_hypotheses']})"
+        )
     print(
         f"[eval_routing] track={routing_audit['recommended_track']} "
         f"wr={routing_audit['primary_win_rate_pct']:.1f}% "
@@ -2368,6 +2727,41 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="2-stage virgin gate: run prince,king first and halt NO-PROMOTE on strict futility before emperor,deity on warm VMs",
     )
     ap.add_argument(
+        "--sequential-futility",
+        action="store_true",
+        help="Enable anytime-valid sequential confidence-sequence futility stopping across progressive waves on paired evals",
+    )
+    ap.add_argument(
+        "--min-futility-pairs",
+        type=int,
+        default=180,
+        help="Minimum paired games before anytime-valid sequential futility may halt remaining waves (default 180)",
+    )
+    ap.add_argument(
+        "--n-hypotheses",
+        type=int,
+        default=1,
+        help="Number of simultaneously tested hypotheses/arms for Bonferroni/Holm multiple-testing adjustment (default 1)",
+    )
+    ap.add_argument(
+        "--sequential-alpha",
+        type=float,
+        default=0.05,
+        help="Family-wise error rate alpha for anytime-valid confidence sequences (default 0.05)",
+    )
+    ap.add_argument(
+        "--sequential-min-improvement-pp",
+        type=float,
+        default=0.0,
+        help="Futility threshold in pp; stop_futile triggers only when CS upper bound < this threshold (default 0.0)",
+    )
+    ap.add_argument(
+        "--sequential-waves",
+        type=int,
+        default=0,
+        help="Number of progressive seed waves when --sequential-futility is active (0 = auto 2 waves when sample size allows, else 1)",
+    )
+    ap.add_argument(
         "--ssh-boot-timeout-sec",
         type=float,
         default=SSH_BOOT_TIMEOUT_SEC,
@@ -2476,6 +2870,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             "feat_schema": int(args.feat_schema),
             "physical_cores": bool(args.physical_cores),
             "futility_early_stop": bool(args.futility_early_stop),
+            "sequential_futility": bool(args.sequential_futility),
+            "min_futility_pairs": int(args.min_futility_pairs),
+            "n_hypotheses": max(1, int(args.n_hypotheses)),
             "dev_ladder": bool(args.dev_ladder),
             "gate_metric": args.gate_metric,
             "fallback_vms": args.fallback_vms,
@@ -2696,9 +3093,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     diffs_list: Sequence[str],
                     stage_label: str = "",
                     skip_h2h: bool = False,
+                    chunks_override: Optional[Sequence[Tuple[int, int]]] = None,
                 ) -> List[Path]:
                     nonlocal preempt_retries
                     diffs_csv = ",".join(diffs_list)
+                    eff_chunks = list(chunks_override) if chunks_override is not None else list(chunks)
 
                     def _run_one(vm: Dict[str, Any], shard_idx: int, s0: int, cnt: int) -> Path:
                         return _run_shard(
@@ -2733,7 +3132,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             )
 
                     out_paths, _durs, stage_retries = _dispatch_shards_with_preempt_retry(
-                        chunks,
+                        eff_chunks,
                         ready_vms,
                         run_shard_fn=_run_one,
                         retire_vm_fn=_retire_preempted_vm,
@@ -2745,6 +3144,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     return out_paths
 
                 futility_report: Optional[Dict[str, Any]] = None
+                sequential_futility_report: Optional[Dict[str, Any]] = None
                 if stage2_diffs:
                     print(
                         f"[fleet] 2-Stage Futility Gate: Stage 1 ({','.join(stage1_diffs)}) -> "
@@ -2763,10 +3163,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         max_fair_drop_pp=eff_futility_fair_drop,
                         max_bankrupt_delta_turns=args.max_bankrupt_delta_turns,
                     )
-                    if futility_report["early_stop"]:
+                    seq_stop = False
+                    if args.sequential_futility and champ is not None:
+                        sb, sc, sn = count_paired_outcomes_from_rows(
+                            stage1_rows,
+                            metric=args.gate_metric,
+                            target_difficulty=(args.target_difficulty or None),
+                        )
+                        sequential_futility_report = evaluate_sequential_futility(
+                            sb,
+                            sc,
+                            sn,
+                            min_pairs=args.min_futility_pairs,
+                            min_improvement_pp=args.sequential_min_improvement_pp,
+                            alpha=args.sequential_alpha,
+                            n_hypotheses=args.n_hypotheses,
+                        )
+                        seq_stop = sequential_futility_report["decision"] == "stop_futile"
+                    if futility_report["early_stop"] or seq_stop:
+                        stop_why = futility_report["reasons"] if futility_report["early_stop"] else [sequential_futility_report["reason"]]
                         print(
                             f"[fleet] STAGE-1 FUTILITY EARLY-STOP -> NO-PROMOTE "
-                            f"(skipping {','.join(stage2_diffs)}): {futility_report['reasons']}",
+                            f"(skipping {','.join(stage2_diffs)}): {stop_why}",
                             flush=True,
                         )
                         shard_jsonls = stage1_jsonls
@@ -2782,6 +3200,63 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                             skip_h2h=(args.mode == "fishtest"),
                         )
                         shard_jsonls = stage1_jsonls + stage2_jsonls
+                elif args.sequential_futility and champ is not None:
+                    n_maps = max(1, len([m for m in str(args.maps).split(",") if m.strip()]))
+                    pairs_per_seed = max(1, len(stage1_diffs) * n_maps * (2 if args.mirror_seats else 1))
+                    req_waves = int(getattr(args, "sequential_waves", 0) or 0)
+                    if req_waves <= 0:
+                        est_total_pairs = int(args.n_seeds) * pairs_per_seed
+                        req_waves = 2 if (est_total_pairs >= 2 * max(1, int(args.min_futility_pairs)) and int(args.n_seeds) >= 6) else 1
+                    seed_waves = plan_sequential_seed_waves(args.seed_start, args.n_seeds, n_waves=req_waves, align=3)
+                    if len(seed_waves) <= 1:
+                        shard_jsonls = _dispatch_stage(diffs_list=stage1_diffs, stage_label="", skip_h2h=False)
+                    else:
+                        print(
+                            f"[fleet] Progressive Anytime-Valid Sequential Futility: {len(seed_waves)} waves "
+                            f"(min_pairs={args.min_futility_pairs}, K={args.n_hypotheses}, alpha={args.sequential_alpha}).",
+                            flush=True,
+                        )
+                        shard_jsonls = []
+                        cum_rows: List[Dict[str, Any]] = []
+                        for w_idx, (w_s0, w_cnt) in enumerate(seed_waves):
+                            w_chunks = partition_seeds_weighted(w_s0, w_cnt, vm_weights, align=3)
+                            w_jsonls = _dispatch_stage(
+                                diffs_list=stage1_diffs,
+                                stage_label=f"wave{w_idx + 1}",
+                                skip_h2h=False,
+                                chunks_override=w_chunks,
+                            )
+                            shard_jsonls.extend(w_jsonls)
+                            cum_rows.extend(_load_jsonl_files(w_jsonls))
+                            sb, sc, sn = count_paired_outcomes_from_rows(
+                                cum_rows,
+                                metric=args.gate_metric,
+                                target_difficulty=(args.target_difficulty or None),
+                            )
+                            sequential_futility_report = evaluate_sequential_futility(
+                                sb,
+                                sc,
+                                sn,
+                                min_pairs=args.min_futility_pairs,
+                                min_improvement_pp=args.sequential_min_improvement_pp,
+                                alpha=args.sequential_alpha,
+                                n_hypotheses=args.n_hypotheses,
+                            )
+                            print(
+                                f"[fleet] Wave {w_idx + 1}/{len(seed_waves)} sequential check: "
+                                f"decision={sequential_futility_report['decision']} "
+                                f"n_pairs={sn} delta={sequential_futility_report['delta_pp']:+.2f}pp "
+                                f"CS=[{sequential_futility_report['cs_lower_pp']:+.2f}, {sequential_futility_report['cs_upper_pp']:+.2f}]pp "
+                                f"p_seq={sequential_futility_report['anytime_p']:.5f}",
+                                flush=True,
+                            )
+                            if sequential_futility_report["decision"] == "stop_futile" and w_idx < len(seed_waves) - 1:
+                                print(
+                                    f"[fleet] ANYTIME-VALID SEQUENTIAL FUTILITY EARLY-STOP after wave {w_idx + 1}/{len(seed_waves)} "
+                                    f"-> NO-PROMOTE ({sequential_futility_report['reason']})",
+                                    flush=True,
+                                )
+                                break
                 else:
                     shard_jsonls = _dispatch_stage(diffs_list=stage1_diffs, stage_label="", skip_h2h=False)
 
@@ -2813,6 +3288,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     wall_s=wall_s,
                     fleet_used=[v["name"] for v in ready_vms[: len(chunks)]],
                     futility_report=futility_report,
+                    sequential_futility_report=sequential_futility_report,
                     fleet_overhead=fleet_overhead,
                     engine_env=engine_env,
                     experiment_ledger_path=experiment_ledger_path,

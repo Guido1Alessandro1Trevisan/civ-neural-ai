@@ -1026,3 +1026,177 @@ def test_run_cycle_auto_dispatches_ready_queue_job_without_false_idle_turn(tmp_p
     assert res["launched_queue_jobs"][0]["id"] == "ready_eval_job"
     assert llm_called == []
 
+
+def test_compute_method_roi_ledger_metrics_ucb_ranking_and_no_permanent_ban(tmp_path: Path) -> None:
+    """Empirical Method-ROI Allocator reads research_predictions.jsonl + predictions.jsonl, computes per-family ROI/UCB,
+    rewards verified gain/$ + under-explored info value, penalizes repeated high-spend duds, and never bans any family."""
+    runs = tmp_path / "runs"
+    runs.mkdir(parents=True, exist_ok=True)
+
+    # Primary ledger: repeated expensive ES falsifications + cheap successful Pure-Critic Tight-KL AWR + confounded ensemble
+    research_preds = [
+        {"event": "PREDICT", "pred_id": "p_es1", "tag": "v17_emp_trunk_lora_v4_es", "hypothesis": "isotropic ES on trunk_lora"},
+        {"event": "RESOLVE", "pred_id": "p_es1", "tag": "v17_emp_trunk_lora_v4_es", "succeeded": False, "confounded": False, "actual_cost_usd": 22.0},
+        {"event": "PREDICT", "pred_id": "p_es2", "tag": "v17_immortal_head_v3_es", "hypothesis": "ES head climb"},
+        {"event": "RESOLVE", "pred_id": "p_es2", "tag": "v17_immortal_head_v3_es", "succeeded": False, "confounded": False, "actual_cost_usd": 24.0},
+        {"event": "PREDICT", "pred_id": "p_es3", "tag": "v17_emp_bridge_v4_1wave_es", "hypothesis": "ES bridge climb"},
+        {"event": "RESOLVE", "pred_id": "p_es3", "tag": "v17_emp_bridge_v4_1wave_es", "succeeded": False, "confounded": False, "actual_cost_usd": 20.0},
+        {"event": "PREDICT", "pred_id": "p_es4", "tag": "v17_dagger_head_v4_1wave_es", "hypothesis": "ES dagger head"},
+        {"event": "RESOLVE", "pred_id": "p_es4", "tag": "v17_dagger_head_v4_1wave_es", "succeeded": False, "confounded": False, "actual_cost_usd": 18.0},
+        {"event": "PREDICT", "pred_id": "p_es5", "tag": "v17_champ_head_v3_es", "hypothesis": "ES head"},
+        {"event": "RESOLVE", "pred_id": "p_es5", "tag": "v17_champ_head_v3_es", "succeeded": False, "confounded": False, "actual_cost_usd": 21.0},
+        {"event": "PREDICT", "pred_id": "p_awr1", "tag": "arb1074_pure_critic_tight_kl_awr", "hypothesis": "Tight-KL AWR"},
+        {"event": "RESOLVE", "pred_id": "p_awr1", "tag": "arb1074_pure_critic_tight_kl_awr", "succeeded": True, "confounded": False, "actual_cost_usd": 0.9},
+        {"event": "PREDICT", "pred_id": "p_awr2", "tag": "arb1075_pure_critic_awr_rep", "hypothesis": "Tight-KL AWR replicate"},
+        {"event": "RESOLVE", "pred_id": "p_awr2", "tag": "arb1075_pure_critic_awr_rep", "succeeded": True, "confounded": False, "actual_cost_usd": 1.1},
+        {"event": "PREDICT", "pred_id": "p_ens1", "tag": "qd_diverse_ensemble_v1", "hypothesis": "QD ensemble"},
+        {"event": "RESOLVE", "pred_id": "p_ens1", "tag": "qd_diverse_ensemble_v1", "succeeded": False, "confounded": True, "actual_cost_usd": 2.0},
+    ]
+    (runs / "research_predictions.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in research_preds) + "\n", encoding="utf-8"
+    )
+
+    # Secondary ledger (`runs/predictions.jsonl`): adds critic_search & distill_dagger entries
+    extra_preds = [
+        {"event": "RESOLVE", "pred_id": "p_crit1", "tag": "arb1069_emp_value_critic_search", "succeeded": True, "confounded": False, "actual_cost_usd": 1.5},
+        {"event": "RESOLVE", "pred_id": "p_dag1", "tag": "v17_emp_dagger_bm2_eval", "succeeded": False, "confounded": False, "actual_cost_usd": 6.0},
+    ]
+    (runs / "predictions.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in extra_preds) + "\n", encoding="utf-8"
+    )
+
+    roi = sup.compute_method_roi_ledger(runs)
+    assert roi["total_resolved"] == 10
+    assert roi["total_spend_usd"] == 116.5
+
+    expected_families = {
+        "es", "guided_es", "rl_ppo_awr", "ensemble",
+        "critic_search", "causal_triage", "distill_dagger", "deity_curriculum",
+    }
+    assert set(roi["families"].keys()) == expected_families
+
+    fams = roi["families"]
+    # Exact per-family accounting
+    assert fams["es"]["n_runs"] == 5
+    assert fams["es"]["n_succeeded"] == 0
+    assert fams["es"]["n_falsified"] == 5
+    assert fams["es"]["n_confounded"] == 0
+    assert fams["es"]["total_spend_usd"] == 105.0
+    assert fams["es"]["avg_cost_usd"] == 21.0
+    assert fams["es"]["success_rate"] == 0.0
+    assert fams["es"]["status_hint"] == "diminishing_returns_retire_failed_configs"
+
+    assert fams["rl_ppo_awr"]["n_runs"] == 2
+    assert fams["rl_ppo_awr"]["n_succeeded"] == 2
+    assert fams["rl_ppo_awr"]["n_falsified"] == 0
+    assert fams["rl_ppo_awr"]["success_rate"] == 1.0
+    assert fams["rl_ppo_awr"]["avg_cost_usd"] == 1.0
+    assert fams["rl_ppo_awr"]["status_hint"] == "high_roi"
+
+    assert fams["ensemble"]["n_runs"] == 1
+    assert fams["ensemble"]["n_confounded"] == 1
+    assert fams["ensemble"]["n_falsified"] == 0
+    assert fams["ensemble"]["status_hint"] == "unexplored"
+
+    assert fams["guided_es"]["n_runs"] == 0
+    assert fams["causal_triage"]["n_runs"] == 0
+    assert fams["deity_curriculum"]["n_runs"] == 0
+
+    # Ranking invariants:
+    # 1. Verified cheap high-ROI (rl_ppo_awr) beats repeated high-spend dud (es)
+    assert fams["rl_ppo_awr"]["ucb_priority_score"] > fams["es"]["ucb_priority_score"]
+    # 2. Under-explored high-leverage families (guided_es, causal_triage) beat repeated high-spend dud (es)
+    assert fams["guided_es"]["ucb_priority_score"] > fams["es"]["ucb_priority_score"]
+    assert fams["causal_triage"]["ucb_priority_score"] > fams["es"]["ucb_priority_score"]
+    # 3. Confounded-only ensemble is NOT penalized like clean-falsified duds
+    assert fams["ensemble"]["ucb_priority_score"] > fams["es"]["ucb_priority_score"]
+    # 4. NEVER permanently bans any family (positive floor >= 0.05)
+    assert all(f["ucb_priority_score"] >= 0.05 for f in fams.values())
+    assert roi["ranked_families"][0] == "rl_ppo_awr"
+    assert roi["ranked_families"][-1] == "es"
+
+
+def test_director_and_council_prompts_inject_method_roi_hyperband_and_causal_triage(tmp_path: Path) -> None:
+    """Both Director prompt and Scientific Research Council prompts inject Empirical Method-ROI,
+    Hyperband Rungs 0->1->2->3, Retire-Config-Not-Family Rule, and Plateau Causal Triage gate."""
+    cfg = _make_cfg(tmp_path)
+    assert cfg.runs_dir is not None and cfg.registry_db is not None
+    mem.init_db(cfg.registry_db)
+    (cfg.runs_dir / "research_predictions.jsonl").write_text(
+        json.dumps({"event": "RESOLVE", "pred_id": "p1", "tag": "v17_emp_trunk_lora_v4_es", "succeeded": False, "confounded": False, "actual_cost_usd": 20.0}) + "\n"
+        + json.dumps({"event": "RESOLVE", "pred_id": "p2", "tag": "arb1074_pure_critic_tight_kl_awr", "succeeded": True, "confounded": False, "actual_cost_usd": 0.9}) + "\n",
+        encoding="utf-8",
+    )
+
+    roi = sup.compute_method_roi_ledger(cfg.runs_dir)
+    pt = {
+        "plateau_pivot_required": True,
+        "runs_since_last_promotion": 6,
+        "predictions_since_last_success": 4,
+        "recent_falsified_streak": 4,
+        "recent_confounded_streak": 0,
+        "spend_since_last_success_usd": 80.0,
+        "dominant_paradigm": "es",
+        "dominant_paradigm_share": 0.75,
+    }
+    dir_prompt = sup.build_director_prompt(
+        cfg,
+        reasons=["fleet_idle_no_active_wave"],
+        active_waves=[],
+        newly_finished=[],
+        new_bugs=[],
+        audit_surface=None,
+        budget_state={"remaining_budget_usd": 490.0, "total_budget_usd": 1350.0, "reserve_floor_usd": 20.0},
+        plateau_telemetry=pt,
+        method_roi_ledger=roi,
+    )
+    for required_tok in (
+        "EMPIRICAL METHOD-ROI ALLOCATOR & HYPERBAND RUNG PROTOCOL",
+        "Rung 0 ($0 shard screen / causal loss triage)",
+        "Rung 1 ($0.45 GPU or 180-360g smoke)",
+        "Rung 2 (720-1080g paired confirm w/ anytime-valid futility stop)",
+        "Rung 3 (2,160g+ promotion w/ multiple-testing audit)",
+        "RETIRE-CONFIG-NOT-FAMILY RULE",
+        "Guided ES",
+        "Pure-Critic Tight-KL AWR",
+        "fc_causal_loss_triage.py",
+        "MANDATORY PLATEAU CAUSAL TRIAGE GATE",
+        "guided_es",
+        "rl_ppo_awr",
+        "1350",
+        "$282",
+    ):
+        assert required_tok in dir_prompt, f"Missing {required_tok!r} in Director prompt"
+
+    # Now verify Scientific Research Council injects the exact same protocol into BOTH Stage-1 seats
+    seen_stage1: List[str] = []
+
+    def fake_council_agent(provider: str, prompt: str, _cwd: Path, _timeout: int) -> Tuple[bool, str, str]:
+        if "Stage-1 Seat" in prompt:
+            seen_stage1.append(prompt)
+        return True, provider, "COUNCIL_OK"
+
+    dossier = council.run_two_stage_council(
+        kind="scientific_research",
+        repo_dir=tmp_path,
+        runs_dir=cfg.runs_dir,
+        registry_db=cfg.registry_db,
+        cycle_idx=0,
+        context_summary=f"plateau_telemetry={json.dumps(pt, sort_keys=True)}",
+        agent_runner=fake_council_agent,
+    )
+    assert len(seen_stage1) == 2
+    assert "method_roi_ledger" in dossier
+    assert dossier["method_roi_ledger"]["families"]["rl_ppo_awr"]["n_succeeded"] == 1
+    for idx, sp in enumerate(seen_stage1):
+        for required_tok in (
+            "EMPIRICAL METHOD-ROI ALLOCATOR & HYPERBAND RUNG PROTOCOL",
+            "Rung 0 ($0 shard screen / causal loss triage)",
+            "Rung 2 (720-1080g paired confirm w/ anytime-valid futility stop)",
+            "RETIRE-CONFIG-NOT-FAMILY RULE",
+            "fc_causal_loss_triage.py",
+            "MANDATORY PLATEAU CAUSAL TRIAGE GATE",
+        ):
+            assert required_tok in sp, f"Missing {required_tok!r} in Council Stage-1 Seat {idx + 1}"
+
+

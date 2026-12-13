@@ -1,27 +1,33 @@
 #!/usr/bin/env python3
-"""Diverse N-Model Ensemble Selector & Quality-Diversity (MAP-Elites / NSRA-ES) Archive.
+"""Diverse N-Model Ensemble Selector, Behavioral MoE Router & Quality-Diversity (MAP-Elites / NSRA-ES) Archive.
 
-Directly unlocks two zero-recompile plateau-breakers on `v17-tactsearch-avx2` (which already
+Directly unlocks zero-recompile plateau-breakers on `v17-tactsearch-avx2` (which already
 supports up to 8-model FoW-safe ensembles via `CIV5_FC_ENSEMBLE_WEIGHTS` + `CIV5_FC_ENSEMBLE_MODE`):
 
-1. **Zero-Rollout (`$0`) Diverse `ens3+` Specialist Screening**:
-   - Computes scoped weight-delta orthogonality (`head`, `bridge`, `trunk` cosine similarity vs an
-     anchor `.cvfc`) to reject correlated siblings (`cos > 0.55`, preventing `ens2_arb1046`-style
-     correlated-sibling regressions before paying for cloud eval).
+1. **Behavioral-Complementarity-First Zero-Rollout (`$0`) Specialist Screening**:
+   - Elevates actual behavioral complementarity — map-type specialization (Pangaea vs Archipelago
+     vs Continents), error-set decorrelation (Jaccard distance on lost seeds), subsystem & game-phase
+     disagreement (`early <= T80`, `mid T81-T180`, `late > T180`), and discordant-win union lift —
+     above rigid weight-space cosine cutoffs.
+   - Weight-delta cosine similarity vs an anchor `.cvfc` is a **soft diagnostic warning & mild
+     tie-breaker** by default (`hard_cos_reject=False`; strict rejection remains opt-in via
+     `--hard-max-cos`).
    - Evaluates exact C++-parity `prob` and `logit` ensemble mixtures on held-out FoW `.npz` shards:
-     pairwise Jensen-Shannon divergence (JSD), per-subsystem top-1 disagreement, within-opening
-     winning-vs-losing action log-prob lift (`D_ens`), and optional pure-critic 15-turn TD
-     advantage alignment using our verified `PureCivFormerValueCritic` (`pred_0160`/`pred_0165`)
-     with strict zero outcome leakage.
+     pairwise Jensen-Shannon divergence (JSD), per-subsystem & per-phase top-1 disagreement,
+     within-opening winning-vs-losing action log-prob lift (`D_ens`), and optional pure-critic
+     15-turn TD advantage alignment using `PureCivFormerValueCritic` with strict zero outcome leakage.
 
-2. **Quality-Diversity (MAP-Elites + NSRA-ES) Behavioral Archive & Seed Complementarity**:
+2. **Behavioral Mixture-of-Experts (MoE) Specialist Routing (`score_behavioral_moe_routing`)**:
+   - Evaluates whether map- or phase-gated specialist routing (selecting the best certified
+     specialist per map/phase without `1/K` averaging dilution) beats uniform averaging and best
+     single model on aligned seeds, with leave-one-seed-out CV anti-overfitting checks.
+
+3. **Quality-Diversity (MAP-Elites + NSRA-ES) Behavioral Archive & Seed Complementarity**:
    - Extracts a FoW-verified 6D Behavioral Descriptor (`pangaea_wr`, `archipelago_wr`,
      `cap_kept_rate`, `combat_kd`, `naval_kd`, `eco_tempo`) from `eval_games.jsonl` logs.
-   - Computes seed-aligned complementarity matrices, union win ceilings, and greedy submodular
-     `ensK` selection with a quality floor + orthogonality guard.
-   - Provides rank-normalized NSRA-ES novelty scoring (`compute_nsra_novelty_scores`,
-     `blend_nsra_qd_fitness`, `adapt_nsra_novelty_weight`) and a persistent 4-niche MAP-Elites
-     specialist archive (`QDArchive`) to prevent ES local-optimum collapse.
+   - Computes seed-aligned complementarity matrices, error-set Jaccard decorrelation, map/phase
+     complementarity, union win ceilings, and greedy submodular `ensK` selection.
+   - Provides rank-normalized NSRA-ES novelty scoring and a persistent 4-niche MAP-Elites archive.
 
 Strict fair vanilla BNW rules: rejects any `cp_leak > 0` or invalid game rows; zero FoW peeking.
 """
@@ -281,13 +287,24 @@ def compute_weight_orthogonality(
 # 3. Zero-Rollout FoW Shard Ensemble & Value-Critic Screener
 # ============================================================================
 
+def classify_game_phase(turn: int) -> str:
+    """Bucket a Civ V turn into canonical game phases: `early <= T80`, `mid T81-T180`, `late > T180`."""
+    t = int(turn)
+    if t <= 80:
+        return "early"
+    if t <= 180:
+        return "mid"
+    return "late"
+
+
 def compute_pairwise_jsd_and_disagreement(
     logits_a: torch.Tensor,
     logits_b: torch.Tensor,
     cand_mask: torch.Tensor,
     sub_ids: Optional[np.ndarray] = None,
+    turns: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
-    """Compute masked Jensen-Shannon divergence (nats) and top-1 disagreement overall & by subsystem."""
+    """Compute masked Jensen-Shannon divergence (nats) and top-1 disagreement overall, by subsystem, and by phase."""
     mask = cand_mask.to(dtype=torch.bool)
     la = logits_a.float().masked_fill(~mask, -1e9)
     lb = logits_b.float().masked_fill(~mask, -1e9)
@@ -314,11 +331,29 @@ def compute_pairwise_jsd_and_disagreement(
                 "top1_disagree": round(float(np.mean(disagree[sel])), 5),
             }
 
+    by_phase: Dict[str, Dict[str, float]] = {}
+    if turns is not None and len(turns) == len(jsd):
+        t_arr = np.asarray(turns, dtype=np.int64)
+        phase_masks = {
+            "early": t_arr <= 80,
+            "mid": (t_arr > 80) & (t_arr <= 180),
+            "late": t_arr > 180,
+        }
+        for pname, sel in phase_masks.items():
+            cnt = int(np.sum(sel))
+            if cnt > 0:
+                by_phase[pname] = {
+                    "n": cnt,
+                    "mean_jsd": round(float(np.mean(jsd[sel])), 6),
+                    "top1_disagree": round(float(np.mean(disagree[sel])), 5),
+                }
+
     return {
         "n_rows": int(len(jsd)),
         "mean_jsd": round(float(np.mean(jsd)) if len(jsd) else 0.0, 6),
         "top1_disagree": round(float(np.mean(disagree)) if len(disagree) else 0.0, 5),
         "by_subsystem": by_sub,
+        "by_phase": by_phase,
     }
 
 
@@ -421,17 +456,25 @@ def rank_ensemble_subsets_from_logits(
     min_k: int = 2,
     max_k: int = 4,
     sub_ids: Optional[np.ndarray] = None,
+    turns: Optional[np.ndarray] = None,
     critic_advantages: Optional[np.ndarray] = None,
     weight_cos_matrix: Optional[Mapping[str, Mapping[str, float]]] = None,
     max_delta_cos: float = 0.55,
+    hard_cos_reject: bool = False,
+    cos_soft_penalty: float = 0.01,
     diversity_weight: float = 0.02,
+    disagreement_weight: float = 0.02,
     critic_weight: float = 0.50,
     member_paths: Optional[Mapping[str, Path | str]] = None,
 ) -> Dict[str, Any]:
     """Screen all candidate subsets of size `min_k..max_k` containing `primary_name` at `$0` rollout cost.
 
-    Rejects subsets with any pair exceeding `max_delta_cos` (if `weight_cos_matrix` is supplied) so
-    correlated siblings (`cos=+0.73`) are structurally blocked before cloud spend.
+    Behavioral-complementarity-first policy:
+      - By default (`hard_cos_reject=False`), weight cosine (`cos > max_delta_cos`) is treated as a
+        **soft diagnostic warning & mild tie-breaker**, never hard-rejecting behaviorally diverse
+        specialists (measured via JSD, subsystem/phase top-1 disagreement, and within-opening lift).
+      - Setting `hard_cos_reject=True` (opt-in `--hard-max-cos`) strictly blocks any subset with
+        `max_pair_cos > max_delta_cos`.
     """
     names = list(member_logits.keys())
     if primary_name not in member_logits:
@@ -459,11 +502,11 @@ def rank_ensemble_subsets_from_logits(
         else 0.0
     )
 
-    # 2. Pairwise behavioral diversity (JSD + top-1 disagreement)
+    # 2. Pairwise behavioral diversity (JSD + subsystem & phase top-1 disagreement)
     pairwise_div: Dict[str, Dict[str, Any]] = {}
     for a, b in itertools.combinations(names, 2):
         div = compute_pairwise_jsd_and_disagreement(
-            member_logits[a], member_logits[b], cand_mask, sub_ids=sub_ids
+            member_logits[a], member_logits[b], cand_mask, sub_ids=sub_ids, turns=turns
         )
         pairwise_div[f"{a}__vs__{b}"] = div
 
@@ -475,11 +518,14 @@ def rank_ensemble_subsets_from_logits(
     others = [n for n in names if n != primary_name]
     ranked: List[Dict[str, Any]] = []
     rejected_correlated: List[Dict[str, Any]] = []
+    cos_warnings: List[Dict[str, Any]] = []
 
     for k in range(min_k, max_k + 1):
         for tail in itertools.combinations(others, k - 1):
             subset = (primary_name,) + tail
             max_pair_cos: Optional[float] = None
+            cos_warning = False
+            cos_pen = 0.0
             if weight_cos_matrix is not None and len(subset) >= 2:
                 pair_cos_vals = [
                     float(weight_cos_matrix.get(a, {}).get(b, 0.0))
@@ -487,15 +533,30 @@ def rank_ensemble_subsets_from_logits(
                 ]
                 max_pair_cos = max(pair_cos_vals) if pair_cos_vals else 0.0
                 if max_pair_cos > float(max_delta_cos):
-                    rejected_correlated.append(
+                    if hard_cos_reject:
+                        rejected_correlated.append(
+                            {
+                                "members": list(subset),
+                                "k": k,
+                                "max_pair_cos": round(max_pair_cos, 5),
+                                "reason": f"max_pair_cos {max_pair_cos:.3f} > {max_delta_cos:.3f}",
+                            }
+                        )
+                        continue
+                    cos_warning = True
+                    cos_pen = float(cos_soft_penalty) * (max_pair_cos - float(max_delta_cos))
+                    cos_warnings.append(
                         {
                             "members": list(subset),
                             "k": k,
                             "max_pair_cos": round(max_pair_cos, 5),
-                            "reason": f"max_pair_cos {max_pair_cos:.3f} > {max_delta_cos:.3f}",
+                            "soft_penalty": round(cos_pen, 6),
+                            "warning": (
+                                f"soft weight-cosine warning: max_pair_cos={max_pair_cos:.3f} "
+                                f"> {max_delta_cos:.3f} (retained for behavioral evaluation)"
+                            ),
                         }
                     )
-                    continue
 
             ens_lg = combine_ensemble_logits(
                 [member_logits[m] for m in subset], cand_mask, mode=mode
@@ -513,10 +574,29 @@ def rank_ensemble_subsets_from_logits(
                 )
                 delta_C = float(critic_info["critic_lp_gap"]) - primary_C
 
+            phase_disagree_summary: Dict[str, float] = {}
+            sub_disagree_summary: Dict[str, float] = {}
             if len(subset) >= 2:
                 pair_divs = [_pair_div(a, b) for a, b in itertools.combinations(subset, 2)]
                 mean_jsd = float(np.mean([d["mean_jsd"] for d in pair_divs]))
                 mean_disagree = float(np.mean([d["top1_disagree"] for d in pair_divs]))
+                for pname in ("early", "mid", "late"):
+                    pvals = [
+                        float(d["by_phase"][pname]["top1_disagree"])
+                        for d in pair_divs
+                        if pname in d.get("by_phase", {})
+                    ]
+                    if pvals:
+                        phase_disagree_summary[pname] = round(float(np.mean(pvals)), 5)
+                all_subs = sorted({sk for d in pair_divs for sk in d.get("by_subsystem", {}).keys()})
+                for sk in all_subs:
+                    svals = [
+                        float(d["by_subsystem"][sk]["top1_disagree"])
+                        for d in pair_divs
+                        if sk in d.get("by_subsystem", {})
+                    ]
+                    if svals:
+                        sub_disagree_summary[sk] = round(float(np.mean(svals)), 5)
             else:
                 mean_jsd = 0.0
                 mean_disagree = 0.0
@@ -525,6 +605,8 @@ def rank_ensemble_subsets_from_logits(
                 delta_D
                 + (float(critic_weight) * delta_C if critic_advantages is not None else 0.0)
                 + float(diversity_weight) * mean_jsd
+                + float(disagreement_weight) * mean_disagree
+                - cos_pen
             )
             rec: Dict[str, Any] = {
                 "members": list(subset),
@@ -535,7 +617,11 @@ def rank_ensemble_subsets_from_logits(
                 "margin": margin,
                 "mean_pair_jsd": round(mean_jsd, 6),
                 "mean_pair_top1_disagree": round(mean_disagree, 5),
+                "phase_disagreement": phase_disagree_summary,
+                "subsystem_disagreement": sub_disagree_summary,
                 "max_pair_cos": round(max_pair_cos, 5) if max_pair_cos is not None else None,
+                "cos_warning": cos_warning,
+                "cos_soft_penalty": round(cos_pen, 6),
             }
             if critic_info is not None:
                 rec["critic"] = critic_info
@@ -550,10 +636,13 @@ def rank_ensemble_subsets_from_logits(
     return {
         "primary_name": primary_name,
         "mode": mode,
+        "hard_cos_reject": bool(hard_cos_reject),
+        "max_delta_cos": float(max_delta_cos),
         "singles": singles,
         "pairwise_diversity": pairwise_div,
         "ranked_subsets": ranked,
         "rejected_correlated": rejected_correlated,
+        "cos_warnings": cos_warnings,
     }
 
 
@@ -733,33 +822,109 @@ def extract_behavioral_descriptor(
     )
 
 
+def _row_phase_label(row: Mapping[str, Any]) -> str:
+    """Resolve canonical game phase (`early`, `mid`, `late`) from explicit `phase` or turn fields."""
+    raw_phase = row.get("phase")
+    if raw_phase is not None and str(raw_phase).strip():
+        p = str(raw_phase).strip().lower()
+        if p in ("early", "mid", "late"):
+            return p
+    for key in ("cap_loss_turn", "end_turn", "turn"):
+        v = row.get(key)
+        if v is not None:
+            try:
+                iv = int(v)
+                if iv > 0:
+                    return classify_game_phase(iv)
+            except (TypeError, ValueError):
+                pass
+    return "mid"
+
+
+def _row_turn_value(row: Mapping[str, Any]) -> Optional[int]:
+    for key in ("end_turn", "turn", "cap_loss_turn"):
+        v = row.get(key)
+        if v is not None:
+            try:
+                iv = int(v)
+                if iv > 0:
+                    return iv
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
 def compute_seed_complementarity(
     policy_rows: Mapping[str, Sequence[Mapping[str, Any]]],
 ) -> Dict[str, Any]:
-    """Compute aligned-seed win complementarity, discordant flips, and union ceiling across policies."""
+    """Compute aligned-seed behavioral complementarity across policies.
+
+    Measures:
+      - Discordant-win union lift (`a_only_wins`, `b_only_wins`, `union_wr`, `marginal_union_gain_pp`)
+      - Error-set decorrelation (`error_jaccard_distance = 1 - |L_a ∩ L_b| / |L_a ∪ L_b|`)
+      - Map-type complementarity (per-map WR divergence & map-routed gain across Pangaea/Continents/Archipelago)
+      - Phase-loss disagreement (`early <= T80`, `mid T81-T180`, `late > T180` failure-phase TV distance)
+    """
     names = list(policy_rows.keys())
-    seed_wins: Dict[str, Dict[Tuple[str, int], bool]] = {}
+    seed_rows: Dict[str, Dict[Tuple[str, int], Mapping[str, Any]]] = {}
     for name, rows in policy_rows.items():
-        mp: Dict[Tuple[str, int], bool] = {}
+        mp: Dict[Tuple[str, int], Mapping[str, Any]] = {}
         for r in rows:
             if not is_valid_fow_game_row(r):
                 continue
             if "seed" not in r:
                 continue
             key = (str(r.get("difficulty", "unknown")).strip().lower(), int(r["seed"]))
-            mp[key] = _row_won(r)
-        seed_wins[name] = mp
+            mp[key] = r
+        seed_rows[name] = mp
 
-    shared_keys = set.intersection(*(set(v.keys()) for v in seed_wins.values())) if names else set()
+    shared_keys = set.intersection(*(set(v.keys()) for v in seed_rows.values())) if names else set()
     shared_sorted = sorted(shared_keys)
     n_shared = len(shared_sorted)
 
     indiv_wr: Dict[str, float] = {}
     win_vecs: Dict[str, np.ndarray] = {}
+    per_map_wr: Dict[str, Dict[str, float]] = {}
+    per_phase_loss_profile: Dict[str, Dict[str, float]] = {}
+
+    # Canonical map per shared seed (read from first policy having a non-empty map label)
+    seed_maps: Dict[Tuple[str, int], str] = {}
+    for k in shared_sorted:
+        m_val = "unknown"
+        for name in names:
+            raw_m = str(seed_rows[name][k].get("map", "")).strip().lower()
+            if raw_m:
+                m_val = raw_m
+                break
+        seed_maps[k] = m_val
+
+    unique_maps = sorted(set(seed_maps.values()))
+
     for name in names:
-        vec = np.array([1 if seed_wins[name][k] else 0 for k in shared_sorted], dtype=np.int8)
+        vec = np.array([1 if _row_won(seed_rows[name][k]) else 0 for k in shared_sorted], dtype=np.int8)
         win_vecs[name] = vec
         indiv_wr[name] = round(float(np.mean(vec)) if n_shared else 0.0, 6)
+
+        m_wr: Dict[str, float] = {}
+        for m in unique_maps:
+            m_idxs = [i for i, k in enumerate(shared_sorted) if seed_maps[k] == m]
+            if m_idxs:
+                m_wr[m] = round(float(np.mean(vec[m_idxs])), 6)
+        per_map_wr[name] = m_wr
+
+        phase_counts = {"early": 0, "mid": 0, "late": 0}
+        n_lost = 0
+        for i, k in enumerate(shared_sorted):
+            if vec[i] == 0:
+                n_lost += 1
+                phase_counts[_row_phase_label(seed_rows[name][k])] += 1
+        if n_lost > 0:
+            per_phase_loss_profile[name] = {
+                p: round(float(phase_counts[p]) / float(n_lost), 5)
+                for p in ("early", "mid", "late")
+            }
+        else:
+            per_phase_loss_profile[name] = {"early": 0.0, "mid": 0.0, "late": 0.0}
 
     pairwise: Dict[str, Dict[str, Any]] = {}
     for a, b in itertools.combinations(names, 2):
@@ -769,15 +934,48 @@ def compute_seed_complementarity(
         both = int(np.sum((va == 1) & (vb == 1)))
         union = a_only + b_only + both
         best_single = max(int(np.sum(va)), int(np.sum(vb)))
+
+        # Error-set Jaccard distance on lost seeds (1.0 = disjoint failures, 0.0 = identical failures)
+        la = va == 0
+        lb = vb == 0
+        err_inter = int(np.sum(la & lb))
+        err_union = int(np.sum(la | lb))
+        err_jaccard_dist = (1.0 - float(err_inter) / float(err_union)) if err_union > 0 else 0.0
+
+        # Map-type complementarity (mean |WR_a(m) - WR_b(m)| across shared maps + pairwise map-routed lift)
+        map_diffs: List[float] = []
+        map_routed_wins = 0.0
+        for m in unique_maps:
+            m_idxs = [i for i, k in enumerate(shared_sorted) if seed_maps[k] == m]
+            if not m_idxs:
+                continue
+            wa = float(np.mean(va[m_idxs]))
+            wb = float(np.mean(vb[m_idxs]))
+            map_diffs.append(abs(wa - wb))
+            map_routed_wins += max(wa, wb) * len(m_idxs)
+        map_comp = float(np.mean(map_diffs)) if map_diffs else 0.0
+        map_routed_wr = map_routed_wins / max(1, n_shared)
+        map_routed_gain_pp = 100.0 * (map_routed_wr - float(best_single) / max(1, n_shared))
+
+        # Phase-loss profile disagreement (Total Variation distance in [0, 1])
+        pa = per_phase_loss_profile[a]
+        pb = per_phase_loss_profile[b]
+        phase_tv = 0.5 * sum(abs(pa[p] - pb[p]) for p in ("early", "mid", "late"))
+
         pairwise[f"{a}__vs__{b}"] = {
             "n_shared": n_shared,
             "a_only_wins": a_only,
             "b_only_wins": b_only,
             "both_wins": both,
             "discordant": a_only + b_only,
+            "discordant_rate": round(float(a_only + b_only) / max(1, n_shared), 5),
             "union_wins": union,
             "union_wr": round(float(union) / max(1, n_shared), 6),
             "marginal_union_gain_pp": round(100.0 * float(union - best_single) / max(1, n_shared), 3),
+            "error_jaccard_distance": round(err_jaccard_dist, 5),
+            "map_complementarity": round(map_comp, 5),
+            "map_routed_gain_pp": round(map_routed_gain_pp, 3),
+            "phase_loss_disagreement": round(phase_tv, 5),
         }
 
     all_union = (
@@ -789,9 +987,282 @@ def compute_seed_complementarity(
         "names": names,
         "n_shared_seeds": n_shared,
         "individual_shared_wr": indiv_wr,
+        "per_map_wr": per_map_wr,
+        "per_phase_loss_profile": per_phase_loss_profile,
         "all_union_wins": all_union,
         "all_union_wr": round(float(all_union) / max(1, n_shared), 6),
         "pairwise": pairwise,
+    }
+
+
+def _evaluate_stratified_routing(
+    names: Sequence[str],
+    shared_sorted: Sequence[Tuple[str, int]],
+    win_vecs: Mapping[str, np.ndarray],
+    cap_kept_rates: Mapping[str, float],
+    overall_wrs: Mapping[str, float],
+    strata_by_idx: Sequence[str],
+    *,
+    min_stratum_games: int = 2,
+    cv_leave_one_out: bool = True,
+) -> Dict[str, Any]:
+    """Evaluate specialist routing across discrete strata (map or game phase) vs uniform averaging."""
+    n_shared = len(shared_sorted)
+    if n_shared == 0 or not names:
+        return {
+            "routing_table": {},
+            "n_distinct_specialists": 0,
+            "routed_wr": 0.0,
+            "loo_cv_wr": 0.0,
+            "expected_wr_gain_vs_uniform_pp": 0.0,
+            "expected_wr_gain_vs_best_single_pp": 0.0,
+            "loo_gain_vs_uniform_pp": 0.0,
+            "loo_gain_vs_best_single_pp": 0.0,
+            "beats_uniform_avg": False,
+            "beats_best_single": False,
+        }
+
+    best_overall = max(names, key=lambda n: (overall_wrs[n], cap_kept_rates[n], n))
+    best_single_wr = float(overall_wrs[best_overall])
+    uniform_avg_wr = float(np.mean([overall_wrs[n] for n in names]))
+
+    stratum_indices: Dict[str, List[int]] = {}
+    for idx, st in enumerate(strata_by_idx):
+        stratum_indices.setdefault(st, []).append(idx)
+
+    routing_table: Dict[str, Dict[str, Any]] = {}
+    routed_wins = 0
+    for st in sorted(stratum_indices.keys()):
+        idxs = stratum_indices[st]
+        st_wrs = {n: float(np.mean(win_vecs[n][idxs])) for n in names}
+        st_unif = float(np.mean(list(st_wrs.values())))
+        st_best_single_on_stratum = float(st_wrs[best_overall])
+        if len(idxs) >= max(1, int(min_stratum_games)):
+            specialist = max(
+                names,
+                key=lambda n: (st_wrs[n], overall_wrs[n], cap_kept_rates[n]),
+            )
+        else:
+            specialist = best_overall
+        spec_wr = st_wrs[specialist]
+        routed_wins += int(np.sum(win_vecs[specialist][idxs]))
+        routing_table[st] = {
+            "specialist": specialist,
+            "n_seeds": len(idxs),
+            "specialist_wr": round(spec_wr, 6),
+            "uniform_avg_wr": round(st_unif, 6),
+            "global_champion_wr": round(st_best_single_on_stratum, 6),
+            "gain_vs_uniform_pp": round(100.0 * (spec_wr - st_unif), 3),
+            "gain_vs_best_single_pp": round(100.0 * (spec_wr - st_best_single_on_stratum), 3),
+        }
+
+    routed_wr = float(routed_wins) / float(n_shared)
+
+    # Leave-one-seed-out CV to verify specialist routing is not tiny-sample overfitting
+    loo_wins = 0
+    if cv_leave_one_out:
+        for i in range(n_shared):
+            st = strata_by_idx[i]
+            others = [j for j in stratum_indices[st] if j != i]
+            if len(others) >= max(1, int(min_stratum_games) - 1):
+                chosen = max(
+                    names,
+                    key=lambda n: (
+                        float(np.mean(win_vecs[n][others])),
+                        overall_wrs[n],
+                        cap_kept_rates[n],
+                    ),
+                )
+            else:
+                chosen = best_overall
+            loo_wins += int(win_vecs[chosen][i])
+        loo_cv_wr = float(loo_wins) / float(n_shared)
+    else:
+        loo_cv_wr = routed_wr
+
+    distinct_specialists = sorted({v["specialist"] for v in routing_table.values()})
+    gain_unif_pp = 100.0 * (routed_wr - uniform_avg_wr)
+    gain_single_pp = 100.0 * (routed_wr - best_single_wr)
+    loo_gain_unif_pp = 100.0 * (loo_cv_wr - uniform_avg_wr)
+    loo_gain_single_pp = 100.0 * (loo_cv_wr - best_single_wr)
+
+    eval_wr = loo_cv_wr if cv_leave_one_out else routed_wr
+    return {
+        "routing_table": routing_table,
+        "distinct_specialists": distinct_specialists,
+        "n_distinct_specialists": len(distinct_specialists),
+        "routed_wr": round(routed_wr, 6),
+        "loo_cv_wr": round(loo_cv_wr, 6),
+        "expected_wr_gain_vs_uniform_pp": round(gain_unif_pp, 3),
+        "expected_wr_gain_vs_best_single_pp": round(gain_single_pp, 3),
+        "loo_gain_vs_uniform_pp": round(loo_gain_unif_pp, 3),
+        "loo_gain_vs_best_single_pp": round(loo_gain_single_pp, 3),
+        "beats_uniform_avg": bool(eval_wr > uniform_avg_wr + 1e-9),
+        "beats_best_single": bool(eval_wr > best_single_wr + 1e-9),
+    }
+
+
+def score_behavioral_moe_routing(
+    models_by_name: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    min_stratum_games: int = 2,
+    cv_leave_one_out: bool = True,
+) -> Dict[str, Any]:
+    """Evaluate map-gated and phase-gated MoE specialist routing vs uniform `1/K` averaging.
+
+    Prevents specialist dilution: when model A dominates Pangaea and model B dominates
+    Archipelago, uniform `1/K` averaging dilutes both specialists, whereas map-gated routing
+    dispatches each certified specialist directly without online search.
+
+    Uses strict FoW-clean valid rows (`cp_leak == 0`) aligned on exact `(difficulty, seed)` keys
+    and reports both in-sample and leave-one-seed-out CV expected WR gains.
+    """
+    names = list(models_by_name.keys())
+    if not names:
+        raise ValueError("models_by_name must contain at least 1 model")
+
+    seed_rows: Dict[str, Dict[Tuple[str, int], Mapping[str, Any]]] = {}
+    for name, rows in models_by_name.items():
+        mp: Dict[Tuple[str, int], Mapping[str, Any]] = {}
+        for r in rows:
+            if not is_valid_fow_game_row(r) or "seed" not in r:
+                continue
+            key = (str(r.get("difficulty", "unknown")).strip().lower(), int(r["seed"]))
+            mp[key] = r
+        seed_rows[name] = mp
+
+    shared_sorted = sorted(set.intersection(*(set(v.keys()) for v in seed_rows.values())))
+    n_shared = len(shared_sorted)
+    if n_shared == 0:
+        raise ValueError("models_by_name has 0 shared valid zero-leak seeds")
+
+    win_vecs: Dict[str, np.ndarray] = {}
+    overall_wrs: Dict[str, float] = {}
+    cap_kept_rates: Dict[str, float] = {}
+    for name in names:
+        vec = np.array([1 if _row_won(seed_rows[name][k]) else 0 for k in shared_sorted], dtype=np.int8)
+        win_vecs[name] = vec
+        overall_wrs[name] = float(np.mean(vec))
+        cap_kept_rates[name] = float(
+            np.mean([0.0 if _row_cap_lost(seed_rows[name][k]) else 1.0 for k in shared_sorted])
+        )
+
+    best_single_model = max(names, key=lambda n: (overall_wrs[n], cap_kept_rates[n], n))
+    best_single_wr = float(overall_wrs[best_single_model])
+    uniform_avg_wr = float(np.mean([overall_wrs[n] for n in names]))
+
+    # Majority-vote & oracle-union reference points on aligned seeds
+    stacked = np.stack([win_vecs[n] for n in names], axis=0)  # [K, N]
+    k_models = len(names)
+    votes = np.sum(stacked, axis=0)
+    maj_thresh = k_models / 2.0
+    maj_wins = np.where(
+        votes > maj_thresh,
+        1,
+        np.where(votes < maj_thresh, 0, win_vecs[best_single_model]),
+    )
+    majority_vote_wr = float(np.mean(maj_wins))
+    oracle_union_wr = float(np.mean(np.any(stacked > 0, axis=0)))
+
+    # Map strata per shared seed
+    map_strata: List[str] = []
+    phase_strata: List[str] = []
+    for k in shared_sorted:
+        m_val = "unknown"
+        explicit_phase: Optional[str] = None
+        turns_for_seed: List[int] = []
+        for n in names:
+            row = seed_rows[n][k]
+            if m_val == "unknown":
+                raw_m = str(row.get("map", "")).strip().lower()
+                if raw_m:
+                    m_val = raw_m
+            if explicit_phase is None and row.get("phase") is not None:
+                p_str = str(row.get("phase")).strip().lower()
+                if p_str in ("early", "mid", "late"):
+                    explicit_phase = p_str
+            tv = _row_turn_value(row)
+            if tv is not None:
+                turns_for_seed.append(tv)
+        map_strata.append(m_val)
+        if explicit_phase is not None:
+            phase_strata.append(explicit_phase)
+        elif turns_for_seed:
+            phase_strata.append(classify_game_phase(int(round(float(np.median(turns_for_seed))))))
+        else:
+            phase_strata.append("mid")
+
+    map_routing = _evaluate_stratified_routing(
+        names,
+        shared_sorted,
+        win_vecs,
+        cap_kept_rates,
+        overall_wrs,
+        map_strata,
+        min_stratum_games=min_stratum_games,
+        cv_leave_one_out=cv_leave_one_out,
+    )
+    phase_routing = _evaluate_stratified_routing(
+        names,
+        shared_sorted,
+        win_vecs,
+        cap_kept_rates,
+        overall_wrs,
+        phase_strata,
+        min_stratum_games=min_stratum_games,
+        cv_leave_one_out=cv_leave_one_out,
+    )
+
+    map_score = float(map_routing["loo_cv_wr"] if cv_leave_one_out else map_routing["routed_wr"])
+    phase_score = float(phase_routing["loo_cv_wr"] if cv_leave_one_out else phase_routing["routed_wr"])
+    best_routed_wr = max(map_score, phase_score)
+    dilution_loss_pp = round(max(0.0, (best_routed_wr - uniform_avg_wr) * 100.0), 3)
+
+    if (
+        map_routing["n_distinct_specialists"] >= 2
+        and map_routing["beats_uniform_avg"]
+        and map_routing["beats_best_single"]
+        and map_score >= phase_score
+    ):
+        rec_strategy = "map_gated_moe"
+        rec_reason = (
+            f"Map-gated MoE routing ({map_routing['n_distinct_specialists']} specialists) achieves "
+            f"{100.0 * map_score:.1f}% CV WR (+{map_routing['loo_gain_vs_uniform_pp']:.1f}pp vs 1/K uniform, "
+            f"+{map_routing['loo_gain_vs_best_single_pp']:.1f}pp vs best single {best_single_model})."
+        )
+    elif (
+        phase_routing["n_distinct_specialists"] >= 2
+        and phase_routing["beats_uniform_avg"]
+        and phase_routing["beats_best_single"]
+    ):
+        rec_strategy = "phase_gated_moe"
+        rec_reason = (
+            f"Phase-gated MoE routing ({phase_routing['n_distinct_specialists']} specialists) achieves "
+            f"{100.0 * phase_score:.1f}% CV WR (+{phase_routing['loo_gain_vs_uniform_pp']:.1f}pp vs 1/K uniform, "
+            f"+{phase_routing['loo_gain_vs_best_single_pp']:.1f}pp vs best single {best_single_model})."
+        )
+    else:
+        rec_strategy = "uniform_ensemble_or_single"
+        rec_reason = (
+            f"No multi-specialist routing beat both uniform average ({100.0 * uniform_avg_wr:.1f}%) "
+            f"and best single {best_single_model} ({100.0 * best_single_wr:.1f}%) under LOO-CV."
+        )
+
+    return {
+        "n_models": k_models,
+        "models": names,
+        "n_shared_seeds": n_shared,
+        "individual_wr": {n: round(overall_wrs[n], 6) for n in names},
+        "uniform_avg_wr": round(uniform_avg_wr, 6),
+        "best_single_model": best_single_model,
+        "best_single_wr": round(best_single_wr, 6),
+        "majority_vote_wr": round(majority_vote_wr, 6),
+        "oracle_union_wr": round(oracle_union_wr, 6),
+        "dilution_loss_pp": dilution_loss_pp,
+        "map_routing": map_routing,
+        "phase_routing": phase_routing,
+        "recommended_strategy": rec_strategy,
+        "recommendation_reason": rec_reason,
     }
 
 
@@ -802,12 +1273,20 @@ def select_complementary_ensemble(
     min_wr_ratio: float = 0.70,
     weight_cos_matrix: Optional[Mapping[str, Mapping[str, float]]] = None,
     max_delta_cos: float = 0.55,
+    hard_cos_reject: bool = False,
+    cos_soft_penalty: float = 0.01,
+    error_decorr_weight: float = 0.08,
+    map_comp_weight: float = 0.08,
     bd_diversity_bonus: float = 0.05,
     checkpoint_paths: Optional[Mapping[str, Path | str]] = None,
     mode: str = "prob",
 ) -> Dict[str, Any]:
-    """Greedy submodular selector for `ensK` maximizing complementary union win rate + BD diversity
-    subject to a hard quality floor (`wr >= min_wr_ratio * best_wr`) and orthogonality ceiling.
+    """Greedy submodular selector for `ensK` prioritizing behavioral complementarity first:
+    discordant-win union lift, error-set Jaccard decorrelation, map/phase complementarity,
+    and 6D BD novelty, subject to a hard quality floor (`wr >= min_wr_ratio * best_wr`).
+
+    Weight-delta cosine (`cos > max_delta_cos`) defaults to a soft diagnostic warning + mild
+    tie-breaker (`hard_cos_reject=False`); set `hard_cos_reject=True` for strict rejection.
     """
     comp = compute_seed_complementarity(policy_rows)
     names = comp["names"]
@@ -824,6 +1303,10 @@ def select_complementary_ensemble(
     indiv_wr = comp["individual_shared_wr"]
     best_wr = max(indiv_wr.values())
     wr_floor = float(min_wr_ratio) * best_wr
+
+    def _pair_comp(a: str, b: str) -> Dict[str, Any]:
+        k1 = f"{a}__vs__{b}"
+        return comp["pairwise"][k1] if k1 in comp["pairwise"] else comp["pairwise"][f"{b}__vs__{a}"]
 
     # Reconstruct binary win vectors on exact shared seeds
     seed_wins: Dict[str, Dict[Tuple[str, int], bool]] = {}
@@ -854,10 +1337,17 @@ def select_complementary_ensemble(
             "added": selected[0],
             "union_wr": round(float(np.mean(covered)), 6),
             "marginal_union_pp": 0.0,
+            "mean_error_jaccard_distance": 0.0,
+            "mean_map_complementarity": 0.0,
+            "mean_phase_disagreement": 0.0,
             "mean_bd_dist": 0.0,
+            "cos_warning": False,
         }
     ]
     skipped: List[Dict[str, Any]] = []
+    skipped_seen: set[str] = set()
+    cos_warnings: List[Dict[str, Any]] = []
+    cos_warn_seen: set[Tuple[str, float]] = set()
 
     target_k = min(int(max_k), len(names), MAX_V17_ENSEMBLE_MEMBERS)
     while len(selected) < target_k:
@@ -869,26 +1359,69 @@ def select_complementary_ensemble(
             if cand in selected:
                 continue
             if indiv_wr[cand] + 1e-12 < wr_floor:
-                skipped.append({"name": cand, "reason": f"wr {indiv_wr[cand]:.4f} < floor {wr_floor:.4f}"})
+                if cand not in skipped_seen:
+                    skipped.append({"name": cand, "reason": f"wr {indiv_wr[cand]:.4f} < floor {wr_floor:.4f}"})
+                    skipped_seen.add(cand)
                 continue
+
+            max_cos: Optional[float] = None
+            cos_warn = False
+            cos_pen = 0.0
             if weight_cos_matrix is not None:
                 max_cos = max(float(weight_cos_matrix.get(cand, {}).get(s, 0.0)) for s in selected)
                 if max_cos > float(max_delta_cos):
-                    skipped.append({"name": cand, "reason": f"max_cos {max_cos:.3f} > {max_delta_cos:.3f}"})
-                    continue
+                    if hard_cos_reject:
+                        if cand not in skipped_seen:
+                            skipped.append({"name": cand, "reason": f"max_cos {max_cos:.3f} > {max_delta_cos:.3f}"})
+                            skipped_seen.add(cand)
+                        continue
+                    cos_warn = True
+                    cos_pen = float(cos_soft_penalty) * (max_cos - float(max_delta_cos))
+                    wk = (cand, round(max_cos, 4))
+                    if wk not in cos_warn_seen:
+                        cos_warnings.append(
+                            {
+                                "name": cand,
+                                "max_cos": round(max_cos, 5),
+                                "soft_penalty": round(cos_pen, 6),
+                                "warning": (
+                                    f"soft weight-cosine warning: max_cos={max_cos:.3f} > "
+                                    f"{max_delta_cos:.3f} (retained for behavioral complementarity)"
+                                ),
+                            }
+                        )
+                        cos_warn_seen.add(wk)
 
             new_cov = np.maximum(covered, win_vecs[cand])
             marg_union = float(np.mean(new_cov) - np.mean(covered))
+            pair_stats = [_pair_comp(cand, s) for s in selected]
+            mean_err_jaccard = float(np.mean([p["error_jaccard_distance"] for p in pair_stats]))
+            mean_map_comp = float(np.mean([p["map_complementarity"] for p in pair_stats]))
+            mean_phase_dis = float(np.mean([p["phase_loss_disagreement"] for p in pair_stats]))
             mean_bd_dist = float(np.mean([np.linalg.norm(bd_norm[cand] - bd_norm[s]) for s in selected]))
-            # Reward marginal union win lift + quality + BD novelty
-            obj = marg_union + 0.25 * indiv_wr[cand] + float(bd_diversity_bonus) * (mean_bd_dist / math.sqrt(len(BD_KEYS)))
+
+            # Behavioral complementarity first: discordant union lift + error decorrelation + map/phase specialization + BD novelty
+            obj = (
+                marg_union
+                + 0.25 * indiv_wr[cand]
+                + float(error_decorr_weight) * mean_err_jaccard
+                + float(map_comp_weight) * mean_map_comp
+                + 0.04 * mean_phase_dis
+                + float(bd_diversity_bonus) * (mean_bd_dist / math.sqrt(len(BD_KEYS)))
+                - cos_pen
+            )
             if obj > best_obj:
                 best_obj = obj
                 best_cand = cand
                 best_meta = {
                     "union_wr": round(float(np.mean(new_cov)), 6),
                     "marginal_union_pp": round(100.0 * marg_union, 3),
+                    "mean_error_jaccard_distance": round(mean_err_jaccard, 5),
+                    "mean_map_complementarity": round(mean_map_comp, 5),
+                    "mean_phase_disagreement": round(mean_phase_dis, 5),
                     "mean_bd_dist": round(mean_bd_dist, 4),
+                    "max_pair_cos": round(max_cos, 5) if max_cos is not None else None,
+                    "cos_warning": cos_warn,
                     "objective": round(obj, 6),
                 }
 
@@ -898,13 +1431,17 @@ def select_complementary_ensemble(
         covered = np.maximum(covered, win_vecs[best_cand])
         steps.append({"step": len(selected), "added": best_cand, **best_meta})
 
+    moe_routing = score_behavioral_moe_routing(policy_rows)
     out: Dict[str, Any] = {
         "selected_members": selected,
         "k": len(selected),
         "wr_floor": round(wr_floor, 6),
+        "hard_cos_reject": bool(hard_cos_reject),
         "selection_trace": steps,
         "skipped": skipped,
+        "cos_warnings": cos_warnings,
         "complementarity": comp,
+        "moe_routing": moe_routing,
         "descriptors": {n: bds[n].to_dict() for n in names},
     }
     if checkpoint_paths is not None and all(m in checkpoint_paths for m in selected):
@@ -1130,6 +1667,7 @@ def screen_checkpoints_on_shards(
     max_rows_per_shard: int = 4000,
     batch_size: int = 256,
     max_delta_cos: float = 0.55,
+    hard_cos_reject: bool = False,
     device: Optional[torch.device] = None,
 ) -> Dict[str, Any]:
     """Run `$0` zero-rollout `ensK` screening across `.cvfc` models on held-out FoW `.npz` shards."""
@@ -1219,7 +1757,9 @@ def screen_checkpoints_on_shards(
     critic_adv: Optional[np.ndarray] = None
     if critic_pt is not None and critic_base_ckpt is not None:
         critic = critic_awr.load_frozen_value_critic(critic_pt, critic_base_ckpt, device=dev)
-        win_p, cap_p = vc._predict_all(critic, batch, device=dev, batch_size=batch_size, use_bf16=use_bf16)
+        win_lg, cap_lg = vc._predict_all(critic, batch, device=dev, batch_size=batch_size, use_bf16=use_bf16)
+        win_p = 1.0 / (1.0 + np.exp(-np.clip(win_lg, -30.0, 30.0)))
+        cap_p = 1.0 / (1.0 + np.exp(-np.clip(cap_lg, -30.0, 30.0)))
         ep_ids = batch.get("episode_id", batch["source_seed"])
         turns = batch.get("turn", np.zeros(n_rows, dtype=np.int32))
         raw_adv, _, _ = critic_awr.compute_episode_critic_advantages(
@@ -1245,9 +1785,11 @@ def screen_checkpoints_on_shards(
         min_k=min_k,
         max_k=max_k,
         sub_ids=batch.get("sub_id"),
+        turns=batch.get("turn"),
         critic_advantages=critic_adv,
         weight_cos_matrix=cos_mat,
         max_delta_cos=max_delta_cos,
+        hard_cos_reject=hard_cos_reject,
         member_paths=named_ckpts,
     )
     if ortho_report is not None:
@@ -1283,17 +1825,34 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_scr.add_argument("--min-k", type=int, default=2)
     p_scr.add_argument("--max-k", type=int, default=4)
     p_scr.add_argument("--max-rows-per-shard", type=int, default=4000)
-    p_scr.add_argument("--max-cos", type=float, default=0.55)
+    p_scr.add_argument("--max-cos", type=float, default=0.55, help="Soft weight-cosine diagnostic threshold")
+    p_scr.add_argument(
+        "--hard-max-cos",
+        action="store_true",
+        help="Opt-in strict rejection of subsets with max_pair_cos > --max-cos (default: soft warning)",
+    )
     p_scr.add_argument("--out-json", type=Path, default=None)
 
-    p_qd = sub.add_parser("qd-archive", help="Build 6D BDs, seed complementarity & MAP-Elites archive from eval_games.jsonl")
+    p_qd = sub.add_parser("qd-archive", help="Build 6D BDs, seed complementarity, MoE routing & MAP-Elites archive from eval_games.jsonl")
     p_qd.add_argument("--arms", nargs="+", required=True, help="name=eval_games.jsonl entries")
     p_qd.add_argument("--ckpts", nargs="*", default=(), help="Optional name=path.cvfc entries for v17 env export")
     p_qd.add_argument("--archive-json", type=Path, default=None, help="Optional persistent MAP-Elites archive JSON")
     p_qd.add_argument("--max-k", type=int, default=3)
     p_qd.add_argument("--min-wr-ratio", type=float, default=0.70)
+    p_qd.add_argument("--max-cos", type=float, default=0.55)
+    p_qd.add_argument(
+        "--hard-max-cos",
+        action="store_true",
+        help="Opt-in strict weight-cosine rejection (default: behavioral complementarity first)",
+    )
     p_qd.add_argument("--mode", choices=("prob", "logit"), default="prob")
     p_qd.add_argument("--out-json", type=Path, default=None)
+
+    p_moe = sub.add_parser("moe-routing", help="Score map- & phase-gated behavioral MoE specialist routing vs uniform averaging")
+    p_moe.add_argument("--arms", nargs="+", required=True, help="name=eval_games.jsonl entries")
+    p_moe.add_argument("--min-stratum-games", type=int, default=2)
+    p_moe.add_argument("--no-loo-cv", action="store_true", help="Disable leave-one-seed-out cross-validation")
+    p_moe.add_argument("--out-json", type=Path, default=None)
 
     args = parser.parse_args(argv)
     result: Dict[str, Any]
@@ -1316,6 +1875,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_k=args.max_k,
             max_rows_per_shard=args.max_rows_per_shard,
             max_delta_cos=args.max_cos,
+            hard_cos_reject=bool(args.hard_max_cos),
         )
     elif args.cmd == "qd-archive":
         named_arms = _parse_named_paths(args.arms)
@@ -1325,6 +1885,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             policy_rows,
             max_k=args.max_k,
             min_wr_ratio=args.min_wr_ratio,
+            max_delta_cos=args.max_cos,
+            hard_cos_reject=bool(args.hard_max_cos),
             checkpoint_paths=named_ckpts,
             mode=args.mode,
         )
@@ -1336,6 +1898,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             arch.save(args.archive_json)
             result["archive_updates"] = updates
             result["archive_recommended_elites"] = [e.name for e in arch.recommend_diverse_elites(max_k=args.max_k)]
+    elif args.cmd == "moe-routing":
+        named_arms = _parse_named_paths(args.arms)
+        policy_rows = {k: load_eval_games_jsonl(v) for k, v in named_arms.items()}
+        result = score_behavioral_moe_routing(
+            policy_rows,
+            min_stratum_games=args.min_stratum_games,
+            cv_leave_one_out=(not args.no_loo_cv),
+        )
     else:
         raise AssertionError(f"Unhandled cmd {args.cmd}")
 

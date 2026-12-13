@@ -30,6 +30,8 @@ def _make_game_row(
     difficulty: str = "immortal",
     won: bool = False,
     cap_lost: bool = False,
+    end_turn: int = 220,
+    phase: str | None = None,
     kills: int = 10,
     losses: int = 10,
     nav_k: int = 2,
@@ -40,12 +42,13 @@ def _make_game_row(
     summary_valid: bool = True,
     rc: int = 0,
 ) -> Dict[str, Any]:
-    return {
+    d: Dict[str, Any] = {
         "seed": seed,
         "map": map_name,
         "difficulty": difficulty,
         "official_win": won,
         "cap_lost": cap_lost,
+        "end_turn": end_turn,
         "major_combat_kills": kills,
         "major_combat_losses": losses,
         "units_killed_naval": nav_k,
@@ -56,6 +59,9 @@ def _make_game_row(
         "summary_valid": summary_valid,
         "rc": rc,
     }
+    if phase is not None:
+        d["phase"] = phase
+    return d
 
 
 def test_combine_ensemble_logits_matches_cpp_prob_and_logit_specs() -> None:
@@ -134,7 +140,7 @@ def test_scoped_weight_orthogonality_detects_orthogonal_vs_correlated_siblings()
     )
 
 
-def test_rank_ensemble_subsets_rewards_complementary_ens3_and_blocks_correlated_sibling() -> None:
+def test_rank_ensemble_subsets_behavioral_first_and_opt_in_hard_cos() -> None:
     # 12 mixed openings (6 openings x 2 episodes each: 1 win, 1 loss), 2 rows per episode -> 24 rows
     n_rows = 24
     cand_mask = torch.tensor([[True, True, True, False]] * n_rows, dtype=torch.bool)
@@ -143,6 +149,7 @@ def test_rank_ensemble_subsets_rewards_complementary_ens3_and_blocks_correlated_
     official_outcome = np.tile(np.array([1, 1, 0, 0], dtype=np.int8), 6)
     action_idx = np.tile(np.array([0, 0, 1, 1], dtype=np.int64), 6)
     sub_id = np.tile(np.array([1, 8, 1, 8], dtype=np.int64), 6)
+    turns = np.tile(np.array([45, 130, 60, 210], dtype=np.int32), 6)
     # Pure-critic advantages (positive on winning rows, negative on losing rows)
     critic_adv = np.tile(np.array([+0.25, +0.20, -0.25, -0.20], dtype=np.float64), 6)
 
@@ -166,7 +173,7 @@ def test_rank_ensemble_subsets_rewards_complementary_ens3_and_blocks_correlated_
             lg_bridge[i, :3] = torch.tensor([0.5, 0.0, -0.5])
             lg_trunk[i, :3] = torch.tensor([3.0, -1.5, -1.5])
 
-    lg_sibling = lg_prim.clone()  # correlated sibling of primary
+    lg_sibling = lg_prim.clone()  # behaviorally identical clone of primary
 
     cos_mat = {
         "champ": {"champ": 1.0, "sibling": 0.78, "bridge": 0.02, "trunk": 0.01},
@@ -175,7 +182,9 @@ def test_rank_ensemble_subsets_rewards_complementary_ens3_and_blocks_correlated_
         "trunk": {"champ": 0.01, "sibling": 0.02, "bridge": 0.04, "trunk": 1.0},
     }
 
-    res = qd.rank_ensemble_subsets_from_logits(
+    # 1. Default mode (hard_cos_reject=False): emits soft diagnostic warnings instead of hard rejection,
+    #    while behavioral complementarity naturally ranks [champ, bridge, trunk] #1 above the clone sibling!
+    res_soft = qd.rank_ensemble_subsets_from_logits(
         {"champ": lg_prim, "sibling": lg_sibling, "bridge": lg_bridge, "trunk": lg_trunk},
         cand_mask,
         action_idx,
@@ -186,6 +195,7 @@ def test_rank_ensemble_subsets_rewards_complementary_ens3_and_blocks_correlated_
         min_k=2,
         max_k=3,
         sub_ids=sub_id,
+        turns=turns,
         critic_advantages=critic_adv,
         weight_cos_matrix=cos_mat,
         max_delta_cos=0.55,
@@ -196,19 +206,60 @@ def test_rank_ensemble_subsets_rewards_complementary_ens3_and_blocks_correlated_
             "trunk": "/m/trunk.cvfc",
         },
     )
-
-    # Correlated sibling subsets must be structurally rejected
-    assert len(res["rejected_correlated"]) >= 2
-    assert all("sibling" not in r["members"] for r in res["ranked_subsets"])
-
-    # Best subset must be the orthogonal 3-model ensemble [champ, bridge, trunk]
-    top = res["ranked_subsets"][0]
+    assert res_soft["hard_cos_reject"] is False
+    assert res_soft["rejected_correlated"] == []
+    assert len(res_soft["cos_warnings"]) >= 2
+    top = res_soft["ranked_subsets"][0]
     assert set(top["members"]) == {"champ", "bridge", "trunk"}
+    assert top["cos_warning"] is False
     assert top["delta_D_vs_primary"] > 0.0
     assert top["delta_critic_gap_vs_primary"] > 0.0
     assert top["mean_pair_jsd"] > 0.0
+    assert set(top["phase_disagreement"].keys()) == {"early", "mid", "late"}
     assert top["v17_env"]["PRIMARY_CHECKPOINT"] == "/m/champ.cvfc"
     assert top["v17_env"]["CIV5_FC_ENSEMBLE_WEIGHTS"] == "/m/bridge.cvfc:/m/trunk.cvfc"
+
+    # 2. High-weight-cosine specialist WITH strong behavioral complementarity IS retained & wins by default!
+    cos_high_bridge = {
+        "champ": {"champ": 1.0, "bridge": 0.78, "trunk": 0.02},
+        "bridge": {"champ": 0.78, "bridge": 1.0, "trunk": 0.02},
+        "trunk": {"champ": 0.02, "bridge": 0.02, "trunk": 1.0},
+    }
+    res_hi = qd.rank_ensemble_subsets_from_logits(
+        {"champ": lg_prim, "bridge": lg_bridge, "trunk": lg_trunk},
+        cand_mask,
+        action_idx,
+        source_seed,
+        official_outcome,
+        primary_name="champ",
+        mode="prob",
+        min_k=2,
+        max_k=3,
+        turns=turns,
+        weight_cos_matrix=cos_high_bridge,
+        max_delta_cos=0.55,
+    )
+    assert set(res_hi["ranked_subsets"][0]["members"]) == {"champ", "bridge", "trunk"}
+    assert res_hi["ranked_subsets"][0]["cos_warning"] is True
+
+    # 3. Opt-in strict hard rejection (hard_cos_reject=True) still blocks max_pair_cos > 0.55
+    res_hard = qd.rank_ensemble_subsets_from_logits(
+        {"champ": lg_prim, "sibling": lg_sibling, "bridge": lg_bridge, "trunk": lg_trunk},
+        cand_mask,
+        action_idx,
+        source_seed,
+        official_outcome,
+        primary_name="champ",
+        mode="prob",
+        min_k=2,
+        max_k=3,
+        weight_cos_matrix=cos_mat,
+        max_delta_cos=0.55,
+        hard_cos_reject=True,
+    )
+    assert res_hard["hard_cos_reject"] is True
+    assert len(res_hard["rejected_correlated"]) >= 2
+    assert all("sibling" not in r["members"] for r in res_hard["ranked_subsets"])
 
 
 def test_qd_behavioral_descriptor_fow_filter_complementarity_and_nsra_archive(tmp_path: Path) -> None:
@@ -377,4 +428,119 @@ def test_cli_orthogonality_and_qd_archive_end_to_end(tmp_path: Path) -> None:
     assert rc2 == 0
     qd_data = json.loads(out_qd.read_text(encoding="utf-8"))
     assert set(qd_data["selected_members"]) == {"a", "b"}
+    assert "moe_routing" in qd_data
     assert arch_json.is_file()
+
+    # 3. moe-routing CLI subcommand
+    out_moe = tmp_path / "moe_out.json"
+    rc3 = qd.main(
+        [
+            "moe-routing",
+            "--arms",
+            f"a={j1}",
+            f"b={j2}",
+            "--out-json",
+            str(out_moe),
+        ]
+    )
+    assert rc3 == 0
+    moe_data = json.loads(out_moe.read_text(encoding="utf-8"))
+    assert moe_data["n_shared_seeds"] == 2
+    assert "map_routing" in moe_data and "phase_routing" in moe_data
+
+
+def test_behavioral_complementarity_error_jaccard_soft_cos_and_moe_routing() -> None:
+    # 12 aligned seeds: 4 Pangaea, 4 Continents, 4 Archipelago
+    maps = ["Pangaea"] * 4 + ["Continents"] * 4 + ["Archipelago"] * 4
+    seeds = list(range(3001, 3013))
+
+    def _build(win_set: set[int], loss_turn_by_seed: Dict[int, int] | None = None) -> List[Dict[str, Any]]:
+        out = []
+        for s, m in zip(seeds, maps):
+            won = s in win_set
+            lt = (loss_turn_by_seed or {}).get(s, 210)
+            out.append(
+                _make_game_row(
+                    s,
+                    map_name=m,
+                    won=won,
+                    cap_lost=(not won and lt <= 180),
+                    end_turn=(260 if won else lt),
+                )
+            )
+        return out
+
+    # pangaea_spec wins 4/4 Pangaea + 1 Continents (5/12 = 41.7%); loses late on Archipelago
+    # arch_spec wins 4/4 Archipelago + 1 Continents (5/12 = 41.7%); loses early on Pangaea
+    # cont_spec wins 4/4 Continents (4/12 = 33.3%)
+    models_map = {
+        "pangaea_spec": _build({3001, 3002, 3003, 3004, 3005}, {s: 230 for s in seeds}),
+        "arch_spec": _build({3009, 3010, 3011, 3012, 3006}, {s: 70 for s in seeds}),
+        "cont_spec": _build({3005, 3006, 3007, 3008}, {s: 140 for s in seeds}),
+    }
+
+    # Check error-set Jaccard distance, map complementarity, and phase-loss disagreement
+    comp = qd.compute_seed_complementarity(models_map)
+    pair_pa = comp["pairwise"]["pangaea_spec__vs__arch_spec"]
+    assert pair_pa["error_jaccard_distance"] > 0.65
+    assert pair_pa["map_complementarity"] >= 0.65
+    assert pair_pa["phase_loss_disagreement"] == pytest.approx(1.0, abs=1e-5)
+
+    # Soft cosine warning allows high-cos complementary specialist to be selected by default,
+    # whereas opt-in hard_cos_reject=True blocks it.
+    high_cos = {
+        "pangaea_spec": {"pangaea_spec": 1.0, "arch_spec": 0.72, "cont_spec": 0.10},
+        "arch_spec": {"pangaea_spec": 0.72, "arch_spec": 1.0, "cont_spec": 0.10},
+        "cont_spec": {"pangaea_spec": 0.10, "arch_spec": 0.10, "cont_spec": 1.0},
+    }
+    sel_soft = qd.select_complementary_ensemble(
+        models_map, max_k=3, weight_cos_matrix=high_cos, max_delta_cos=0.55
+    )
+    assert set(sel_soft["selected_members"]) == {"pangaea_spec", "arch_spec", "cont_spec"}
+    assert len(sel_soft["cos_warnings"]) >= 1
+
+    sel_hard = qd.select_complementary_ensemble(
+        models_map, max_k=3, weight_cos_matrix=high_cos, max_delta_cos=0.55, hard_cos_reject=True
+    )
+    assert "arch_spec" not in sel_hard["selected_members"]
+    assert any(sk["name"] == "arch_spec" for sk in sel_hard["skipped"])
+
+    # Map-gated MoE routing beats both 1/K uniform averaging (~38.9%) and best single (41.7%)!
+    moe_map = qd.score_behavioral_moe_routing(models_map)
+    assert moe_map["recommended_strategy"] == "map_gated_moe"
+    assert moe_map["map_routing"]["routing_table"]["pangaea"]["specialist"] == "pangaea_spec"
+    assert moe_map["map_routing"]["routing_table"]["archipelago"]["specialist"] == "arch_spec"
+    assert moe_map["map_routing"]["routing_table"]["continents"]["specialist"] == "cont_spec"
+    assert moe_map["map_routing"]["routed_wr"] == pytest.approx(1.0, abs=1e-5)
+    assert moe_map["map_routing"]["loo_cv_wr"] == pytest.approx(1.0, abs=1e-5)
+    assert moe_map["map_routing"]["expected_wr_gain_vs_uniform_pp"] > 50.0
+    assert moe_map["map_routing"]["beats_uniform_avg"] is True
+    assert moe_map["map_routing"]["beats_best_single"] is True
+    assert moe_map["dilution_loss_pp"] > 50.0
+
+    # Phase-gated MoE routing scenario (same map, opposing strengths on early vs late phases)
+    phase_seeds = list(range(4001, 4009))
+    early_spec_rows = [
+        _make_game_row(s, map_name="Pangaea", phase=("early" if s <= 4004 else "late"), won=(s <= 4004))
+        for s in phase_seeds
+    ]
+    late_spec_rows = [
+        _make_game_row(s, map_name="Pangaea", phase=("early" if s <= 4004 else "late"), won=(s > 4004))
+        for s in phase_seeds
+    ]
+    moe_phase = qd.score_behavioral_moe_routing(
+        {"early_spec": early_spec_rows, "late_spec": late_spec_rows}
+    )
+    assert moe_phase["recommended_strategy"] == "phase_gated_moe"
+    assert moe_phase["phase_routing"]["routing_table"]["early"]["specialist"] == "early_spec"
+    assert moe_phase["phase_routing"]["routing_table"]["late"]["specialist"] == "late_spec"
+    assert moe_phase["phase_routing"]["loo_cv_wr"] == pytest.approx(1.0, abs=1e-5)
+
+    # Dominated single-champion scenario must NOT falsely recommend MoE routing
+    dom_rows = {
+        "champ": _build(set(seeds)),
+        "weaker": _build({3001, 3005, 3009}),
+    }
+    moe_dom = qd.score_behavioral_moe_routing(dom_rows)
+    assert moe_dom["recommended_strategy"] == "uniform_ensemble_or_single"
+    assert moe_dom["map_routing"]["beats_best_single"] is False

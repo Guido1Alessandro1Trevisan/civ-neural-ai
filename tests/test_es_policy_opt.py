@@ -910,5 +910,445 @@ def test_run_es_generation_emits_pop_health_and_prev_gen_summary_trend_decision(
     assert summary["trend_decision"]["next_step_scale"] == 0.03
 
 
+def test_ges_orthonormal_basis_from_checkpoints_and_directions_drops_collinear(tmp_path: Path):
+    """GES basis U is orthonormal (U.T @ U == I_k), handles .cvfc/.pt/tensors, and drops zero/collinear deltas."""
+    torch.manual_seed(77)
+    m_base = PureCivFormer()
+    base = tmp_path / "base.cvfc"
+    export_cvfc_binary(m_base, str(base))
+    base_sd = {k: v.detach().clone() for k, v in load_cvfc_binary(str(base)).state_dict().items()}
+
+    # Build two linearly independent surrogate checkpoints (e.g. AWR ckpt1 vs base, ckpt2 vs ckpt1)
+    # plus a duplicate/collinear checkpoint and a zero-delta checkpoint.
+    m1 = load_cvfc_binary(str(base))
+    with torch.no_grad():
+        for n in es.ES_HEAD_NAMES:
+            p = dict(m1.named_parameters())[n]
+            p.add_(torch.randn_like(p) * 0.04)
+    ckpt1 = tmp_path / "awr_1.cvfc"
+    export_cvfc_binary(m1, str(ckpt1))
+
+    m2 = load_cvfc_binary(str(ckpt1))
+    with torch.no_grad():
+        for n in es.ES_HEAD_NAMES:
+            p = dict(m2.named_parameters())[n]
+            p.add_(torch.randn_like(p) * 0.03)
+    ckpt2 = tmp_path / "awr_2.cvfc"
+    export_cvfc_binary(m2, str(ckpt2))
+
+    # .pt gradient dict direction (3rd independent direction)
+    grad_pt = tmp_path / "surrogate_grad.pt"
+    torch.save({"grad": {"logit_hid.weight": torch.randn_like(base_sd["logit_hid.weight"])}}, grad_pt)
+
+    dim = sum(int(base_sd[n].numel()) for n in es.ES_HEAD_NAMES)
+    U = es.build_guided_subspace_basis(
+        base_sd,
+        es.ES_HEAD_NAMES,
+        delta_checkpoints=[
+            base,                  # zero delta -> dropped
+            ckpt1,                 # target vs base -> col 0
+            f"{ckpt1}:{base}",     # collinear duplicate -> dropped
+            f"{ckpt2}:{ckpt1}",    # target2 vs target1 -> col 1
+            grad_pt,               # .pt grad dict -> col 2
+        ],
+        direction_tensors=[torch.zeros(dim)],  # zero vector -> dropped
+    )
+    assert U.shape == (dim, 3)
+    gram = U.T @ U
+    assert torch.allclose(gram, torch.eye(3), atol=1e-5)
+
+    # Also verifies bridge_head scope alias compatibility
+    p_br, l_br = es.resolve_es_param_groups("bridge_head", state_dict=base_sd)
+    assert len(p_br) >= len(es.ES_HEAD_NAMES) + 20 and l_br == ()
+
+
+def test_ges_exact_variance_preservation_antithetic_symmetry_and_single_pass_update(tmp_path: Path, monkeypatch):
+    """Maheswaranathan et al. GES preserves E[||eps||^2]/d == 1, boosts subspace variance, keeps exact +/- symmetry & single-pass load."""
+    torch.manual_seed(2026)
+    base_sd = {"w1": torch.randn(40, 30), "b1": torch.randn(40)}
+    scope = ("w1", "b1")
+    d = sum(int(base_sd[n].numel()) for n in scope)
+    k = 3
+    dirs = [torch.randn(d) for _ in range(k)]
+    U = es.build_guided_subspace_basis(base_sd, scope, direction_tensors=dirs)
+    assert U.shape == (d, k)
+
+    # Monte Carlo covariance check on exact Maheswaranathan scaling:
+    # Var along u in span(U) = alpha + (1 - alpha) * (d / k); Var along v _|_ U = alpha; E[||eps||^2 / d] = 1.0
+    alpha = 0.5
+    n_mc = 400
+    norm_sq_ratios = []
+    sub_projs = []
+    orth_vec = torch.randn(d)
+    orth_vec = orth_vec - U @ (U.T @ orth_vec)
+    orth_vec = orth_vec / orth_vec.norm()
+    orth_projs = []
+    for s in range(n_mc):
+        eps = es.sample_guided_es_perturbation(base_sd, scope, U, alpha=alpha, seed=9000 + s)
+        flat = es._flatten_params(eps, param_names=scope)
+        norm_sq_ratios.append(float(flat.pow(2).mean().item()))
+        sub_projs.append(float(torch.dot(U[:, 0], flat).item()))
+        orth_projs.append(float(torch.dot(orth_vec, flat).item()))
+
+    mean_var = sum(norm_sq_ratios) / len(norm_sq_ratios)
+    sub_var = sum(x * x for x in sub_projs) / len(sub_projs)
+    orth_var = sum(x * x for x in orth_projs) / len(orth_projs)
+    expected_sub_var = alpha + (1.0 - alpha) * (float(d) / float(k))
+    assert 0.85 < mean_var < 1.15, f"Expected unit RMS variance ~1.0, got {mean_var}"
+    assert 0.70 * expected_sub_var < sub_var < 1.30 * expected_sub_var
+    assert 0.30 < orth_var < 0.75
+
+    # alpha == 1.0 recovers bit-identical isotropic perturbation; invalid alpha raises
+    iso_ref = es.make_perturbation(base_sd, 1234, param_names=scope)
+    ges_a1 = es.make_perturbation(base_sd, 1234, param_names=scope, guided_basis=U, ges_alpha=1.0)
+    for n in scope:
+        assert torch.equal(iso_ref[n], ges_a1[n])
+    for bad_a in (0.0, -0.2, 1.01, float("nan")):
+        with pytest.raises(ValueError):
+            es.sample_guided_es_perturbation(base_sd, scope, U, alpha=bad_a, seed=1)
+
+    # Full PureCivFormer checkpoint: exact antithetic symmetry + single-pass build_es_update_checkpoints + high subspace cosine
+    m = PureCivFormer()
+    base = tmp_path / "base.cvfc"
+    export_cvfc_binary(m, str(base))
+    mb = load_cvfc_binary(str(base)).state_dict()
+    m_awr = load_cvfc_binary(str(base))
+    with torch.no_grad():
+        for n in es.ES_HEAD_NAMES:
+            p = dict(m_awr.named_parameters())[n]
+            p.add_(torch.randn_like(p) * 0.05)
+    awr = tmp_path / "awr.cvfc"
+    export_cvfc_binary(m_awr, str(awr))
+
+    U_head = es.build_guided_subspace_basis(mb, es.ES_HEAD_NAMES, delta_checkpoints=[awr])
+    p_plus, p_minus = es.export_perturbed_pair(
+        base, tmp_path / "pairs", 0, 4242, sigma=0.20,
+        param_names=es.ES_HEAD_NAMES, guided_basis=U_head, ges_alpha=0.5,
+    )
+    mp = load_cvfc_binary(str(p_plus)).state_dict()
+    mm = load_cvfc_binary(str(p_minus)).state_dict()
+    for n in es.ES_HEAD_NAMES:
+        assert torch.allclose(0.5 * (mp[n] + mm[n]), mb[n], atol=1e-5)
+    assert torch.equal(mp["world_blocks.0.qkv.weight"], mb["world_blocks.0.qkv.weight"])
+
+    # Reward perturbations aligned with U_head[:, 0] -> high subspace_overlap_cosine & single disk load
+    seeds = list(range(8101, 8117))
+    deltas = []
+    for s in seeds:
+        e = es.make_perturbation(mb, s, param_names=es.ES_HEAD_NAMES, guided_basis=U_head, ges_alpha=0.5)
+        deltas.append(float(torch.dot(U_head[:, 0], es._flatten_params(e, param_names=es.ES_HEAD_NAMES)).item()))
+
+    load_calls = []
+    real_load = es.load_cvfc_binary
+    monkeypatch.setattr(es, "load_cvfc_binary", lambda p: (load_calls.append(p), real_load(p))[1])
+    meta = es.build_es_update_checkpoints(
+        base, seeds, deltas, step_scale=0.10,
+        out_real=tmp_path / "es_real.cvfc", out_perm=tmp_path / "es_perm.cvfc",
+        param_names=es.ES_HEAD_NAMES, guided_basis=U_head, ges_alpha=0.5,
+    )
+    assert len(load_calls) == 1
+    assert abs(meta["step_rms_real_mean"] - meta["step_rms_perm_mean"]) < 1e-5
+    assert meta["subspace_dim"] == 1
+    assert meta["ges_alpha"] == 0.5
+    assert meta["grad_subspace_overlap_cosine"] > 0.90
+    assert meta["subspace_overlap_cosine"] > 0.70
+
+
+def test_ges_trunk_lora_compatibility_antithetic_and_matched_norm(tmp_path: Path):
+    """GES works seamlessly over trunk_lora scope (bridge full-rank + EGGROLL LoRA trunk), preserving symmetry & norm."""
+    torch.manual_seed(314)
+    m = PureCivFormer()
+    base = tmp_path / "base.cvfc"
+    export_cvfc_binary(m, str(base))
+    mb = load_cvfc_binary(str(base)).state_dict()
+    p_names, l_names = es.resolve_es_param_groups("trunk_lora", state_dict=mb)
+    scope_keys = p_names + l_names
+
+    # Create a surrogate checkpoint that modifies both head/bridge and trunk_lora weights
+    m_surr = load_cvfc_binary(str(base))
+    with torch.no_grad():
+        pmap = dict(m_surr.named_parameters())
+        for n in scope_keys:
+            pmap[n].add_(torch.randn_like(pmap[n]) * 0.02)
+    surr = tmp_path / "surr_trunk.cvfc"
+    export_cvfc_binary(m_surr, str(surr))
+
+    U_trunk = es.build_guided_subspace_basis(
+        mb, scope_keys, delta_checkpoints=[surr], lora_names=l_names, trunk_sigma_mult=0.30,
+    )
+    dim = sum(int(mb[n].numel()) for n in scope_keys)
+    assert U_trunk.shape == (dim, 1)
+    assert abs(float(U_trunk.double().norm().item()) - 1.0) < 1e-6
+
+    p_plus, p_minus = es.export_perturbed_pair(
+        base, tmp_path / "pairs_lora", 0, 5555, sigma=0.18,
+        param_names=p_names, lora_names=l_names, lora_rank=4, trunk_sigma_mult=0.30,
+        guided_basis=U_trunk, ges_alpha=0.5,
+    )
+    mp = load_cvfc_binary(str(p_plus)).state_dict()
+    mm = load_cvfc_binary(str(p_minus)).state_dict()
+    for n in ("logit_hid.weight", "ptr_proj.weight", "world_blocks.2.qkv.weight", "action_blocks.0.sa_qkv.weight", "mem_gru.weight_ih"):
+        assert not torch.allclose(mp[n], mb[n])
+        assert torch.allclose(0.5 * (mp[n] + mm[n]), mb[n], atol=1e-5)
+    assert torch.equal(mp["world_blocks.0.qkv.weight"], mb["world_blocks.0.qkv.weight"])
+
+    meta = es.build_es_update_checkpoints(
+        base, [7001, 7002, 7003, 7004, 7005, 7006], [1.4, -0.9, 0.7, -1.2, 0.5, -0.4],
+        step_scale=0.08, out_real=tmp_path / "lora_r.cvfc", out_perm=tmp_path / "lora_p.cvfc",
+        param_names=p_names, lora_names=l_names, lora_rank=4, trunk_sigma_mult=0.30,
+        guided_basis=U_trunk, ges_alpha=0.5,
+    )
+    assert abs(meta["step_rms_real_mean"] - meta["step_rms_perm_mean"]) < 1e-5
+    assert meta["subspace_dim"] == 1 and meta["ges_alpha"] == 0.5
+
+
+def test_sealed_and_promotion_panel_seed_guards_reject_overlap(tmp_path: Path):
+    """Hard guard rejects any ES training overlap with sealed Deity (900001..900036) or promotion panel (970001..970072)."""
+    from types import SimpleNamespace
+
+    # Safe seeds pass
+    es.validate_es_training_seeds(range(1300001, 1300049))
+    es.validate_es_training_seeds([900000, 900037, 970000, 970073])
+
+    # Boundary and interior hits fail
+    for bad_seed in (900001, 900018, 900036, 970001, 970036, 970072):
+        with pytest.raises(ValueError, match="protected"):
+            es.validate_es_training_seeds([100, bad_seed, 102])
+
+    # Stride crossing into promotion panel on pair 2 fails at plan validation AND run_es_generation entry
+    bad_args = SimpleNamespace(
+        base_checkpoint=tmp_path / "base.cvfc", out_dir=tmp_path / "out", binary=str(tmp_path / "bin"),
+        n_pairs=4, seeds_per_pair=24, seed_start=969960, pair_seed_stride=24,
+        sigma=0.20, step_scale=0.10, noise_seed_base=1, tag="guard_test", vms=1, fleet_offset=0,
+    )
+    with pytest.raises(ValueError, match="promotion_panel"):
+        es.validate_es_generation_seed_plan(bad_args)
+    with pytest.raises(ValueError, match="promotion_panel"):
+        es.run_es_generation(bad_args)
+
+    # Sealed Deity overlap via assign_pair_seed_difficulties also fails
+    mix = es.parse_difficulty_mix("emperor:0.50,immortal:0.35,deity:0.15")
+    with pytest.raises(ValueError, match="sealed_deity"):
+        es.assign_pair_seed_difficulties(899995, 18, mix)
+
+
+def test_mixed_difficulty_crn_assignment_map_balance_and_eval_cmd_wiring(tmp_path: Path, monkeypatch):
+    """Mixed-difficulty mix parses in LPT order, balances maps per stratum, and emits exact non-Cartesian fc_eval.py calls."""
+    from types import SimpleNamespace
+
+    mix = es.parse_difficulty_mix("emperor:0.50,immortal:0.35,deity:0.15")
+    assert [d for d, _w in mix] == ["deity", "immortal", "emperor"]
+    assert abs(sum(w for _d, w in mix) - 1.0) < 1e-9
+
+    # Rejects invalid mix inputs
+    for bad in ("prince:0.5,king:0.5", "emperor:0", "emperor:-1", "emperor:0.5,emperor:0.5", "emperor"):
+        with pytest.raises(ValueError):
+            es.parse_difficulty_mix(bad)
+
+    # 18 seeds with 50/35/15 -> 3 deity, 6 immortal, 9 emperor (exact multiples of 3 maps!)
+    seed_to_diff, segs = es.assign_pair_seed_difficulties(1500001, 18, mix)
+    assert segs == [("deity", 1500001, 3), ("immortal", 1500004, 6), ("emperor", 1500010, 9)]
+    maps = ("Pangaea", "Continents", "Archipelago")
+    for diff, seg_s, seg_n in segs:
+        map_counts = {m: 0 for m in maps}
+        for s in range(seg_s, seg_s + seg_n):
+            assert seed_to_diff[s] == diff
+            map_counts[es.fc_eval.assign_map_for_seed(s, maps, 1500001)] += 1
+        assert max(map_counts.values()) - min(map_counts.values()) == 0
+
+    # 20 seeds -> 3 deity, 7 immortal, 10 emperor; map imbalance <= 1 in every stratum
+    _s2d20, segs20 = es.assign_pair_seed_difficulties(1500001, 20, mix)
+    assert [c for _d, _s, c in segs20] == [3, 7, 10]
+    for _diff, seg_s, seg_n in segs20:
+        counts = [sum(1 for s in range(seg_s, seg_s + seg_n) if (s - 1500001) % 3 == m_i) for m_i in range(3)]
+        assert max(counts) - min(counts) <= 1
+
+    # Sub-pair chunking + non-oversubscribing worker allocation
+    c0 = es.slice_difficulty_segments(segs, 1500001, 9)
+    c1 = es.slice_difficulty_segments(segs, 1500010, 9)
+    assert c0 == [("deity", 1500001, 3), ("immortal", 1500004, 6)]
+    assert c1 == [("emperor", 1500010, 9)]
+    w_alloc = es.allocate_segment_workers(56, [("deity", 0, 8), ("immortal", 8, 16), ("emperor", 24, 24)])
+    assert sum(w_alloc) <= 56 and all(w >= 1 for w in w_alloc)
+    assert es.allocate_segment_workers(96, segs) == [6, 12, 18]
+
+    # Timeout auto-raises to 1500s when mix includes immortal or deity
+    assert es.effective_es_game_timeout(SimpleNamespace(difficulty="king", difficulty_mix="emperor:0.7,deity:0.3", game_timeout=0)) == 1500
+    assert es.effective_es_game_timeout(SimpleNamespace(difficulty="king", difficulty_mix="emperor:0.6,king:0.4", game_timeout=0)) == 900
+
+    # Verify actual remote command constructed by _run_pair_on_vm invokes one fc_eval.py per difficulty segment
+    plus_ck = tmp_path / "pair_00_plus.cvfc"
+    minus_ck = tmp_path / "pair_00_minus.cvfc"
+    plus_ck.write_bytes(b"plus")
+    minus_ck.write_bytes(b"minus")
+    captured_cmds = []
+    monkeypatch.setattr(es.fc_eval_fleet, "_scp_to", lambda *a, **kw: None)
+    monkeypatch.setattr(es.fc_eval_fleet, "_scp_from", lambda ip, rem, loc: Path(loc).write_text("{}\n"))
+    monkeypatch.setattr(es.fc_eval_fleet, "_ssh_base", lambda ip, **kw: ["ssh", ip])
+    monkeypatch.setattr(es.fc_eval_fleet, "collect_forwarded_engine_env", lambda: {})
+
+    def fake_subproc(cmd, **kw):
+        captured_cmds.append(cmd[-1])
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(es.subprocess, "run", fake_subproc)
+    vm = {"name": "v1", "ip": "1.2.3.4", "remote_root": "/tmp/rr", "vcpus": 64}
+    args = SimpleNamespace(
+        binary="/bin/civ", db_path="/db", lua_root="/lua", tag="mix_cmd",
+        difficulty="king", difficulty_mix="emperor:0.50,immortal:0.35,deity:0.15",
+        maps="Pangaea,Continents,Archipelago", seed_start=1500001, seeds_per_pair=18,
+        pair_seed_stride=18, turns=330, game_timeout=0, workers_per_vm=64,
+    )
+    es._run_pair_on_vm(vm, pair_idx=0, plus_ckpt=plus_ck, minus_ckpt=minus_ck, args=args, out_dir=tmp_path)
+    assert len(captured_cmds) == 1
+    rcmd = captured_cmds[0]
+    assert "--difficulties deity" in rcmd and "--seed-start 1500001 --global-seed-start 1500001 --n-seeds 3" in rcmd
+    assert "--difficulties immortal" in rcmd and "--seed-start 1500004 --global-seed-start 1500001 --n-seeds 6" in rcmd
+    assert "--difficulties emperor" in rcmd and "--seed-start 1500010 --global-seed-start 1500001 --n-seeds 9" in rcmd
+    assert "--timeout 1500" in rcmd and "--timeout 900" in rcmd
+    assert '{ pids="";' in rcmd and 'test "$fail" -eq 0 && cat' in rcmd
+
+
+def test_within_difficulty_fitness_standardization_prevents_emperor_swamping_deity():
+    """Within-difficulty RMS standardization gives Dev Deity its configured weight & preserves antithetic sign-flip invariance."""
+    mix = es.parse_difficulty_mix("emperor:0.50,immortal:0.35,deity:0.15")
+    # Emperor has 20x larger raw variance than Deity, and opposes Deity on pairs 0 & 1
+    pair_summaries = [
+        {"by_difficulty": {"emperor": {"delta_fitness_mean": +10.0}, "immortal": {"delta_fitness_mean": 0.0}, "deity": {"delta_fitness_mean": -0.5}}},
+        {"by_difficulty": {"emperor": {"delta_fitness_mean": -10.0}, "immortal": {"delta_fitness_mean": 0.0}, "deity": {"delta_fitness_mean": +0.5}}},
+        {"by_difficulty": {"emperor": {"delta_fitness_mean": +10.0}, "immortal": {"delta_fitness_mean": 0.0}, "deity": {"delta_fitness_mean": +0.5}}},
+        {"by_difficulty": {"emperor": {"delta_fitness_mean": -10.0}, "immortal": {"delta_fitness_mean": 0.0}, "deity": {"delta_fitness_mean": -0.5}}},
+    ]
+    strat, meta = es.compute_stratified_es_deltas(pair_summaries, mix)
+    # Immortal had zero variance -> weight renormalized over Emperor (0.50/0.65) and Deity (0.15/0.65)
+    w_emp = 0.50 / 0.65
+    w_deity = 0.15 / 0.65
+    assert abs(meta["immortal"]["effective_weight"] - 0.0) < 1e-6
+    assert abs(meta["emperor"]["effective_weight"] - w_emp) < 1e-5
+    assert abs(meta["deity"]["effective_weight"] - w_deity) < 1e-5
+    # Pair 2 (both Emperor and Deity positive) strictly exceeds Pair 0 (Emperor positive, Deity negative) by 2 * w_deity!
+    assert abs((strat[2] - strat[0]) - 2.0 * w_deity) < 1e-5
+
+    # Exact antithetic sign-flip invariance: flipping pair 0 negates strat[0] without perturbing pairs 1..3!
+    flipped = [dict(p) for p in pair_summaries]
+    flipped[0] = {"by_difficulty": {
+        "emperor": {"delta_fitness_mean": -10.0},
+        "immortal": {"delta_fitness_mean": 0.0},
+        "deity": {"delta_fitness_mean": +0.5},
+    }}
+    strat_flip, _ = es.compute_stratified_es_deltas(flipped, mix)
+    assert abs(strat_flip[0] + strat[0]) < 1e-6
+    for i in (1, 2, 3):
+        assert abs(strat_flip[i] - strat[i]) < 1e-6
+
+
+def test_run_es_generation_end_to_end_mixed_difficulty_and_ges_telemetry(tmp_path: Path, monkeypatch):
+    """End-to-end mixed-difficulty + GES generation emits by_difficulty, GES telemetry, enforces CRN difficulty, and replays."""
+    import json
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+
+    torch.manual_seed(99)
+    m = PureCivFormer()
+    base = tmp_path / "base.cvfc"
+    export_cvfc_binary(m, str(base))
+    m_awr = load_cvfc_binary(str(base))
+    with torch.no_grad():
+        for n in es.ES_HEAD_NAMES:
+            p = dict(m_awr.named_parameters())[n]
+            p.add_(torch.randn_like(p) * 0.04)
+    awr = tmp_path / "pure_critic_awr_real.cvfc"
+    export_cvfc_binary(m_awr, str(awr))
+
+    engine = tmp_path / "bin"
+    engine.write_text("engine")
+    eh = es.fc_eval.sha256_file(engine)
+    fleet = es.fc_eval_fleet
+    vms = [("v1", "z1")]
+    monkeypatch.setattr(fleet, "select_and_claim_vms", lambda **kw: (vms, [], "owner"))
+    monkeypatch.setattr(fleet, "_claim_heartbeat", lambda *a, **kw: nullcontext())
+    monkeypatch.setattr(fleet, "_boot_fleet_with_backfill", lambda *a, **kw: [{"name": "v1", "zone": "z1", "vcpus": 64, "usable": True}])
+    monkeypatch.setattr(fleet, "_cleanup_remote_run_dirs", lambda *a, **kw: None)
+    monkeypatch.setattr(fleet, "_stop_vms_checked", lambda nodes: (list(nodes), []))
+    monkeypatch.setattr(fleet, "clear_warm_vms", lambda *a, **kw: None)
+    monkeypatch.setattr(fleet, "release_vm_claims", lambda *a, **kw: None)
+
+    mix_str = "emperor:0.50,immortal:0.35,deity:0.15"
+    mix = es.parse_difficulty_mix(mix_str)
+    maps = ("Pangaea", "Continents", "Archipelago")
+
+    def fake_run(vm, *, pair_idx, out_dir, args, **kw):
+        start = es.pair_seed_start(args, pair_idx)
+        s2d, _ = es.assign_pair_seed_difficulties(start, int(args.seeds_per_pair), mix)
+        p = out_dir / f"pair_{pair_idx:02d}_games.jsonl"
+        lines = []
+        for s in range(start, start + int(args.seeds_per_pair)):
+            diff = s2d[s]
+            mname = maps[(s - start) % 3]
+            for arm in ("challenger", "champion"):
+                is_plus = (arm == "challenger")
+                win = (diff == "emperor" and is_plus and (pair_idx % 2 == 0))
+                t200 = (500 if (is_plus and pair_idx in (0, 2)) else 200) if diff == "deity" else 350
+                row = dict(
+                    seed=s, engine_hash=eh, db_hash="d", lua_hash="l",
+                    major_civs={"0": "A"}, major_leaders={"0": "a"}, seat_civ="A", seat_leader="a",
+                    map=mname, difficulty=diff, seat=0, rc=0, cp_leak=0, unhandled=0,
+                    official_ended=True, missing_audit=False, neural_ownership_pct=100,
+                    summary_valid=True, official_win=win, non_time_win=win, cap_lost=False,
+                    t200_sci=t200, snapshots={"t100": {"sci": 80}, "t150": {"sci": 210}},
+                    nc_turn=70, edu_turn=90, plastics_turn=165, arm=arm,
+                )
+                lines.append(json.dumps(row))
+        p.write_text("\n".join(lines) + "\n")
+        return p
+
+    monkeypatch.setattr(es, "_run_pair_on_vm", fake_run)
+    out = tmp_path / "gen_mix_ges"
+    args = SimpleNamespace(
+        base_checkpoint=base, out_dir=out, n_pairs=4, sigma=0.20, noise_seed_base=600,
+        tag="mix_ges_test", vms=1, fleet_offset=0, binary=str(engine),
+        seed_start=1500001, seeds_per_pair=18, pair_seed_stride=18, pair_chunks=1,
+        maps="Pangaea,Continents,Archipelago", step_scale=0.08, keep_warm_sec=0.0,
+        difficulty="emperor", difficulty_mix=mix_str, fitness_mode="v4_deity_balanced",
+        guided_delta_ckpt=[str(awr)], ges_alpha=None,
+    )
+    summary = es.run_es_generation(args)
+    assert summary["subspace_dim"] == 1
+    assert summary["ges_alpha"] == 0.5
+    assert summary["subspace_overlap_cosine"] is not None
+    assert 0.0 <= summary["subspace_overlap_cosine"] <= 1.0
+    assert set(summary["by_difficulty"].keys()) == {"deity", "immortal", "emperor"}
+    assert summary["by_difficulty"]["deity"]["n_paired_openings"] == 12     # 4 pairs * 3 seeds
+    assert summary["by_difficulty"]["immortal"]["n_paired_openings"] == 24  # 4 pairs * 6 seeds
+    assert summary["by_difficulty"]["emperor"]["n_paired_openings"] == 36   # 4 pairs * 9 seeds
+    assert summary["by_difficulty"]["deity"]["pop_wr_pct"] == 0.0
+    assert summary["by_difficulty"]["emperor"]["pop_wr_pct"] > 0.0
+    assert "difficulty_stratification" in summary
+    assert all("stratified_delta_fitness" in p for p in summary["pairs"])
+
+    # Aggregate-only replay succeeds with matching args and rejects altered difficulty_mix
+    args.aggregate_only = True
+    replayed = es.run_es_generation(args)
+    assert replayed["n_pairs_valid"] == 4
+    args.difficulty_mix = "emperor:0.60,immortal:0.25,deity:0.15"
+    with pytest.raises(RuntimeError, match="provenance"):
+        es.run_es_generation(args)
+
+    # CRN difficulty tamper check: changing one row's difficulty raises ValueError
+    args.difficulty_mix = mix_str
+    p0 = out / "pair_00_games.jsonl"
+    tampered = [json.loads(l) for l in p0.read_text().splitlines() if l.strip()]
+    tampered[0]["difficulty"] = "emperor"  # seed 1500001 was assigned deity!
+    p0.write_text("\n".join(json.dumps(r) for r in tampered) + "\n")
+    # Update provenance receipt hash to reach the CRN difficulty validator
+    prov_p = out / "es_provenance.json"
+    prov = json.loads(prov_p.read_text())
+    prov["receipts"][0] = es.fc_eval.sha256_file(p0)
+    prov_p.write_text(json.dumps(prov, sort_keys=True, indent=2))
+    with pytest.raises(ValueError, match="CRN difficulty mismatch"):
+        es.run_es_generation(args)
+
+
+
 
 

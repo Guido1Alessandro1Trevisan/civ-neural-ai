@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 import json
+import math
 import os
 import shutil
 import signal
@@ -56,6 +57,227 @@ EVIDENCE_TAXONOMY_RULES = (
 )
 
 DIFF_NAMES = {0: "prince", 1: "king", 2: "emperor", 3: "deity"}
+
+METHOD_ROI_FAMILIES: Tuple[str, ...] = (
+    "es",
+    "guided_es",
+    "rl_ppo_awr",
+    "ensemble",
+    "critic_search",
+    "causal_triage",
+    "distill_dagger",
+    "deity_curriculum",
+)
+
+HYPERBAND_RUNG_PROTOCOL = (
+    "HYPERBAND RUNGS (Mandatory Multi-Fidelity Escalation — Never Jump Straight to Expensive Sweeps):\n"
+    "  - Rung 0 ($0 shard screen / causal loss triage): local zero-cost checks, FoW cert, `scripts/fc_causal_loss_triage.py` on champion losses, and holdout shard screening.\n"
+    "  - Rung 1 ($0.45 GPU or 180-360g smoke): cheap GPU burst (with shuffled-reward causal null check) or 180-360g paired Spot CPU smoke screen.\n"
+    "  - Rung 2 (720-1080g paired confirm w/ anytime-valid futility stop): matched-seed confirmation using `fc_eval_fleet.py --sequential-futility --min-futility-pairs 180` (halts ONLY on provable statistical futility `cs_upper_pp < 0`, never on noisy 2pp dips).\n"
+    "  - Rung 3 (2,160g+ promotion w/ multiple-testing audit): full promotion & sealed Deity validation with `--n-hypotheses K` Bonferroni/Holm multiple-testing adjustment.\n"
+    "RETIRE-CONFIG-NOT-FAMILY RULE:\n"
+    "  - Retire specific failed configurations on empirical evidence, NEVER permanently outlaw an entire algorithm family "
+    "(e.g., Guided ES rescues `trunk_lora` after isotropic ES stalled; Pure-Critic Tight-KL AWR rescued offline AWR after loose-KL AWR failed).\n"
+    "CAUSAL FAILURE INVESTIGATION ON PLATEAU:\n"
+    "  - When `plateau_pivot_required=True`, REQUIRE diagnosing champion losses via `scripts/fc_causal_loss_triage.py` (Rung 0 causal loss triage) BEFORE launching another blind parameter sweep."
+)
+
+
+def classify_method_family(tag: str, hypothesis: str = "") -> str:
+    """Classify a prediction tag (and optional hypothesis) into one of the 8 empirical ROI method families."""
+    t = str(tag or "").strip().lower()
+    h = str(hypothesis or "").strip().lower()
+    blob = f"{t} {h}".strip()
+    if any(tok in t for tok in ("guided_es", "guided-es", "ges_", "surrogate_es", "critic_guided_es", "grad_guided_es", "guided_lora")) or "guided es" in h:
+        return "guided_es"
+    if any(tok in blob for tok in ("causal_triage", "loss_triage", "causal_loss_triage", "failure_triage", "forensic_triage")):
+        return "causal_triage"
+    if any(tok in blob for tok in ("deity_curriculum", "backwards_curriculum", "deity_curr", "deity_bridge", "deity_stage", "curriculum")):
+        return "deity_curriculum"
+    if any(tok in t for tok in ("distill", "dagger", "behavior_cloning", "bc_")) and not any(
+        tok in t for tok in ("_es", "crn_es", "lm_ma_es", "1wave_es", "head_v", "trunk_lora")
+    ):
+        return "distill_dagger"
+    if any(tok in blob for tok in ("ens2", "ens3", "ensemble", "soup", "qd_ens", "diverse_ens", "quality_diversity")):
+        return "ensemble"
+    if any(tok in blob for tok in ("ismcts", "mcts", "value_critic", "critic_search", "counterfactual", "tactsearch", "lookahead", "tree_search")):
+        return "critic_search"
+    if any(tok in blob for tok in ("ppo", "cispo", "awr", "grpo", "bptt", "online_rl", "pure_critic_awr", "tight_kl")):
+        return "rl_ppo_awr"
+    if any(tok in t for tok in ("_es", "crn_es", "lmmes", "lm_ma_es", "cma_es", "trunk_lora", "bridge_v", "head_v", "1wave_es", "policy_opt", "es_climb")):
+        return "es"
+    if any(tok in t for tok in ("distill", "dagger")):
+        return "distill_dagger"
+    return "other"
+
+
+def compute_method_roi_ledger(runs_dir: Path) -> Dict[str, Any]:
+    """Compute per-method-family empirical ROI & UCB priority metrics from `runs/research_predictions.jsonl`
+    and `runs/predictions.jsonl`.
+
+    Rewards verified gain/$ + UCB information value on under-explored families while softly penalizing
+    repeated high-spend clean falsifications WITHOUT ever permanently banning an algorithm family
+    (`ucb_priority_score >= 0.05` always).
+    """
+    predicts: Dict[str, Dict[str, Any]] = {}
+    resolves: List[Dict[str, Any]] = []
+    seen_resolve_ids: set[str] = set()
+    rdir = Path(runs_dir)
+    for fname in ("research_predictions.jsonl", "predictions.jsonl"):
+        p = rdir / fname
+        if not p.is_file():
+            continue
+        try:
+            lines = p.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for ln in lines:
+            if not ln.strip():
+                continue
+            try:
+                obj = json.loads(ln)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            ev = str(obj.get("event") or "").upper()
+            pid = str(obj.get("pred_id") or "").strip()
+            if not pid:
+                continue
+            if ev == "PREDICT":
+                predicts[pid] = obj
+            elif ev == "RESOLVE":
+                if pid not in seen_resolve_ids:
+                    seen_resolve_ids.add(pid)
+                    resolves.append(obj)
+
+    acc: Dict[str, Dict[str, Any]] = {
+        fam: {"n_runs": 0, "n_succeeded": 0, "n_falsified": 0, "n_confounded": 0, "total_spend_usd": 0.0}
+        for fam in METHOD_ROI_FAMILIES
+    }
+    total_spend_all = 0.0
+    for r in resolves:
+        pid = str(r.get("pred_id") or "")
+        pred = predicts.get(pid) or {}
+        tag = str(r.get("tag") or pred.get("tag") or "")
+        hyp = str(pred.get("hypothesis") or r.get("hypothesis") or "")
+        fam = classify_method_family(tag, hyp)
+        if fam not in acc:
+            continue
+        bucket = acc[fam]
+        bucket["n_runs"] += 1
+        cost = max(0.0, float(r.get("actual_cost_usd") or 0.0))
+        bucket["total_spend_usd"] += cost
+        total_spend_all += cost
+        if r.get("confounded") is True:
+            bucket["n_confounded"] += 1
+        elif r.get("succeeded") is True:
+            bucket["n_succeeded"] += 1
+        else:
+            bucket["n_falsified"] += 1
+
+    total_runs_all = max(1, sum(b["n_runs"] for b in acc.values()))
+    families_out: Dict[str, Dict[str, Any]] = {}
+    for fam in METHOD_ROI_FAMILIES:
+        b = acc[fam]
+        n_runs = int(b["n_runs"])
+        n_succ = int(b["n_succeeded"])
+        n_fals = int(b["n_falsified"])
+        n_conf = int(b["n_confounded"])
+        n_clean = n_succ + n_fals
+        tot_spend = round(float(b["total_spend_usd"]), 2)
+        success_rate = round(float(n_succ) / float(n_clean), 4) if n_clean > 0 else 0.0
+        avg_cost = round(float(tot_spend) / float(n_runs), 2) if n_runs > 0 else 0.0
+
+        # Cost-sensitive UCB priority score:
+        #   - Beta(1, 2) smoothed success rate weighted by log-compressed cost efficiency
+        #   - Verified success/$ ROI bonus
+        #   - UCB exploration bonus sqrt(ln(N + e) / (n_clean + 1)) for under-explored families
+        #   - Soft saturating penalty for repeated high-spend clean duds, floored at >= 0.05 (never bans family)
+        eff_cost = avg_cost if n_runs > 0 else 5.0
+        mu = float(n_succ + 1.0) / float(n_clean + 3.0)
+        cost_norm = 1.0 / (1.0 + math.log(1.0 + max(0.0, eff_cost) / 5.0))
+        roi_term = mu * cost_norm + 0.25 * min(1.0, float(n_succ) / max(1.0, float(tot_spend) / 5.0))
+        explore_term = 0.35 * math.sqrt(math.log(float(total_runs_all) + math.e) / float(n_clean + 1.0))
+        dud_penalty = (
+            0.35
+            * (1.0 - math.exp(-(float(n_fals) * max(0.5, avg_cost / 10.0)) / 6.0))
+            * (1.0 - mu)
+        )
+        ucb_score = round(max(0.05, roi_term + explore_term - dud_penalty), 4)
+
+        if n_clean == 0:
+            status_hint = "unexplored"
+        elif success_rate >= 0.35 and avg_cost <= 10.0:
+            status_hint = "high_roi"
+        elif n_fals >= 3 and success_rate < 0.20 and avg_cost >= 8.0:
+            status_hint = "diminishing_returns_retire_failed_configs"
+        else:
+            status_hint = "active"
+
+        families_out[fam] = {
+            "family": fam,
+            "n_runs": n_runs,
+            "n_clean": n_clean,
+            "n_succeeded": n_succ,
+            "n_falsified": n_fals,
+            "n_confounded": n_conf,
+            "total_spend_usd": tot_spend,
+            "success_rate": success_rate,
+            "avg_cost_usd": avg_cost,
+            "ucb_priority_score": ucb_score,
+            "status_hint": status_hint,
+        }
+
+    ranked = sorted(
+        METHOD_ROI_FAMILIES,
+        key=lambda f: (-families_out[f]["ucb_priority_score"], families_out[f]["avg_cost_usd"], f),
+    )
+    return {
+        "total_resolved": len(resolves),
+        "total_spend_usd": round(total_spend_all, 2),
+        "families": families_out,
+        "ranked_families": ranked,
+        "top_recommended_families": ranked[:3],
+    }
+
+
+def format_method_roi_and_hyperband_block(
+    roi_ledger: Mapping[str, Any],
+    *,
+    plateau_pivot_required: bool = False,
+) -> str:
+    """Format the canonical EMPIRICAL METHOD-ROI ALLOCATOR & HYPERBAND RUNG PROTOCOL block."""
+    fams = roi_ledger.get("families") or {}
+    ranked = list(roi_ledger.get("ranked_families") or METHOD_ROI_FAMILIES)
+    lines = [
+        "=== EMPIRICAL METHOD-ROI ALLOCATOR & HYPERBAND RUNG PROTOCOL ===",
+        f"Resolved ledger summary: total_resolved={roi_ledger.get('total_resolved', 0)}, "
+        f"total_spend=${roi_ledger.get('total_spend_usd', 0.0)}, "
+        f"top_ucb_families={list(roi_ledger.get('top_recommended_families') or ranked[:3])}",
+        "Per-Family Empirical ROI & UCB Priority (higher ucb_priority_score = better verified gain/$ or info-value; NO family is permanently banned):",
+    ]
+    for fam in ranked:
+        m = fams.get(fam)
+        if not isinstance(m, Mapping):
+            continue
+        lines.append(
+            f"  - {fam:17s} | ucb={float(m.get('ucb_priority_score', 0.0)):.3f} | "
+            f"runs={int(m.get('n_runs', 0))} (ok={int(m.get('n_succeeded', 0))}, "
+            f"fals={int(m.get('n_falsified', 0))}, conf={int(m.get('n_confounded', 0))}) | "
+            f"succ_rate={100.0 * float(m.get('success_rate', 0.0)):4.1f}% | "
+            f"spend=${float(m.get('total_spend_usd', 0.0)):6.2f} (avg=${float(m.get('avg_cost_usd', 0.0)):5.2f}) | "
+            f"status={m.get('status_hint', 'active')}"
+        )
+    lines.append(HYPERBAND_RUNG_PROTOCOL)
+    if plateau_pivot_required:
+        lines.append(
+            "!!! MANDATORY PLATEAU CAUSAL TRIAGE GATE (plateau_pivot_required=True): "
+            "BEFORE launching another blind parameter sweep, run `scripts/fc_causal_loss_triage.py` (Rung 0) on champion losses "
+            "to identify the dominant causal failure mode (early defense, mid-game science stall, late-game space conversion, etc.) "
+            "and target the highest-UCB under-explored or high-ROI family! !!!"
+        )
+    return "\n".join(lines)
 
 
 def audit_batch_distribution(npz_path: Path) -> Dict[str, Any]:
@@ -339,10 +561,12 @@ def _build_stage1_prompts(
     context_summary: str,
     batch_audit: Mapping[str, Any],
     inline_critic_digest: str = "",
+    method_roi_block: str = "",
 ) -> Tuple[Tuple[str, str], Tuple[str, str]]:
     """Return `((seat1_role, seat1_prompt), (seat2_role, seat2_prompt))` with strict Stage-1 isolation."""
     audit_json = json.dumps(batch_audit, sort_keys=True)
     digest_block = f"\nINLINE EMPIRICAL RESEARCH DIGEST (read-only snapshot):\n{inline_critic_digest}\n" if inline_critic_digest else ""
+    roi_block = f"\n{method_roi_block}\n" if method_roi_block else ""
     if kind == "bug_hunting":
         role1 = "Engine / Observation / Action-Space / FoW Auditor"
         role2 = "RL Math / Data Distribution / Reward / Eval / Infra Auditor"
@@ -375,6 +599,7 @@ def _build_stage1_prompts(
         f"You are Stage-1 Seat 1 ({role1}) of the CivRL Scientific Research Council.\n"
         f"LIVE CONTEXT:\n{context_summary}\n"
         f"{digest_block}"
+        f"{roi_block}"
         f"LATEST CONSUMED BATCH DISTRIBUTION AUDIT:\n{audit_json}\n\n"
         f"Read docs/RESEARCH_TASTE.md, docs/STRATEGY_REGISTRY.jsonl, and docs/LAB_BOOK.md (or use the inline empirical digest above if shell reads are restricted) before proposing.\n"
         f"OBJECTIVE: Build the strongest possible legitimate vanilla-BNW Civ V AI capable of consistently beating Deity under strict FoW constraints. "
@@ -384,21 +609,24 @@ def _build_stage1_prompts(
         f"     (e.g., Continuous Expert Iteration: bootstrap via BC/DAgger, portfolio of diverse specialist teachers, FoW-safe counterfactual search "
         f"     over winning & losing failure-curriculum states with independent fresh-RNG retests, hybrid strategic search, or novel RL/architectural paradigms).\n"
         f"  2. Target context-dependent decision making (WHEN to expand, fight, trade, or push science) rather than global one-size-fits-all switches.\n"
-        f"  3. Propose matched-seed, power-sized controlled comparisons with explicit p_success, falsification bars, and estimated $ cost.\n"
+        f"  3. Propose matched-seed, power-sized controlled comparisons mapped to an explicit Hyperband Rung (Rung 0 -> Rung 1 -> Rung 2 -> Rung 3) with explicit p_success, falsification bars, and estimated $ cost. "
+        f"     Apply the Retire-Config-Not-Family Rule and consult the Empirical Method-ROI Allocator above.\n"
         f"{EVIDENCE_TAXONOMY_RULES}"
     )
     p2 = (
         f"You are Stage-1 Seat 2 ({role2}) of the CivRL Scientific Research Council — the lab's LEVEL-2 INDEPENDENT RESEARCH CRITIC.\n"
         f"LIVE CONTEXT:\n{context_summary}\n"
         f"{digest_block}"
+        f"{roi_block}"
         f"LATEST CONSUMED BATCH DISTRIBUTION AUDIT:\n{audit_json}\n\n"
         f"Read docs/RESEARCH_TASTE.md, docs/STRATEGY_REGISTRY.jsonl, and docs/LAB_BOOK.md (or use the inline empirical digest above if shell reads are restricted) before critiquing.\n"
         f"Your primary job is to CHALLENGE THE DIRECTOR'S RESEARCH STRATEGY AND ASSUMPTIONS — NOT just inspect code bugs:\n"
-        f"  1. Call out stagnant directions & sunk-cost loops immediately (e.g., 'Why are we still optimizing this governor/algorithm after consecutive flat or failed runs just because each run is cheap?').\n"
+        f"  1. Call out stagnant directions & sunk-cost loops immediately (e.g., 'Why are we still optimizing this governor/algorithm after consecutive flat or failed runs just because each run is cheap?'). "
+        f"     Enforce the Retire-Config-Not-Family Rule (retire failing configs without dogmatically outlawing an entire family when a repaired variant like Guided ES or Pure-Critic Tight-KL AWR can rescue it).\n"
         f"  2. Challenge hidden assumptions: Is our teacher actually strong enough? Are we optimizing intermediate metrics that do not convert into unseen full-game victories? "
         f"     Are we rejecting potentially useful conditional ideas prematurely on underpowered panels (confusing 'inconclusive' with 'harmful')?\n"
-        f"  3. Audit experimental validity & calibration (confounded arms, un-reseeded RNG selection bias, hidden-information leakage, dev-set reuse, overconfident predictions).\n"
-        f"  4. Propose AT LEAST ONE fundamentally different, higher-leverage research paradigm or competing experiment the Director has not considered, with a clean control, p_success, and falsification bar.\n"
+        f"  3. Audit experimental validity & calibration (confounded arms, un-reseeded RNG selection bias, hidden-information leakage, dev-set reuse, multiple-testing inflation, overconfident predictions) and verify Hyperband Rung discipline (Rung 0 causal triage before Rung 1/2/3 spend).\n"
+        f"  4. Propose AT LEAST ONE fundamentally different, higher-leverage research paradigm or competing experiment the Director has not considered, with a clean control, Hyperband Rung, p_success, and falsification bar.\n"
         f"{EVIDENCE_TAXONOMY_RULES}"
     )
     return (role1, p1), (role2, p2)
@@ -436,6 +664,8 @@ def run_two_stage_council(
     stage1_timeout_sec: int = 180,
     stage2_timeout_sec: int = 120,
     agent_runner: Optional[Callable[[str, str, Path, int], Tuple[bool, str, str]]] = None,
+    method_roi_ledger: Optional[Mapping[str, Any]] = None,
+    plateau_pivot_required: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Run independent Stage-1 parallel investigation + Stage-2 adversarial cross-examination and save JSON dossier."""
     if kind not in ("bug_hunting", "scientific_research"):
@@ -453,6 +683,16 @@ def run_two_stage_council(
     latest_batch = find_latest_training_batch(runs_dir)
     batch_audit = audit_batch_distribution(latest_batch) if latest_batch else {"ok": False, "error": "no_batch_found"}
     inline_critic_digest = build_inline_research_critic_digest(repo_dir, runs_dir)
+    eff_roi = dict(method_roi_ledger) if method_roi_ledger is not None else compute_method_roi_ledger(runs_dir)
+    if plateau_pivot_required is None:
+        eff_plateau = '"plateau_pivot_required": true' in str(context_summary or "").lower()
+    else:
+        eff_plateau = bool(plateau_pivot_required)
+    method_roi_block = (
+        format_method_roi_and_hyperband_block(eff_roi, plateau_pivot_required=eff_plateau)
+        if kind == "scientific_research"
+        else ""
+    )
 
     prov1, prov2 = select_rotated_pair(cycle_idx)
     (role1, prompt1), (role2, prompt2) = _build_stage1_prompts(
@@ -461,6 +701,7 @@ def run_two_stage_council(
         context_summary=context_summary,
         batch_audit=batch_audit,
         inline_critic_digest=inline_critic_digest,
+        method_roi_block=method_roi_block,
     )
     runner = agent_runner or default_council_agent_runner
 
@@ -499,6 +740,7 @@ def run_two_stage_council(
         "surface": eff_surface,
         "coverage_before": coverage_snapshot,
         "batch_distribution_audit": batch_audit,
+        "method_roi_ledger": eff_roi,
         "wall_s": round(time.time() - t0, 1),
         "seats": [
             {"seat": 1, "role": role1, "requested_provider": prov1, "used_provider": used1, "stage1_ok": ok1, "stage2_ok": x_ok1},
