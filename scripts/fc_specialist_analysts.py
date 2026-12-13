@@ -1926,6 +1926,7 @@ def run_due_specialists(
     skipped: List[str] = []
     dossiers: Dict[str, Dict[str, Any]] = {}
 
+    triggered_specs: List[Tuple[str, Path, Dict[str, Any], str, bool]] = []
     for name in target_names:
         if name not in SPECIALIST_NAMES:
             raise ValueError(f"Unsupported specialist: {name}")
@@ -1976,13 +1977,15 @@ def run_due_specialists(
             skipped.append(name)
             continue
 
-        # Specialist triggered: optionally run bounded Layer-2 read-only LLM synthesis
+        triggered_specs.append((name, dossier_path, digest, cur_sig, has_artifacts))
+
+    def _run_layer2(item: Tuple[str, Path, Dict[str, Any], str, bool]) -> Tuple[str, Path, Dict[str, Any], str, Optional[str], Optional[str], str, str, str]:
+        name, dossier_path, digest, cur_sig, has_artifacts = item
         req_provider: Optional[str] = None
         used_provider: Optional[str] = None
         llm_synthesis = ""
         llm_error = ""
         status = "deterministic_only"
-
         if enable_llm and (has_artifacts or force):
             req_provider = select_specialist_provider(cycle_idx, name)
             prompt = build_specialist_llm_prompt(name, digest)
@@ -1998,7 +2001,16 @@ def run_due_specialists(
             except Exception as exc:
                 status = "deterministic_only"
                 llm_error = f"{type(exc).__name__}:{exc}"[:300]
+        return (name, dossier_path, digest, cur_sig, req_provider, used_provider, llm_synthesis, llm_error, status)
 
+    if len(triggered_specs) > 1 and enable_llm:
+        import concurrent.futures as _cf
+        with _cf.ThreadPoolExecutor(max_workers=min(4, len(triggered_specs))) as _ex:
+            layer2_results = list(_ex.map(_run_layer2, triggered_specs))
+    else:
+        layer2_results = [_run_layer2(it) for it in triggered_specs]
+
+    for name, dossier_path, digest, cur_sig, req_provider, used_provider, llm_synthesis, llm_error, status in layer2_results:
         dossier = {
             "specialist": name,
             "ts": now,

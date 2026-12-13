@@ -987,22 +987,34 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
                             flush=True,
                         )
 
-                    # One bounded retry of each lost chunk/direction on a different VM.
-                    # Start a second round even if healthy workers finished first.
+                    # Immediate zero-barrier retry of lost chunks/directions: when a VM gets Spot-preempted,
+                    # re-queue its job right away so the very next free healthy VM picks it up instead of waiting
+                    # 5+ minutes for every straggler VM to finish first. Each chunk runs at most 2 times total.
                     pending = list(chunk_jobs)
+                    retries_left: Dict[Tuple[int, int], int] = {(j[0], j[1]): 1 for j in chunk_jobs}
                     chunk_jsonl_map: Dict[Tuple[int, int], Path] = {}
                     uploaded_pairs: Dict[str, Set[int]] = {}
                     failed: Set[str] = set()
                     errors: List[str] = []
                     q_lock = threading.Lock()
 
+                    def _pop_job_for_vm(vm_name: str) -> Optional[Tuple[int, int, int, int, int, int, Path, Path]]:
+                        if not pending:
+                            return None
+                        have = uploaded_pairs.get(vm_name)
+                        if have:
+                            for idx, j in enumerate(pending):
+                                if j[0] in have:
+                                    return pending.pop(idx)
+                        return pending.pop(0)
+
                     def _worker(vm: Dict[str, Any]) -> None:
                         vm_name = str(vm.get("name", ""))
                         while True:
                             with q_lock:
-                                if not pending:
+                                job = _pop_job_for_vm(vm_name)
+                                if job is None:
                                     return
-                                job = pending.pop(0)
                                 k, c_idx, c_tot, c_start, c_n, g_start, p_plus, p_minus = job
                                 already_up = k in uploaded_pairs.get(vm_name, set())
                             try:
@@ -1029,7 +1041,10 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
                                 with q_lock:
                                     failed.add(vm_name)
                                     errors.append(f"pair {k} c{c_idx} on {vm_name}: {exc}")
-                                print(f"[crn-es] WARN: pair {k} c{c_idx} on {vm_name} failed: {exc}", flush=True)
+                                    if retries_left.get((k, c_idx), 0) > 0:
+                                        retries_left[(k, c_idx)] -= 1
+                                        pending.append(job)
+                                print(f"[crn-es] WARN: pair {k} c{c_idx} on {vm_name} failed (re-queued immediately): {exc}", flush=True)
                                 return
 
                     with concurrent.futures.ThreadPoolExecutor(max_workers=len(ready_vms)) as ex:
@@ -1038,10 +1053,10 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
                             if not pending or not healthy:
                                 break
                             list(ex.map(_worker, healthy))
-                            pending = [j for j in chunk_jobs if (j[0], j[1]) not in chunk_jsonl_map]
-                    if pending:
+                    missing_chunks = [j for j in chunk_jobs if (j[0], j[1]) not in chunk_jsonl_map]
+                    if missing_chunks:
                         raise RuntimeError(
-                            f"missing ES directions {sorted({x[0] for x in pending})}: {errors}"
+                            f"missing ES directions {sorted({x[0] for x in missing_chunks})}: {errors}"
                         )
 
                     # Merge sub-pair chunks into canonical pair_{k:02d}_games.jsonl

@@ -63,6 +63,7 @@ class HarnessConfig:
     controller_and_disks_hourly_usd: float = 0.29
     orphan_vm_min_polls: int = 2
     orphan_vm_grace_min: float = 9.0
+    auto_revive: bool = True
     auto_revive_cooldown_min: float = 15.0
 
     def __post_init__(self) -> None:
@@ -510,9 +511,9 @@ def run_once(
         if disk_prune.get("pruned_files", 0) > 0:
             _log_event(cfg.decisions_path, "DISK_PRUNE", ts=now_ts, **disk_prune)
 
-    controller_alive = (alive_fn or is_controller_process_alive)(cfg.tmux_session)
+    controller_alive = (alive_fn or is_controller_process_alive)(cfg.tmux_session) if cfg.auto_revive else True
     restarted = False
-    if not controller_alive and not budget_halted and not dry_run and (now_ts - float(state.get("last_restart_ts", 0.0) or 0.0)) >= cfg.auto_revive_cooldown_min * 60.0:
+    if cfg.auto_revive and not controller_alive and not budget_halted and not dry_run and (now_ts - float(state.get("last_restart_ts", 0.0) or 0.0)) >= cfg.auto_revive_cooldown_min * 60.0:
         restarted = (restart_fn or restart_dead_controller)(cfg)
         if restarted:
             state["last_restart_ts"] = now_ts
@@ -531,10 +532,10 @@ def run_once(
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Pure Infrastructure Guard for civ5-controller")
-    for flag, kw in (("--once", {"action": "store_true"}), ("--dry-run", {"action": "store_true"}), ("--poll-sec", {"type": int, "default": 300}), ("--tmux-session", {"default": "civ"}), ("--budget-usd", {"type": float, "default": 1350.0}), ("--reserve-floor-usd", {"type": float, "default": 20.0}), ("--repo-dir", {"type": Path, "default": REPO_ROOT}), ("--ledger", {"type": Path, "default": REPO_ROOT / "runs" / "lab_velocity_ledger.jsonl"}), ("--claims-dir", {"type": Path, "default": REPO_ROOT / "runs" / "claims"}), ("--queue-path", {"type": Path, "default": REPO_ROOT / "runs" / "candidates.jsonl"}), ("--state", {"type": Path, "default": REPO_ROOT / "runs" / "harness_watchdog_state.json"}), ("--decisions", {"type": Path, "default": REPO_ROOT / "runs" / "harness_decisions.jsonl"})):
+    for flag, kw in (("--once", {"action": "store_true"}), ("--dry-run", {"action": "store_true"}), ("--no-auto-revive", {"action": "store_true"}), ("--poll-sec", {"type": int, "default": 300}), ("--tmux-session", {"default": "civ"}), ("--budget-usd", {"type": float, "default": 1350.0}), ("--reserve-floor-usd", {"type": float, "default": 20.0}), ("--repo-dir", {"type": Path, "default": REPO_ROOT}), ("--ledger", {"type": Path, "default": REPO_ROOT / "runs" / "lab_velocity_ledger.jsonl"}), ("--claims-dir", {"type": Path, "default": REPO_ROOT / "runs" / "claims"}), ("--queue-path", {"type": Path, "default": REPO_ROOT / "runs" / "candidates.jsonl"}), ("--state", {"type": Path, "default": REPO_ROOT / "runs" / "harness_watchdog_state.json"}), ("--decisions", {"type": Path, "default": REPO_ROOT / "runs" / "harness_decisions.jsonl"})):
         ap.add_argument(flag, **kw)
     a = ap.parse_args(argv)
-    cfg = HarnessConfig(repo_dir=a.repo_dir, ledger_path=a.ledger, claims_dir=a.claims_dir, queue_path=a.queue_path, state_path=a.state, decisions_path=a.decisions, tmux_session=a.tmux_session, poll_interval_sec=a.poll_sec, total_budget_usd=a.budget_usd, reserve_floor_usd=a.reserve_floor_usd)
+    cfg = HarnessConfig(repo_dir=a.repo_dir, ledger_path=a.ledger, claims_dir=a.claims_dir, queue_path=a.queue_path, state_path=a.state, decisions_path=a.decisions, tmux_session=a.tmux_session, poll_interval_sec=a.poll_sec, total_budget_usd=a.budget_usd, reserve_floor_usd=a.reserve_floor_usd, auto_revive=not a.no_auto_revive)
     while True:
         try:
             print(f"[infra-guard] {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} {json.dumps(run_once(cfg, dry_run=a.dry_run))}", flush=True)

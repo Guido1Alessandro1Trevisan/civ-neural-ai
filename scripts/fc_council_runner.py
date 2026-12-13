@@ -208,16 +208,23 @@ def default_council_agent_runner(
     cwd: Path,
     timeout_sec: int,
 ) -> Tuple[bool, str, str]:
-    """Execute one bounded read-only advisory council agent with process-group timeout cleanup."""
-    fallbacks = [provider] + [p for p in ("claude", "codex", "agy") if p != provider]
+    """Execute one bounded read-only advisory council agent with a single shared wall-clock deadline
+    across provider fallbacks (prevents 360s+360s+360s timeout multiplication before Director launch)."""
+    fallbacks = [provider] + [p for p in ("codex", "claude", "agy") if p != provider]
     last_err = ""
     env = dict(os.environ)
     local_bin = str(Path.home() / ".local" / "bin")
     if local_bin not in env.get("PATH", ""):
         env["PATH"] = f"{local_bin}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
 
-    for cand in fallbacks:
-        cmd = _resolve_readonly_cmd(cand, prompt, timeout_sec=timeout_sec)
+    deadline = time.monotonic() + max(15.0, float(timeout_sec))
+    for idx, cand in enumerate(fallbacks):
+        rem_total = deadline - time.monotonic()
+        if rem_total < 10.0:
+            break
+        # Cap first attempt so a hung primary leaves time for a healthy fallback within the single deadline
+        per_try = int(rem_total) if idx == len(fallbacks) - 1 else max(20, int(min(rem_total, max(60.0, float(timeout_sec) * 0.65))))
+        cmd = _resolve_readonly_cmd(cand, prompt, timeout_sec=per_try)
         if not cmd:
             last_err = f"missing:{cand}"
             continue
@@ -233,7 +240,7 @@ def default_council_agent_runner(
                 text=True,
                 start_new_session=True,
             )
-            out, err = proc.communicate(timeout=timeout_sec)
+            out, err = proc.communicate(timeout=per_try)
             rc = proc.returncode
         except subprocess.TimeoutExpired:
             if proc is not None:
@@ -245,7 +252,7 @@ def default_council_agent_runner(
                     proc.communicate(timeout=5)
                 except Exception:
                     pass
-            last_err = f"timeout:{cand}:{timeout_sec}s"
+            last_err = f"timeout:{cand}:{per_try}s"
             continue
         except OSError as exc:
             last_err = f"os_error:{cand}:{exc}"
@@ -426,8 +433,8 @@ def run_two_stage_council(
     cycle_idx: int,
     context_summary: str,
     surface: Optional[str] = None,
-    stage1_timeout_sec: int = 360,
-    stage2_timeout_sec: int = 180,
+    stage1_timeout_sec: int = 180,
+    stage2_timeout_sec: int = 120,
     agent_runner: Optional[Callable[[str, str, Path, int], Tuple[bool, str, str]]] = None,
 ) -> Dict[str, Any]:
     """Run independent Stage-1 parallel investigation + Stage-2 adversarial cross-examination and save JSON dossier."""

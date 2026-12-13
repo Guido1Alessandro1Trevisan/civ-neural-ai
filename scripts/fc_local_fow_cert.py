@@ -622,7 +622,8 @@ def certify_arm(
                 r_list.append(f"unexplained failure {seed}@{turn}: {res.get('why')}")
             return p_list, e_list, r_list
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+        cert_workers = min(4, max(2, os.cpu_count() or 2))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=cert_workers) as ex:
             for p_l, e_l, r_l in ex.map(_exec_one, list(enumerate(probes))):
                 passing.extend(p_l)
                 explained.extend(e_l)
