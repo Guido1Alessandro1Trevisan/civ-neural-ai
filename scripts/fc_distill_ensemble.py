@@ -1,0 +1,664 @@
+#!/usr/bin/env python3
+"""Full-Distribution Soft-KL Policy Distillation of a FoW-Certified Multi-Policy Ensemble
+into a SINGLE Search-Free `PureCivFormer` (`.cvfc` v1) Student (`scripts/fc_distill_ensemble.py`).
+
+Matches C++ `CIV5_FC_ENSEMBLE_MODE=prob` exactly:
+    P_ens(a | s) = (1 / M) * sum_{m=1..M} softmax(logits_m(s))[a]   over valid `cand_mask`.
+
+Minimizes subsystem-balanced forward KL:
+    L = sum_a P_ens(a | s) * (log(P_ens(a | s) + eps) - log_softmax(logits_student(s))[a])
+
+Design invariants:
+  1. Strict `source_seed` & `cf_group_id` zero-overlap train/holdout separation (`assert_disjoint_openings`).
+  2. Varlen `L=64/96/128/192` safe (`_unpack_rel_2bit_varlen` + per-batch `l_eff` trimming).
+  3. Zero singleton waste: filters `cand_mask.sum(-1) >= 2` (exact non-trivial decisions).
+  4. Inverse-sqrt subsystem weighting so `SUB_UNIT_ORDER` never drowns strategic macro/econ/diplo heads.
+  5. Reports BEFORE (init teacher_0) vs AFTER (student) holdout KL and top-1 agreement overall,
+     unweighted macro-average across active subsystems, and per subsystem (`0..14`).
+  6. Exports strict `.cvfc` v1 binary (`export_cvfc_binary`) ready for local `v17` 6/6 + frontier FoW cert.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import glob
+import json
+import math
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+SRC_ROOT = REPO_ROOT / "src"
+for _p in (str(SCRIPTS_DIR), str(SRC_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from civ_ai.civ5.models.pure_civformer import (  # noqa: E402
+    PureCivFormer,
+    export_cvfc_binary,
+    load_cvfc_binary,
+)
+import fc_es_policy_opt as es_opt  # noqa: E402
+import fc_train_value_critic as vc  # noqa: E402
+
+
+DISTILL_KEYS: Tuple[str, ...] = (
+    "world_feat",
+    "world_type",
+    "world_mask",
+    "world_hex_qr",
+    "world_rel_packed",
+    "world_len",
+    "mem_prev",
+    "map_w",
+    "act_feat",
+    "act_qr",
+    "sub_id",
+    "cand_feat",
+    "cand_verb",
+    "cand_ptr",
+    "cand_rel_qr",
+    "cand_mask",
+    "source_seed",
+    "cf_group_id",
+)
+
+SUBSYSTEM_NAMES: Dict[int, str] = {
+    0: "SUB_RESEARCH",
+    1: "SUB_POLICY_CIVICS",
+    2: "SUB_CITY_PRODUCTION",
+    3: "SUB_CITY_PURCHASE",
+    4: "SUB_CITY_CITIZENS",
+    5: "SUB_UNIT_ORDER",
+    6: "SUB_CITY_COMBAT",
+    7: "SUB_PROMOTION",
+    8: "SUB_DIPLOMACY_PROACTIVE",
+    9: "SUB_DIPLOMACY_RESPONSE",
+    10: "SUB_ESPIONAGE",
+    11: "SUB_TRADE_ROUTE",
+    12: "SUB_DIPLOMACY_DECLARE",
+    13: "SUB_RELIGION",
+    14: "SUB_CITY_CONQUEST",
+}
+
+
+def _autocast_ctx(device: torch.device, enabled: bool):
+    if enabled and device.type == "cuda":
+        return torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+    return contextlib.nullcontext()
+
+
+def compute_ensemble_prob_targets(
+    teacher_logits: Sequence[torch.Tensor],
+    cand_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Exact C++ `CIV5_FC_ENSEMBLE_MODE=prob` target distribution `(1/M) * sum_m softmax(logits_m)`."""
+    if not teacher_logits:
+        raise ValueError("Need at least one teacher logit tensor")
+    mask = cand_mask.to(dtype=torch.bool)
+    probs_sum: Optional[torch.Tensor] = None
+    for logits in teacher_logits:
+        masked = logits.float().masked_fill(~mask, -1e9)
+        p = F.softmax(masked, dim=-1) * mask.float()
+        p = p / p.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+        probs_sum = p if probs_sum is None else (probs_sum + p)
+    p_ens = probs_sum / float(len(teacher_logits))
+    p_ens = p_ens * mask.float()
+    return p_ens / p_ens.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+
+
+def compute_forward_kl_per_row(
+    student_logits: torch.Tensor,
+    target_probs: torch.Tensor,
+    cand_mask: torch.Tensor,
+) -> torch.Tensor:
+    """Exact per-row forward KL `KL(P_ens || P_student)` in FP32 over legal `cand_mask`."""
+    mask = cand_mask.to(dtype=torch.bool)
+    s_masked = student_logits.float().masked_fill(~mask, -1e9)
+    log_q = F.log_softmax(s_masked, dim=-1)
+    p = target_probs.float().clamp(min=0.0) * mask.float()
+    p = p / p.sum(dim=-1, keepdim=True).clamp(min=1e-12)
+    log_p = torch.where(p > 1e-12, torch.log(p.clamp(min=1e-12)), torch.zeros_like(p))
+    kl = torch.where(mask & (p > 1e-12), p * (log_p - log_q), torch.zeros_like(p)).sum(dim=-1)
+    return kl.clamp(min=0.0)
+
+
+def load_non_singleton_rows_from_shard(
+    shard_path: Path,
+    *,
+    max_rows: int = 0,
+    seed: int = 42,
+) -> Dict[str, np.ndarray]:
+    """Load non-singleton (`cand_mask.sum(-1) >= 2`) rows from a `.npz` shard (stratified subsample if capped)."""
+    with np.load(str(shard_path), allow_pickle=False) as z:
+        cand_mask = np.asarray(z["cand_mask"], dtype=bool)
+        valid_idx = np.flatnonzero(cand_mask.sum(axis=-1) >= 2)
+        if len(valid_idx) == 0:
+            return {}
+        if max_rows > 0 and len(valid_idx) > max_rows:
+            # Stratified-ish sampling: keep ALL rare-subsystem rows first, subsample dominant subsystems
+            sub_all = np.asarray(z["sub_id"], dtype=np.int64)[valid_idx]
+            rng = np.random.default_rng(int(seed))
+            uniq_subs, counts = np.unique(sub_all, return_counts=True)
+            # Allocate at least `floor(max_rows / len(uniq_subs))` quota to rare subsystems, remainder proportional
+            chosen_parts: List[np.ndarray] = []
+            remaining_budget = int(max_rows)
+            order = np.argsort(counts)  # smallest subsystems first
+            n_left = len(order)
+            for idx_u in order:
+                s_id = int(uniq_subs[idx_u])
+                s_rows = valid_idx[sub_all == s_id]
+                fair_cap = max(1, remaining_budget // max(1, n_left))
+                if len(s_rows) <= fair_cap:
+                    chosen_parts.append(s_rows)
+                    remaining_budget -= len(s_rows)
+                else:
+                    pick = rng.choice(s_rows, size=fair_cap, replace=False)
+                    chosen_parts.append(pick)
+                    remaining_budget -= fair_cap
+                n_left -= 1
+            valid_idx = np.sort(np.concatenate(chosen_parts, axis=0))
+        out: Dict[str, np.ndarray] = {}
+        for k in DISTILL_KEYS:
+            if k in z.files:
+                out[k] = np.asarray(z[k][valid_idx])
+        return out
+
+
+def compute_subsystem_weights(sub_ids: np.ndarray, *, power: float = 0.5, min_w: float = 0.25, max_w: float = 8.0) -> np.ndarray:
+    """Inverse-power subsystem weights normalized to mean ~1.0 over active subsystems."""
+    s = np.asarray(sub_ids, dtype=np.int64)
+    uniq, counts = np.unique(s, return_counts=True)
+    if len(uniq) == 0:
+        return np.ones(16, dtype=np.float32)
+    total = float(s.size)
+    n_sub = float(len(uniq))
+    table = np.ones(16, dtype=np.float32)
+    for u, c in zip(uniq.tolist(), counts.tolist()):
+        if 0 <= u < 16:
+            raw = (total / max(1.0, n_sub * float(c))) ** float(power)
+            table[u] = float(np.clip(raw, min_w, max_w))
+    return table
+
+
+def configure_student_trainable_params(
+    student: PureCivFormer,
+    scope: str,
+) -> Tuple[List[nn.Parameter], List[nn.Parameter], int, int]:
+    """Freeze/unfreeze student parameters according to `scope` ('bridge_head' or 'full_trunk').
+
+    Returns `(bridge_params, trunk_params, n_trainable, n_total)`.
+    """
+    bridge_set = set(es_opt.ES_BRIDGE_NAMES)
+    inf_names = {n for n, _ in student.iter_inference_tensors()}
+    bridge_params: List[nn.Parameter] = []
+    trunk_params: List[nn.Parameter] = []
+    n_train = 0
+    n_total = 0
+    for name, p in student.named_parameters():
+        n_total += int(p.numel())
+        if name not in inf_names:
+            p.requires_grad_(False)
+            continue
+        if scope == "bridge_head":
+            if name in bridge_set:
+                p.requires_grad_(True)
+                bridge_params.append(p)
+                n_train += int(p.numel())
+            else:
+                p.requires_grad_(False)
+        elif scope == "full_trunk":
+            p.requires_grad_(True)
+            n_train += int(p.numel())
+            if name in bridge_set:
+                bridge_params.append(p)
+            else:
+                trunk_params.append(p)
+        else:
+            raise ValueError(f"Unknown distill scope: {scope!r} (expected 'bridge_head' or 'full_trunk')")
+    return bridge_params, trunk_params, n_train, n_total
+
+
+def _forward_logits_batch(
+    model: PureCivFormer,
+    batch: Mapping[str, np.ndarray],
+    idx: np.ndarray,
+    *,
+    device: torch.device,
+    use_bf16: bool,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    l_max = int(batch["world_feat"].shape[1])
+    l_eff = int(np.max(batch["world_len"][idx])) if "world_len" in batch else l_max
+    l_eff = max(1, min(l_max, l_eff))
+
+    cm_np = batch["cand_mask"][idx]
+    k_eff = int(np.max(np.sum(cm_np, axis=-1))) if cm_np.size else int(cm_np.shape[1])
+    # Use actual max index of True in cand_mask (+1) so non-contiguous masks never clip
+    true_cols = np.flatnonzero(np.any(cm_np, axis=0))
+    k_eff = max(2, int(true_cols[-1]) + 1) if len(true_cols) > 0 else int(cm_np.shape[1])
+
+    wf = torch.from_numpy(batch["world_feat"][idx, :l_eff]).to(device=device, dtype=torch.float32)
+    wt = torch.from_numpy(batch["world_type"][idx, :l_eff]).to(device=device, dtype=torch.long)
+    wm = torch.from_numpy(batch["world_mask"][idx, :l_eff]).to(device=device, dtype=torch.bool)
+    wqr = torch.from_numpy(batch["world_hex_qr"][idx, :l_eff]).to(device=device, dtype=torch.long)
+    wrel = vc._unpack_rel_2bit_varlen(
+        torch.from_numpy(np.asarray(batch["world_rel_packed"][idx], dtype=np.uint8)).to(device=device),
+        l_max,
+    )[:, :l_eff, :l_eff]
+    mp = torch.from_numpy(batch["mem_prev"][idx]).to(device=device, dtype=torch.float32)
+    af = torch.from_numpy(batch["act_feat"][idx]).to(device=device, dtype=torch.float32)
+    aqr = torch.from_numpy(batch["act_qr"][idx]).to(device=device, dtype=torch.long)
+    sid = torch.from_numpy(batch["sub_id"][idx]).to(device=device, dtype=torch.long)
+    cf = torch.from_numpy(batch["cand_feat"][idx, :k_eff]).to(device=device, dtype=torch.float32)
+    cv = torch.from_numpy(batch["cand_verb"][idx, :k_eff]).to(device=device, dtype=torch.long)
+    cp = torch.from_numpy(batch["cand_ptr"][idx, :k_eff]).to(device=device, dtype=torch.long)
+    cr = torch.from_numpy(batch["cand_rel_qr"][idx, :k_eff]).to(device=device, dtype=torch.long)
+    cm = torch.from_numpy(cm_np[:, :k_eff]).to(device=device, dtype=torch.bool)
+    mw = int(batch["map_w"][idx[0]]) if "map_w" in batch else 0
+
+    with _autocast_ctx(device, use_bf16):
+        H_world, _, _ = model.encode_world(
+            wf,
+            world_type=wt,
+            world_mask=wm,
+            world_hex_qr=wqr,
+            world_rel=wrel,
+            mem_prev=mp,
+            map_w=mw,
+        )
+        logits = model.score_actions(
+            H_world,
+            wm,
+            world_hex_qr=wqr,
+            act_feat=af,
+            act_qr=aqr,
+            sub_id=sid,
+            cand_feat=cf,
+            cand_verb=cv,
+            cand_ptr=cp,
+            cand_rel_qr=cr,
+            cand_mask=cm,
+            map_w=mw,
+        )
+    return logits, cm
+
+
+def evaluate_student_against_ensemble(
+    student: PureCivFormer,
+    teachers: Sequence[PureCivFormer],
+    val_shards: Sequence[Path],
+    *,
+    device: torch.device,
+    batch_size: int = 512,
+    max_val_rows_per_shard: int = 12000,
+    use_bf16: bool = True,
+) -> Dict[str, Any]:
+    """Evaluate student KL and top-1 agreement against `P_ens` on disjoint holdout shards."""
+    student.eval()
+    for t in teachers:
+        t.eval()
+
+    sub_kl_sum: Dict[int, float] = {}
+    sub_agree_sum: Dict[int, int] = {}
+    sub_count: Dict[int, int] = {}
+    sub_teacher_disagree: Dict[int, int] = {}
+    sub_agree_on_disagree: Dict[int, int] = {}
+    total_kl = 0.0
+    total_agree = 0
+    total_n = 0
+    total_disagree = 0
+    total_agree_dis = 0
+
+    with torch.no_grad():
+        for s_idx, sp in enumerate(val_shards):
+            data = load_non_singleton_rows_from_shard(sp, max_rows=max_val_rows_per_shard, seed=1000 + s_idx)
+            if not data:
+                continue
+            n = int(data["sub_id"].shape[0])
+            for st in range(0, n, batch_size):
+                idx = np.arange(st, min(n, st + batch_size), dtype=np.int64)
+                s_logits, cm = _forward_logits_batch(student, data, idx, device=device, use_bf16=use_bf16)
+                t_logits_list = [
+                    _forward_logits_batch(t, data, idx, device=device, use_bf16=use_bf16)[0]
+                    for t in teachers
+                ]
+                p_ens = compute_ensemble_prob_targets(t_logits_list, cm)
+                kl = compute_forward_kl_per_row(s_logits, p_ens, cm).cpu().numpy()
+
+                s_top = s_logits.float().masked_fill(~cm, -1e9).argmax(dim=-1).cpu().numpy()
+                e_top = p_ens.masked_fill(~cm, -1.0).argmax(dim=-1).cpu().numpy()
+                agree = (s_top == e_top)
+
+                # Track cases where teacher_0 != teacher_1 (the exact decisions where ens2 adds value!)
+                t0_top = t_logits_list[0].float().masked_fill(~cm, -1e9).argmax(dim=-1).cpu().numpy()
+                t1_top = t_logits_list[-1].float().masked_fill(~cm, -1e9).argmax(dim=-1).cpu().numpy()
+                dis = (t0_top != t1_top)
+
+                subs = data["sub_id"][idx].astype(np.int64)
+                total_kl += float(kl.sum())
+                total_agree += int(agree.sum())
+                total_n += int(len(idx))
+                total_disagree += int(dis.sum())
+                total_agree_dis += int((agree & dis).sum())
+                for s_val in np.unique(subs).tolist():
+                    m = subs == s_val
+                    sub_kl_sum[s_val] = sub_kl_sum.get(s_val, 0.0) + float(kl[m].sum())
+                    sub_agree_sum[s_val] = sub_agree_sum.get(s_val, 0) + int(agree[m].sum())
+                    sub_count[s_val] = sub_count.get(s_val, 0) + int(m.sum())
+                    sub_teacher_disagree[s_val] = sub_teacher_disagree.get(s_val, 0) + int(dis[m].sum())
+                    sub_agree_on_disagree[s_val] = sub_agree_on_disagree.get(s_val, 0) + int((agree[m] & dis[m]).sum())
+
+    per_sub: Dict[str, Any] = {}
+    macro_kls: List[float] = []
+    macro_agrees: List[float] = []
+    for s_val in sorted(sub_count.keys()):
+        cnt = sub_count[s_val]
+        mk = sub_kl_sum[s_val] / max(1, cnt)
+        ma = sub_agree_sum[s_val] / max(1, cnt)
+        d_cnt = sub_teacher_disagree[s_val]
+        d_ag = sub_agree_on_disagree[s_val] / max(1, d_cnt) if d_cnt > 0 else None
+        per_sub[SUBSYSTEM_NAMES.get(s_val, f"SUB_{s_val}")] = {
+            "n": cnt,
+            "mean_kl": round(mk, 5),
+            "top1_agree": round(ma, 4),
+            "teacher_disagree_n": d_cnt,
+            "agree_on_teacher_disagree": round(d_ag, 4) if d_ag is not None else None,
+        }
+        if cnt >= 20:
+            macro_kls.append(mk)
+            macro_agrees.append(ma)
+    if not macro_kls and sub_count:
+        macro_kls = [sub_kl_sum[s] / max(1, sub_count[s]) for s in sorted(sub_count.keys())]
+        macro_agrees = [sub_agree_sum[s] / max(1, sub_count[s]) for s in sorted(sub_count.keys())]
+
+    return {
+        "n_rows": total_n,
+        "mean_kl": round(total_kl / max(1, total_n), 5),
+        "top1_agree": round(total_agree / max(1, total_n), 4),
+        "macro_sub_mean_kl": round(float(np.mean(macro_kls)), 5) if macro_kls else None,
+        "macro_sub_top1_agree": round(float(np.mean(macro_agrees)), 4) if macro_agrees else None,
+        "teacher_disagree_rate": round(total_disagree / max(1, total_n), 4),
+        "agree_on_teacher_disagree": round(total_agree_dis / max(1, total_disagree), 4) if total_disagree > 0 else None,
+        "per_sub": per_sub,
+    }
+
+
+def verify_disjoint_shard_splits(train_shards: Sequence[Path], val_shards: Sequence[Path]) -> Dict[str, int]:
+    """Fail closed if any `source_seed` or `cf_group_id` overlaps between train and holdout shards."""
+    tr_seeds, tr_grps = set(), set()
+    va_seeds, va_grps = set(), set()
+    for sp in train_shards:
+        with np.load(str(sp), allow_pickle=False) as z:
+            tr_seeds.update(np.unique(z["source_seed"]).tolist())
+            tr_grps.update(np.unique(z["cf_group_id"]).tolist())
+    for sp in val_shards:
+        with np.load(str(sp), allow_pickle=False) as z:
+            va_seeds.update(np.unique(z["source_seed"]).tolist())
+            va_grps.update(np.unique(z["cf_group_id"]).tolist())
+    if tr_seeds & va_seeds:
+        raise ValueError(f"Train/val source_seed overlap: {len(tr_seeds & va_seeds)}")
+    if tr_grps & va_grps:
+        raise ValueError(f"Train/val cf_group_id overlap: {len(tr_grps & va_grps)}")
+    return {"n_train_openings": len(tr_seeds), "n_val_openings": len(va_seeds)}
+
+
+def train_distill_ensemble(
+    *,
+    teacher_paths: Sequence[Path],
+    init_checkpoint: Path,
+    shards_dir: Path,
+    out_dir: Path,
+    scope: str = "bridge_head",
+    holdout_shards: int = 3,
+    epochs: int = 2,
+    batch_size: int = 512,
+    max_train_rows_per_shard: int = 60000,
+    max_val_rows_per_shard: int = 12000,
+    lr: float = 3e-4,
+    trunk_lr: float = 3e-5,
+    weight_decay: float = 1e-4,
+    sub_weight_power: float = 0.5,
+    seed: int = 42,
+    device_str: str = "auto",
+) -> Dict[str, Any]:
+    torch.manual_seed(int(seed))
+    rng = np.random.default_rng(int(seed))
+    shard_files = sorted(Path(p) for p in glob.glob(str(shards_dir / "*.npz")))
+    if len(shard_files) <= int(holdout_shards):
+        raise ValueError(f"Need > {holdout_shards} shards in {shards_dir}, found {len(shard_files)}")
+    train_shards = shard_files[: -int(holdout_shards)]
+    val_shards = shard_files[-int(holdout_shards) :]
+    split_info = verify_disjoint_shard_splits(train_shards, val_shards)
+
+    device = torch.device(
+        "cuda" if (device_str == "auto" and torch.cuda.is_available()) or device_str == "cuda" else "cpu"
+    )
+    use_bf16 = device.type == "cuda"
+
+    teachers: List[PureCivFormer] = []
+    for tp in teacher_paths:
+        tm = load_cvfc_binary(str(tp)).to(device)
+        tm.eval()
+        for p in tm.parameters():
+            p.requires_grad_(False)
+        teachers.append(tm)
+
+    student = load_cvfc_binary(str(init_checkpoint)).to(device)
+    bridge_params, trunk_params, n_train, n_total = configure_student_trainable_params(student, scope)
+    param_groups = []
+    if bridge_params:
+        param_groups.append({"params": bridge_params, "lr": float(lr)})
+    if trunk_params:
+        param_groups.append({"params": trunk_params, "lr": float(trunk_lr)})
+    opt = torch.optim.AdamW(param_groups, weight_decay=float(weight_decay))
+
+    print(
+        f"[distill] scope={scope} trainable={n_train:,}/{n_total:,} ({100.0*n_train/max(1,n_total):.1f}%) "
+        f"teachers={len(teachers)} train_shards={len(train_shards)} val_shards={len(val_shards)} "
+        f"openings={split_info}",
+        flush=True,
+    )
+
+    baseline_eval = evaluate_student_against_ensemble(
+        student, teachers, val_shards,
+        device=device, batch_size=batch_size, max_val_rows_per_shard=max_val_rows_per_shard, use_bf16=use_bf16,
+    )
+    print(
+        f"[distill] BASELINE (init): kl={baseline_eval['mean_kl']:.5f} macro_kl={baseline_eval['macro_sub_mean_kl']} "
+        f"top1={baseline_eval['top1_agree']:.4f} macro_top1={baseline_eval['macro_sub_top1_agree']} "
+        f"disagree_agree={baseline_eval['agree_on_teacher_disagree']}",
+        flush=True,
+    )
+
+    # Estimate total optimizer steps for linear warmup + cosine LR schedule
+    total_steps_est = max(1, int(epochs) * len(train_shards) * max(1, math.ceil(max_train_rows_per_shard / max(1, batch_size))))
+    warmup_steps = max(1, int(0.05 * total_steps_est))
+
+    def _lr_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        prog = float(step - warmup_steps) / float(max(1, total_steps_est - warmup_steps))
+        prog = min(1.0, max(0.0, prog))
+        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
+
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=_lr_lambda)
+
+    history: List[Dict[str, Any]] = []
+    t0 = time.time()
+    global_steps = 0
+    for ep in range(1, int(epochs) + 1):
+        student.train()
+        shard_order = rng.permutation(len(train_shards))
+        ep_loss = 0.0
+        ep_kl = 0.0
+        ep_rows = 0
+        ep_steps = 0
+        for s_pos in shard_order.tolist():
+            sp = train_shards[s_pos]
+            data = load_non_singleton_rows_from_shard(
+                sp, max_rows=max_train_rows_per_shard, seed=int(seed) + ep * 100 + s_pos
+            )
+            if not data:
+                continue
+            n = int(data["sub_id"].shape[0])
+            w_table = compute_subsystem_weights(data["sub_id"], power=sub_weight_power)
+            w_table_t = torch.from_numpy(w_table).to(device=device, dtype=torch.float32)
+            perm = rng.permutation(n)
+            for st in range(0, n, batch_size):
+                idx = perm[st : min(n, st + batch_size)]
+                if len(idx) == 0:
+                    continue
+                with torch.no_grad():
+                    t_logits_list = [
+                        _forward_logits_batch(t, data, idx, device=device, use_bf16=use_bf16)[0]
+                        for t in teachers
+                    ]
+                opt.zero_grad(set_to_none=True)
+                s_logits, cm = _forward_logits_batch(student, data, idx, device=device, use_bf16=use_bf16)
+                p_ens = compute_ensemble_prob_targets(t_logits_list, cm)
+                kl_row = compute_forward_kl_per_row(s_logits, p_ens, cm)
+                subs = torch.from_numpy(data["sub_id"][idx]).to(device=device, dtype=torch.long).clamp(0, 15)
+                w_row = w_table_t[subs]
+                loss = (kl_row * w_row).sum() / w_row.sum().clamp(min=1e-6)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
+                opt.step()
+                if global_steps < total_steps_est:
+                    sched.step()
+                global_steps += 1
+                ep_steps += 1
+                ep_rows += int(len(idx))
+                ep_loss += float(loss.item())
+                ep_kl += float(kl_row.mean().item())
+
+        val_ev = evaluate_student_against_ensemble(
+            student, teachers, val_shards,
+            device=device, batch_size=batch_size, max_val_rows_per_shard=max_val_rows_per_shard, use_bf16=use_bf16,
+        )
+        kl_red = (
+            100.0 * (1.0 - val_ev["mean_kl"] / max(1e-9, baseline_eval["mean_kl"]))
+            if baseline_eval["mean_kl"] > 0 else 0.0
+        )
+        macro_kl_red = (
+            100.0 * (1.0 - val_ev["macro_sub_mean_kl"] / max(1e-9, baseline_eval["macro_sub_mean_kl"]))
+            if (baseline_eval["macro_sub_mean_kl"] and val_ev["macro_sub_mean_kl"] is not None) else 0.0
+        )
+        ep_row = {
+            "epoch": ep,
+            "steps": ep_steps,
+            "rows": ep_rows,
+            "elapsed_s": round(time.time() - t0, 1),
+            "train_wkl": round(ep_loss / max(1, ep_steps), 5),
+            "train_kl": round(ep_kl / max(1, ep_steps), 5),
+            "val": val_ev,
+            "kl_reduction_pct": round(kl_red, 2),
+            "macro_kl_reduction_pct": round(macro_kl_red, 2),
+        }
+        history.append(ep_row)
+        print(
+            f"[distill:{scope}] ep={ep}/{epochs} rows={ep_rows:,} train_kl={ep_row['train_kl']:.5f} "
+            f"val_kl={val_ev['mean_kl']:.5f} (-{kl_red:.1f}%) macro_kl={val_ev['macro_sub_mean_kl']} (-{macro_kl_red:.1f}%) "
+            f"top1={val_ev['top1_agree']:.4f} macro_top1={val_ev['macro_sub_top1_agree']} "
+            f"disagree_agree={val_ev['agree_on_teacher_disagree']} ({ep_row['elapsed_s']}s)",
+            flush=True,
+        )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_cvfc = out_dir / f"student_distill_{scope}.cvfc"
+    export_cvfc_binary(student.eval().cpu(), str(out_cvfc))
+    final_val = history[-1]["val"] if history else baseline_eval
+    kl_red_final = (
+        100.0 * (1.0 - final_val["mean_kl"] / max(1e-9, baseline_eval["mean_kl"]))
+        if baseline_eval["mean_kl"] > 0 else 0.0
+    )
+    macro_kl_red_final = (
+        100.0 * (1.0 - final_val["macro_sub_mean_kl"] / max(1e-9, baseline_eval["macro_sub_mean_kl"]))
+        if (baseline_eval["macro_sub_mean_kl"] and final_val["macro_sub_mean_kl"] is not None) else 0.0
+    )
+    gate = {
+        "pass_distill_gate": bool(
+            kl_red_final >= 50.0
+            and macro_kl_red_final >= 50.0
+            and float(final_val["top1_agree"]) >= 0.90
+        ),
+        "kl_reduction_pct": round(kl_red_final, 2),
+        "macro_kl_reduction_pct": round(macro_kl_red_final, 2),
+        "baseline_kl": baseline_eval["mean_kl"],
+        "final_kl": final_val["mean_kl"],
+        "baseline_top1": baseline_eval["top1_agree"],
+        "final_top1": final_val["top1_agree"],
+        "baseline_macro_top1": baseline_eval["macro_sub_top1_agree"],
+        "final_macro_top1": final_val["macro_sub_top1_agree"],
+        "baseline_disagree_agree": baseline_eval["agree_on_teacher_disagree"],
+        "final_disagree_agree": final_val["agree_on_teacher_disagree"],
+    }
+    report = {
+        "scope": scope,
+        "trainable_params": n_train,
+        "total_params": n_total,
+        "teachers": [str(p) for p in teacher_paths],
+        "init_checkpoint": str(init_checkpoint),
+        "out_cvfc": str(out_cvfc),
+        "split_info": split_info,
+        "baseline_val": baseline_eval,
+        "final_val": final_val,
+        "gate": gate,
+        "history": history,
+    }
+    (out_dir / "distill_eval.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    print(f"[distill:{scope}] GATE: {json.dumps(gate)}", flush=True)
+    return report
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Full-Distribution Soft-KL Policy Distillation of FoW-Certified Ensemble")
+    ap.add_argument("--teachers", required=True, help="Colon-separated .cvfc teacher paths")
+    ap.add_argument("--init-checkpoint", required=True, help="Initial student .cvfc checkpoint")
+    ap.add_argument("--shards-dir", required=True)
+    ap.add_argument("--out-dir", required=True)
+    ap.add_argument("--scope", default="bridge_head", choices=("bridge_head", "full_trunk"))
+    ap.add_argument("--holdout-shards", type=int, default=3)
+    ap.add_argument("--epochs", type=int, default=2)
+    ap.add_argument("--batch-size", type=int, default=512)
+    ap.add_argument("--max-train-rows-per-shard", type=int, default=60000)
+    ap.add_argument("--max-val-rows-per-shard", type=int, default=12000)
+    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--trunk-lr", type=float, default=3e-5)
+    ap.add_argument("--weight-decay", type=float, default=1e-4)
+    ap.add_argument("--sub-weight-power", type=float, default=0.5)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "cpu"))
+    args = ap.parse_args(argv)
+
+    teacher_paths = [Path(p).resolve() for p in args.teachers.split(":") if p.strip()]
+    train_distill_ensemble(
+        teacher_paths=teacher_paths,
+        init_checkpoint=Path(args.init_checkpoint).resolve(),
+        shards_dir=Path(args.shards_dir).resolve(),
+        out_dir=Path(args.out_dir),
+        scope=str(args.scope),
+        holdout_shards=int(args.holdout_shards),
+        epochs=int(args.epochs),
+        batch_size=int(args.batch_size),
+        max_train_rows_per_shard=int(args.max_train_rows_per_shard),
+        max_val_rows_per_shard=int(args.max_val_rows_per_shard),
+        lr=float(args.lr),
+        trunk_lr=float(args.trunk_lr),
+        weight_decay=float(args.weight_decay),
+        sub_weight_power=float(args.sub_weight_power),
+        seed=int(args.seed),
+        device_str=str(args.device),
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
