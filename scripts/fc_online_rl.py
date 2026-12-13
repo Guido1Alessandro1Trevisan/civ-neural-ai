@@ -1315,6 +1315,7 @@ def merge_and_validate_npz_shards(
     min_diff_row_shares: Optional[Mapping[int, float]] = None,
     max_scenario_row_share: Optional[float] = None,
     merge_lock_path: Optional[Union[str, Path]] = None,
+    override_arrays: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Bounded-RAM streaming merge of per-VM `.npz` shards validating zero NaN/Inf, disjoint IDs, and `cp_leak == 0`.
 
@@ -1643,10 +1644,25 @@ def merge_and_validate_npz_shards(
         out_p.parent.mkdir(parents=True, exist_ok=True)
         tmp_npz = out_p.with_name(f".{out_p.stem}.{os.getpid()}.tmp.npz")
         try:
+            override_map = dict(override_arrays or {})
+            written_keys = set()
             with zipfile.ZipFile(
                 tmp_npz, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
             ) as zf:
                 for k in keys:
+                    if k in override_map:
+                        out_arr = np.asarray(override_map[k])
+                        if out_arr.shape[0] != n_total:
+                            raise ValueError(
+                                f"Override array {k!r} length {out_arr.shape[0]} != merged rows {n_total}"
+                            )
+                        if np.issubdtype(out_arr.dtype, np.floating) and not np.all(np.isfinite(out_arr)):
+                            raise ValueError(f"Non-finite (NaN/Inf) values detected in override array {k!r}")
+                        with zf.open(f"{k}.npy", "w", force_zip64=True) as entry:
+                            npfmt.write_array(entry, out_arr, allow_pickle=False)
+                        written_keys.add(k)
+                        del out_arr
+                        continue
                     first_shape, _ = retained_spans[0][5][k]
                     out_dtype = np.result_type(*[item[5][k][1] for item in retained_spans])
                     out_shape = list(first_shape)
@@ -1702,6 +1718,21 @@ def merge_and_validate_npz_shards(
 
                     with zf.open(f"{k}.npy", "w", force_zip64=True) as entry:
                         npfmt.write_array(entry, out_arr, allow_pickle=False)
+                    written_keys.add(k)
+                    del out_arr
+                for k, raw_ov in override_map.items():
+                    if k in written_keys:
+                        continue
+                    out_arr = np.asarray(raw_ov)
+                    if out_arr.shape[0] != n_total:
+                        raise ValueError(
+                            f"Override array {k!r} length {out_arr.shape[0]} != merged rows {n_total}"
+                        )
+                    if np.issubdtype(out_arr.dtype, np.floating) and not np.all(np.isfinite(out_arr)):
+                        raise ValueError(f"Non-finite (NaN/Inf) values detected in override array {k!r}")
+                    with zf.open(f"{k}.npy", "w", force_zip64=True) as entry:
+                        npfmt.write_array(entry, out_arr, allow_pickle=False)
+                    written_keys.add(k)
                     del out_arr
 
             os.replace(str(tmp_npz), str(out_p))

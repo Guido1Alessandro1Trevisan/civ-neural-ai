@@ -22,6 +22,7 @@ import shlex
 import subprocess
 import sys
 import time
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -203,6 +204,36 @@ def collect_shards(args: argparse.Namespace, shards_dir: Path) -> List[Path]:
     return [out_paths[i] for i in sorted(out_paths)]
 
 
+def partition_shards_by_uncompressed_gb(
+    shards: Sequence[Path],
+    *,
+    max_uncomp_gb: float = 56.0,
+) -> List[List[Path]]:
+    """Partition complete `.npz` shards into RAM-safe chunks bounded by uncompressed payload size (Bug #222).
+
+    Reads only `.npz` zip headers (zero array allocation) so long-game `L=192` policies (e.g. `g3_perm`,
+    ~6.8 GB uncompressed per 48-game shard -> >100 GB across 15 shards) never OOM an 85 GB A100 VM.
+    Preserves every complete shard and exact ordering.
+    """
+    budget_bytes = int(max(1e-6, float(max_uncomp_gb)) * 1e9)
+    chunks: List[List[Path]] = []
+    cur: List[Path] = []
+    cur_bytes = 0
+    for sp in shards:
+        with zipfile.ZipFile(sp) as zf:
+            sz = sum(info.file_size for info in zf.infolist())
+        if cur and cur_bytes + sz > budget_bytes:
+            chunks.append(cur)
+            cur = [Path(sp)]
+            cur_bytes = sz
+        else:
+            cur.append(Path(sp))
+            cur_bytes += sz
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
 def train_arm_on_gpu(
     arm: str,
     gpu_vm_name: str,
@@ -211,13 +242,16 @@ def train_arm_on_gpu(
     out_dir: Path,
     args: argparse.Namespace,
 ) -> Path:
-    """Merge shards directly on the 85 GB Spot A100 VM and train 1-epoch critic-free CRN-GRPO."""
+    """Merge shards directly on the 85 GB Spot A100 VM and train critic-free CRN-GRPO in RAM-safe chunks."""
     arm_prefix = getattr(args, "arm_prefix", "gpu")
     loss_name = getattr(args, "loss", "awr")
     score_source = getattr(args, "score_source", "cf_score")
     ema_kl_coef = float(getattr(args, "ema_kl_coef", 0.20))
+    max_chunk_gb = float(getattr(args, "max_chunk_uncomp_gb", 56.0))
     arm_dir = out_dir / f"{arm_prefix}_{arm}"
-    (arm_dir / "iter_0001").mkdir(parents=True, exist_ok=True)
+    chunks = partition_shards_by_uncompressed_gb(train_shards, max_uncomp_gb=max_chunk_gb)
+    for ci in range(1, len(chunks) + 1):
+        (arm_dir / f"iter_{ci:04d}").mkdir(parents=True, exist_ok=True)
     cfg = fc_online_rl.OnlineRLConfig(
         lineage_id=f"hbrl_{args.tag}_{arm_prefix}_{arm}",
         work_dir=arm_dir,
@@ -247,52 +281,96 @@ def train_arm_on_gpu(
     if student_out.exists() or receipt.exists():
         raise FileExistsError(f"Use a fresh arm directory: {arm_dir}")
     remote_dir = None
+    ip = ""
     try:
         lineage.fleet.acquire_and_start_gpu(fc_online_rl.parse_gpu_vm_spec(gpu_vm_name), note=f"hb-rl:{arm_prefix}_{arm}")
         gpu_info = lineage.fleet.active_gpu_vm
         ip = gpu_info["ip"]
         lineage._sync_gpu_code_once(ip, gpu_vm_name)
-        remote_dir = f"/tmp/fc_hbrl/{arm_prefix}_{arm}_{time.time_ns()}"
-        subprocess.run(
-            [*fc_eval_fleet._ssh_base(ip, connect_timeout=20), f"mkdir -p {remote_dir}/shards"],
-            check=True,
+        fc_eval_fleet._scp_to(
+            [
+                REPO_ROOT / "scripts" / "fc_gpu_shard_merge.py",
+                REPO_ROOT / "scripts" / "fc_online_rl.py",
+                REPO_ROOT / "scripts" / "fc_lab_coord.py",
+                REPO_ROOT / "scripts" / "fc_real_bnw_rl.py",
+            ],
+            ip,
+            f"{cfg.remote_repo_dir}/scripts",
         )
-        # Upload compressed per-VM shards + merger script directly to 85 GB A100 VM
-        fc_eval_fleet._scp_to([f for p in train_shards for f in (p, p.with_suffix(".json"))], ip, f"{remote_dir}/shards", timeout=300.0)
-        fc_eval_fleet._scp_to([REPO_ROOT / "scripts" / "fc_gpu_shard_merge.py", REPO_ROOT / "scripts" / "fc_online_rl.py", REPO_ROOT / "scripts" / "fc_lab_coord.py", REPO_ROOT / "scripts" / "fc_real_bnw_rl.py"], ip, f"{cfg.remote_repo_dir}/scripts")
-
-        # Merge ON THE 85 GB A100 VM (zero 15 GB controller RAM usage!)
         gpu_python = lineage._resolve_gpu_python_once(ip, gpu_vm_name)
-        merge_cmd = (
-            f"cd {shlex.quote(cfg.remote_repo_dir)} && "
-            f"PYTHONPATH=src:scripts {shlex.quote(gpu_python)} scripts/fc_gpu_shard_merge.py "
-            f"--shards-dir {remote_dir}/shards "
-            f"--score-source {shlex.quote(score_source)} "
-            f"--out-real {remote_dir}/real.npz "
-            + (f"--out-perm {remote_dir}/perm.npz --perm-seed 20261212" if arm == "perm" else "")
-        )
-        mres = subprocess.run(
-            [*fc_eval_fleet._ssh_base(ip, connect_timeout=20), merge_cmd],
-            capture_output=True,
-            text=True,
-            timeout=600,
-        )
-        if mres.returncode != 0:
-            raise RuntimeError(f"GPU-VM shard merge failed on {gpu_vm_name}:\n{mres.stderr[-800:]}")
-        (arm_dir / "gpu_merge_meta.json").write_text(mres.stdout, encoding="utf-8")
-        batch_remote = f"{remote_dir}/{'perm' if arm == 'perm' else 'real'}.npz"
+        cur_init = base_ckpt
+        chunk_metrics: List[Dict[str, Any]] = []
+        last_metrics = None
+        for ci, chunk_shards in enumerate(chunks, 1):
+            remote_dir = f"/tmp/fc_hbrl/{arm_prefix}_{arm}_c{ci}_{time.time_ns()}"
+            subprocess.run(
+                [*fc_eval_fleet._ssh_base(ip, connect_timeout=20), f"mkdir -p {remote_dir}/shards"],
+                check=True,
+            )
+            fc_eval_fleet._scp_to(
+                [f for p in chunk_shards for f in (p, p.with_suffix(".json"))],
+                ip,
+                f"{remote_dir}/shards",
+                timeout=300.0,
+            )
+            if arm == "perm":
+                batch_remote = f"{remote_dir}/perm.npz"
+                merge_cmd = (
+                    f"cd {shlex.quote(cfg.remote_repo_dir)} && "
+                    f"PYTHONPATH=src:scripts {shlex.quote(gpu_python)} scripts/fc_gpu_shard_merge.py "
+                    f"--shards-dir {remote_dir}/shards "
+                    f"--score-source {shlex.quote(score_source)} "
+                    f"--only-perm --out-perm {batch_remote} --perm-seed {20261212 + ci - 1}"
+                )
+            else:
+                batch_remote = f"{remote_dir}/real.npz"
+                merge_cmd = (
+                    f"cd {shlex.quote(cfg.remote_repo_dir)} && "
+                    f"PYTHONPATH=src:scripts {shlex.quote(gpu_python)} scripts/fc_gpu_shard_merge.py "
+                    f"--shards-dir {remote_dir}/shards "
+                    f"--score-source {shlex.quote(score_source)} "
+                    f"--out-real {batch_remote}"
+                )
+            print(
+                f"[hb-rl:{arm_prefix}_{arm}] chunk {ci}/{len(chunks)} ({len(chunk_shards)} shards): merging on {gpu_vm_name}",
+                flush=True,
+            )
+            mres = subprocess.run(
+                [*fc_eval_fleet._ssh_base(ip, connect_timeout=20), merge_cmd],
+                capture_output=True,
+                text=True,
+                timeout=900,
+            )
+            if mres.returncode != 0:
+                raise RuntimeError(f"GPU-VM shard merge failed on {gpu_vm_name} chunk {ci}:\n{mres.stderr[-800:]}")
+            (arm_dir / f"gpu_merge_meta_c{ci}.json").write_text(mres.stdout, encoding="utf-8")
+            if ci == len(chunks):
+                (arm_dir / "gpu_merge_meta.json").write_text(mres.stdout, encoding="utf-8")
 
-        # Invoke existing GPU learner step using the already-resident remote batch path
-        tel = fc_online_rl.OnlineTelemetry(
-            decisions=len(train_shards) * int(args.games_per_vm) * 5000,
-            games_completed=len(train_shards) * int(args.games_per_vm),
-            extra={"rl_batch": batch_remote},
+            chunk_out = student_out if ci == len(chunks) else (arm_dir / f"chunk_{ci:02d}_{arm}.cvfc")
+            tel = fc_online_rl.OnlineTelemetry(
+                decisions=len(chunk_shards) * int(args.games_per_vm) * 5000,
+                games_completed=len(chunk_shards) * int(args.games_per_vm),
+                extra={"rl_batch": batch_remote},
+            )
+            student, metrics = lineage._run_gpu_train_step_once(ci, cur_init, base_ckpt, chunk_out, tel, cfg)
+            if student != chunk_out or not chunk_out.is_file():
+                raise RuntimeError(f"missing student output on chunk {ci}")
+            cur_init = chunk_out
+            last_metrics = metrics
+            chunk_metrics.append({"chunk": ci, "n_shards": len(chunk_shards), "metrics": vars(metrics)})
+            fc_online_rl.cleanup_remote_path(ip, remote_dir)
+            remote_dir = None
+
+        result = dict(
+            ok=False,
+            loss=loss_name,
+            score_source=score_source,
+            n_chunks=len(chunks),
+            metrics=vars(last_metrics) if last_metrics is not None else {},
+            chunk_metrics=chunk_metrics,
+            base_sha256=hashlib.sha256(base_ckpt.read_bytes()).hexdigest(),
         )
-        student, metrics = lineage._run_gpu_train_step_once(1, base_ckpt, base_ckpt, student_out, tel, cfg)
-        if student != student_out or not student_out.is_file():
-            raise RuntimeError("missing student output")
-        result = dict(ok=False, loss=loss_name, score_source=score_source, metrics=vars(metrics),
-                      base_sha256=hashlib.sha256(base_ckpt.read_bytes()).hexdigest())
         try:
             result["student_sha256"] = validate_student(base_ckpt, student_out, cfg.epochs)
             result["ok"] = True
@@ -301,10 +379,10 @@ def train_arm_on_gpu(
             raise
         finally:
             receipt.write_text(json.dumps(result, indent=2, default=str))
-        print(f"[hb-rl:{arm_prefix}_{arm}] GPU train complete -> {student_out}", flush=True)
+        print(f"[hb-rl:{arm_prefix}_{arm}] GPU train complete ({len(chunks)} chunks) -> {student_out}", flush=True)
     finally:
         try:
-            if remote_dir:
+            if remote_dir and ip:
                 fc_online_rl.cleanup_remote_path(ip, remote_dir)
         finally:
             lineage.fleet.stop_and_release_all()
@@ -334,6 +412,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--ema-kl-coef", type=float, default=0.20)
     ap.add_argument("--epochs", type=int, default=1)
     ap.add_argument("--arm-prefix", default="gpu")
+    ap.add_argument("--max-chunk-uncomp-gb", type=float, default=56.0,
+                    help="Max uncompressed GB per GPU-VM shard merge/train chunk (Bug #222: 85 GB A100 RAM guard)")
     ap.add_argument("--tag", default="hbrl_1007")
     ap.add_argument("--collect-only", action="store_true")
     args = ap.parse_args(argv)

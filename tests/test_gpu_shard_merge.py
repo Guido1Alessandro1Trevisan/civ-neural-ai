@@ -121,3 +121,79 @@ def test_official_outcome_rewrite_zeroes_all_loss_group_advantages(tmp_path: Pat
     assert int(turns[early_idx].max()) < 40
     assert int(turns[spread_idx].max()) >= 210
     assert len(set((turns[spread_idx] // 30).tolist())) == 8
+
+
+def test_bug221_single_pass_gpu_shard_merge_matches_multipass_exactly(tmp_path: Path):
+    import json
+    shards_dir = tmp_path / "shards"
+    shards_dir.mkdir()
+    for si in range(2):
+        ep_base = si * 4
+        ep_id = np.repeat(np.arange(ep_base, ep_base + 4, dtype=np.int64), 3)
+        seed = np.repeat(np.full(4, 1000 + si, dtype=np.int32), 3)
+        diff = np.ones(12, dtype=np.uint8)
+        oo = np.repeat(np.array([1, 0, 1, 0], dtype=np.int8), 3)
+        cf = np.repeat(np.array([0.9, 0.2, 0.7, 0.1], dtype=np.float32), 3)
+        done = np.tile(np.array([False, False, True], dtype=np.bool_), 4)
+        sub = np.ones(12, dtype=np.uint8)
+        obs = np.arange(12 * 2, dtype=np.float32).reshape(12, 2) + si * 100
+        sp = shards_dir / f"shard_{si:02d}.npz"
+        np.savez_compressed(
+            str(sp),
+            episode_id=ep_id,
+            seed=seed,
+            diff_id=diff,
+            official_outcome=oo,
+            cf_score=cf,
+            done=done,
+            sub_id=sub,
+            obs=obs,
+        )
+        sp.with_suffix(".json").write_text(json.dumps({"cp_leak": 0}))
+
+    out_real = tmp_path / "real.npz"
+    out_perm = tmp_path / "perm.npz"
+    rc1 = gsm.main([
+        "--shards-dir", str(shards_dir),
+        "--score-source", "official_outcome",
+        "--out-real", str(out_real),
+    ])
+    assert rc1 == 0
+    assert not out_real.with_suffix(".raw.npz").exists()
+
+    rc2 = gsm.main([
+        "--shards-dir", str(shards_dir),
+        "--score-source", "official_outcome",
+        "--only-perm",
+        "--out-perm", str(out_perm),
+        "--perm-seed", "20261212",
+    ])
+    assert rc2 == 0
+
+    # Compare single-pass --only-perm against legacy 2-pass permute_crn_scores_within_openings
+    legacy_perm = tmp_path / "legacy_perm.npz"
+    gsm.permute_crn_scores_within_openings(out_real, legacy_perm, seed=20261212)
+
+    with np.load(str(out_real)) as zr, np.load(str(out_perm)) as zp, np.load(str(legacy_perm)) as zl:
+        assert np.array_equal(zr["cf_score"], (zr["official_outcome"] > 0).astype(np.float32))
+        assert np.array_equal(zp["cf_score"], zl["cf_score"])
+        assert np.array_equal(zp["obs"], zr["obs"])
+        assert not np.array_equal(zp["cf_score"], zr["cf_score"])
+
+
+def test_bug222_partition_shards_by_uncompressed_gb(tmp_path: Path):
+    import fc_highbatch_rl_causal as hb
+    # Create 4 tiny shards each with ~1.0 MB uncompressed float32 payload
+    shards = []
+    for i in range(4):
+        p = tmp_path / f"shard_{i:02d}.npz"
+        np.savez_compressed(str(p), x=np.zeros((250_000,), dtype=np.float32))  # ~1.0 MB uncompressed
+        shards.append(p)
+    # 0.0025 GB = 2.5 MB -> 2 shards per chunk -> [[0,1], [2,3]]
+    chunks = hb.partition_shards_by_uncompressed_gb(shards, max_uncomp_gb=0.0025)
+    assert len(chunks) == 2
+    assert [len(c) for c in chunks] == [2, 2]
+    assert [p for c in chunks for p in c] == shards
+    # Large budget keeps all 4 in 1 chunk
+    chunks_all = hb.partition_shards_by_uncompressed_gb(shards, max_uncomp_gb=1.0)
+    assert len(chunks_all) == 1 and chunks_all[0] == shards
