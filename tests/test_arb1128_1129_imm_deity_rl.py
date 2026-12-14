@@ -1,0 +1,126 @@
+"""Unit tests for arb1128 (Immortal+Deity-Native 50T Value Critic + 3-way holdout benchmark)
+and arb1129 (Immortal+Deity-Native 50T-Critic Contrastive PPO + fail-closed gate).
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_mod(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, str(path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_arb1128_slice_and_imm_deity_critic_gate_pass_and_fail() -> None:
+    ev = _load_mod(
+        "arb1128_eval_mod",
+        ROOT / "runs/arb1128_imm_deity_50t_critic_e1/eval_imm_deity_critics.py",
+    )
+    data = {
+        "diff_id": np.array([6, 6, 7, 7], dtype=np.int64),
+        "turn": np.array([50, 100, 60, 120], dtype=np.int32),
+    }
+    sub = ev.slice_by_mask(data, data["diff_id"] == 7)
+    assert sub["diff_id"].tolist() == [7, 7]
+    assert sub["turn"].tolist() == [60, 120]
+
+    bench_ok = {
+        "arb1128_real": {
+            "all_val": {"cap_risk_50t_auroc": 0.87, "cap_risk_20t_auroc": 0.93},
+            "immortal_val": {
+                "by_phase": {
+                    "t100_199": {"n_mixed_openings": 16, "within_opening_acc": 0.81, "pooled_auroc": 0.77}
+                }
+            },
+            "deity_val": {"cap_risk_50t_auroc": 0.84, "cap_risk_20t_auroc": 0.91},
+        },
+        "arb1128_perm": {
+            "all_val": {"cap_risk_50t_auroc": 0.56, "cap_risk_20t_auroc": 0.52},
+            "immortal_val": {
+                "by_phase": {
+                    "t100_199": {"n_mixed_openings": 16, "within_opening_acc": 0.54, "pooled_auroc": 0.51}
+                }
+            },
+            "deity_val": {"cap_risk_50t_auroc": 0.55, "cap_risk_20t_auroc": 0.50},
+        },
+        "arb1100_emp_heavy": {
+            "all_val": {"cap_risk_50t_auroc": 0.82, "cap_risk_20t_auroc": 0.90},
+            "immortal_val": {
+                "by_phase": {
+                    "t100_199": {"n_mixed_openings": 16, "within_opening_acc": 0.75, "pooled_auroc": 0.72}
+                }
+            },
+            "deity_val": {"cap_risk_50t_auroc": 0.76, "cap_risk_20t_auroc": 0.88},
+        },
+    }
+    g_ok = ev.compute_imm_deity_critic_gate(bench_ok)
+    assert g_ok["passed"] is True
+    assert g_ok["vs_arb1100_emp_heavy"]["deity_cap50_lift"] == 0.08
+    assert g_ok["vs_arb1100_emp_heavy"]["imm_within_t100_199_lift"] == 0.06
+
+    # Fail closed if Deity cap50 delta vs perm is too weak
+    bench_weak_deity = json.loads(json.dumps(bench_ok))
+    bench_weak_deity["arb1128_real"]["deity_val"]["cap_risk_50t_auroc"] = 0.65
+    g_bad = ev.compute_imm_deity_critic_gate(bench_weak_deity)
+    assert g_bad["passed"] is False
+
+    # Fail closed if Immortal mixed openings < 10
+    bench_low_mixed = json.loads(json.dumps(bench_ok))
+    bench_low_mixed["arb1128_real"]["immortal_val"]["by_phase"]["t100_199"]["n_mixed_openings"] = 8
+    assert ev.compute_imm_deity_critic_gate(bench_low_mixed)["passed"] is False
+
+
+def test_arb1129_fail_closed_gate_and_zero_win_deity_perm_gap(tmp_path: Path) -> None:
+    m1129 = _load_mod(
+        "arb1129_launch_mod",
+        ROOT / "runs/arb1129_imm_deity_50t_cppo_2xa100/launch_2xa100.py",
+    )
+    # 1) WAR_T115_PROBES must be first in CERT_PROBE_SETS (Bug #287 contract)
+    probe_labels = [lbl for lbl, _ in m1129.CERT_PROBE_SETS]
+    assert "war_t115" in probe_labels and probe_labels[0] == "war_t115"
+
+    # 2) Fail-closed gate check when arb1128 summary missing or failed
+    ok, _ = m1129.check_arb1128_gate(tmp_path / "missing.json")
+    assert ok is False
+
+    bad_sum = tmp_path / "bad_summary.json"
+    bad_sum.write_text(json.dumps({"imm_deity_critic_gate": {"passed": False}}), encoding="utf-8")
+    ok, _ = m1129.check_arb1128_gate(bad_sum)
+    assert ok is False
+
+    # 3) Bug-#285 holdout_causal_t60_260 + 0-win Dev-Deity shard (raw_adv_win_mean=None) safety
+    fv_r = {
+        "mean_kl_vs_init": 0.015,
+        "holdout_causal_all": {"n_mixed_openings": 18, "mean_D": 0.025},
+        "holdout_causal_t60_260": {"n_mixed_openings": 18, "mean_D": 0.031},
+    }
+    fv_p = {
+        "mean_kl_vs_init": 0.004,
+        "holdout_causal_all": {"n_mixed_openings": 18, "mean_D": -0.002},
+        "holdout_causal_t60_260": {"n_mixed_openings": 18, "mean_D": -0.001},
+    }
+    ortho = {"cos_all": 0.11, "cos_head": 0.17}
+    # Simulate 0-win Dev-Deity shard with raw_adv_win_mean=None and non-zero loss_mean (must NOT trigger false gap)
+    perm_stats = [
+        {"raw_adv_win_mean": 0.003, "raw_adv_loss_mean": -0.002},
+        {"raw_adv_win_mean": None, "raw_adv_loss_mean": 0.085},
+    ]
+    cg = m1129.evaluate_causal_gate(fv_r, fv_p, ortho, perm_stats)
+    assert cg["pass_causal_gate"] is True
+    assert cg["perm_max_win_loss_adv_gap"] == 0.005
+    assert cg["delta_mid"] == 0.032
+
+    # Must fail when cosine collapses (>= 0.25)
+    cg_cos = m1129.evaluate_causal_gate(fv_r, fv_p, {"cos_all": 0.40, "cos_head": 0.50}, perm_stats)
+    assert cg_cos["pass_causal_gate"] is False
