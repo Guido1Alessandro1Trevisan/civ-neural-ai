@@ -100,22 +100,34 @@ def compute_episode_critic_advantages(
     awr_w_max: float = 4.0,
     adv_mode: str = "awr",
     use_terminal_bootstrap: bool = True,
+    tail_mode: str = "zero_mask",
+    min_tail_turns: int = 10,
     permute_outcomes_seed: Optional[int] = None,
     permute_adv_seed: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
     """Compute dense k-turn critic-bootstrapped advantages and strictly non-negative AWR weights
-    over deduplicated `(episode_id, turn)` snapshots.
+    (or zero-mean signed contrastive PPO advantages) over deduplicated `(episode_id, turn)` snapshots.
 
-    Bug #238 safety guarantees:
+    Bug #238 & Bug #298 safety guarantees:
       - Setting `terminal_alpha=0.0` and `use_terminal_bootstrap=False` yields pure critic TD
-        advantages (`dV - risk_lambda * dR` on interior transitions, `0.0` on final `<h` tail)
-        with ZERO dependence on `official_outcome`.
+        advantages with ZERO dependence on `official_outcome`.
+      - Bug #298 fix: missing-horizon tail rows (`~valid_mask`) are EXCLUDED from Z-scoring and
+        centering and forced to exact `w_awr = 0.0`, preventing negative-mean interior shards from
+        inverting dummy-zero tail rows into `+0.5..+1.0` positive reinforcement of losing capital
+        collapses and Space defeats.
+      - `tail_mode="clamp_end"` (still 100% pure-critic, zero `official_outcome` leakage): for tail
+        snapshots at least `min_tail_turns` before episode end (`j >= m`), uses the remaining-horizon
+        critic transition `V(end) - V(t) - risk_lambda*(R(end) - R(t)) - cap50_lambda*(R50(end) - R50(t))`
+        so final-30T capital collapses receive strongly negative advantage and Space finishes receive
+        strongly positive advantage.
       - Setting `permute_outcomes_seed` deterministically shuffles episode-level `official_outcome`
         within each `source_seed` opening before computing `y_res` or terminal bootstrap, so null
         controls never leak true episode outcomes.
 
     Returns `(raw_adv, awr_weight, stats)` aligned 1-to-1 with the input snapshot arrays.
     """
+    if tail_mode not in ("zero_mask", "clamp_end"):
+        raise ValueError(f"Unsupported tail_mode: {tail_mode!r}; expected 'zero_mask' or 'clamp_end'")
     ep = np.asarray(episode_id, dtype=np.int64)
     tr = np.asarray(turn, dtype=np.int32)
     ss = np.asarray(source_seed, dtype=np.int64)
@@ -155,11 +167,14 @@ def compute_episode_critic_advantages(
 
     raw_adv = np.zeros(n, dtype=np.float64)
     critic_only_adv = np.zeros(n, dtype=np.float64)
+    valid_mask = np.zeros(n, dtype=bool)
+    tail_mask = np.zeros(n, dtype=bool)
     # Group indices by episode_id
     order = np.argsort(ep, kind="mergesort")
     ep_sorted = ep[order]
     _, starts, counts = np.unique(ep_sorted, return_index=True, return_counts=True)
     h = max(1, int(horizon_turns))
+    min_tail = max(1, int(min_tail_turns))
     for st, cnt in zip(starts.tolist(), counts.tolist()):
         idx = order[st : st + cnt]
         t_ep = tr[idx]
@@ -181,16 +196,33 @@ def compute_episode_critic_advantages(
                 dr = r_ep[j] - r_ep[i]
                 dr50 = (r50_ep[j] - r50_ep[i]) if r50_ep is not None else 0.0
                 critic_only_adv[idx[i]] = dv - float(risk_lambda) * dr - float(cap50_lambda) * dr50
+                valid_mask[idx[i]] = True
             elif use_terminal_bootstrap:
+                tail_mask[idx[i]] = True
                 dv = y_win - v_ep[i]
                 dr = (1.0 - y_win) - r_ep[i]
                 dr50 = ((1.0 - y_win) - r50_ep[i]) if r50_ep is not None else 0.0
                 critic_only_adv[idx[i]] = 0.0
+                valid_mask[idx[i]] = True
+            elif tail_mode == "clamp_end" and (int(t_sorted[-1]) - int(t_sorted[i])) >= min_tail:
+                tail_mask[idx[i]] = True
+                dt = max(1, int(t_sorted[-1]) - int(t_sorted[i]))
+                # Horizon-rate normalization (Bug #298b): scale remaining-horizon dt<h delta to the
+                # same h-turn units as interior transitions so shorter losing tails never shrink
+                # above a negative interior mean and sign-invert during Z-scoring.
+                rate_scale = min(float(h) / float(dt), 3.0)
+                dv = (v_ep[-1] - v_ep[i]) * rate_scale
+                dr = (r_ep[-1] - r_ep[i]) * rate_scale
+                dr50 = ((r50_ep[-1] - r50_ep[i]) * rate_scale) if r50_ep is not None else 0.0
+                critic_only_adv[idx[i]] = dv - float(risk_lambda) * dr - float(cap50_lambda) * dr50
+                valid_mask[idx[i]] = True
             else:
+                tail_mask[idx[i]] = True
                 dv = 0.0
                 dr = 0.0
                 dr50 = 0.0
                 critic_only_adv[idx[i]] = 0.0
+                valid_mask[idx[i]] = bool(float(terminal_alpha) != 0.0)
             raw_adv[idx[i]] = (
                 dv
                 - float(risk_lambda) * dr
@@ -198,20 +230,26 @@ def compute_episode_critic_advantages(
                 + (float(terminal_alpha) * y_res if terminal_alpha != 0.0 else 0.0)
             )
 
-    mean_a = float(np.mean(raw_adv))
-    raw_std = float(np.std(raw_adv))
-    if raw_std < 1e-6:
-        z_adv = np.zeros_like(raw_adv)
+    w_awr = np.zeros(n, dtype=np.float64)
+    if np.any(valid_mask):
+        v_raw = raw_adv[valid_mask]
+        mean_a = float(np.mean(v_raw))
+        raw_std = float(np.std(v_raw))
+        if raw_std < 1e-6:
+            z_valid = np.zeros_like(v_raw)
+        else:
+            z_valid = (v_raw - mean_a) / raw_std
+        if adv_mode == "contrastive_ppo":
+            a_raw_v = np.tanh(float(awr_beta) * z_valid)
+            w_awr[valid_mask] = a_raw_v - float(np.mean(a_raw_v))
+        elif adv_mode == "awr":
+            pos_z = np.maximum(0.0, z_valid)
+            w_awr[valid_mask] = np.clip(np.exp(float(awr_beta) * pos_z) - 1.0, 0.0, float(awr_w_max))
+        else:
+            raise ValueError(f"Unsupported adv_mode: {adv_mode!r}")
     else:
-        z_adv = (raw_adv - mean_a) / raw_std
-    if adv_mode == "contrastive_ppo":
-        a_raw = np.tanh(float(awr_beta) * z_adv)
-        w_awr = a_raw - float(np.mean(a_raw))
-    elif adv_mode == "awr":
-        pos_z = np.maximum(0.0, z_adv)
-        w_awr = np.clip(np.exp(float(awr_beta) * pos_z) - 1.0, 0.0, float(awr_w_max))
-    else:
-        raise ValueError(f"Unsupported adv_mode: {adv_mode!r}")
+        mean_a = 0.0
+        raw_std = 0.0
 
     if permute_adv_seed is not None:
         rng_adv = np.random.default_rng(int(permute_adv_seed))
@@ -223,11 +261,16 @@ def compute_episode_critic_advantages(
     # Diagnostic: does raw_adv separate true winning vs losing episodes?
     win_mask = yo_true > 0.5
     loss_mask = ~win_mask
+    tail_loss_mask = tail_mask & loss_mask
+    tail_win_mask = tail_mask & win_mask
     stats = {
         "n_snapshots": n,
         "n_episodes": len(ep_to_win),
         "adv_mode": str(adv_mode),
+        "tail_mode": str(tail_mode),
         "use_terminal_bootstrap": bool(use_terminal_bootstrap),
+        "valid_td_frac": round(float(np.mean(valid_mask)), 4),
+        "tail_masked_frac": round(float(np.mean(~valid_mask)), 4),
         "outcomes_permuted": permute_outcomes_seed is not None,
         "adv_permuted": permute_adv_seed is not None,
         "raw_adv_mean": round(mean_a, 5),
@@ -236,6 +279,8 @@ def compute_episode_critic_advantages(
         "raw_adv_loss_mean": round(float(np.mean(raw_adv[loss_mask])), 5) if np.any(loss_mask) else None,
         "critic_only_win_mean": round(float(np.mean(critic_only_adv[win_mask])), 5) if np.any(win_mask) else None,
         "critic_only_loss_mean": round(float(np.mean(critic_only_adv[loss_mask])), 5) if np.any(loss_mask) else None,
+        "tail_loss_w_mean": round(float(np.mean(w_awr[tail_loss_mask])), 5) if np.any(tail_loss_mask) else None,
+        "tail_win_w_mean": round(float(np.mean(w_awr[tail_win_mask])), 5) if np.any(tail_win_mask) else None,
         "awr_weight_mean": round(float(np.mean(w_awr)), 5),
         "awr_weight_pos_frac": round(float(np.mean(w_awr > 0.0)), 4),
         "awr_weight_neg_frac": round(float(np.mean(w_awr < 0.0)), 4),
@@ -259,6 +304,8 @@ def load_shard_with_critic_weights(
     awr_w_max: float = 4.0,
     adv_mode: str = "awr",
     use_terminal_bootstrap: bool = True,
+    tail_mode: str = "zero_mask",
+    min_tail_turns: int = 10,
     permute_outcomes_seed: Optional[int] = None,
     permute_adv_seed: Optional[int] = None,
     critic_batch_size: int = 512,
@@ -299,6 +346,8 @@ def load_shard_with_critic_weights(
         awr_w_max=awr_w_max,
         adv_mode=adv_mode,
         use_terminal_bootstrap=use_terminal_bootstrap,
+        tail_mode=tail_mode,
+        min_tail_turns=min_tail_turns,
         permute_outcomes_seed=permute_outcomes_seed,
         permute_adv_seed=permute_adv_seed,
     )
@@ -421,6 +470,8 @@ def evaluate_critic_awr_holdout(
     ep_dlogp_cnt: Dict[Tuple[int, int, int], int] = {}
     ep_mid_sum: Dict[Tuple[int, int, int], float] = {}
     ep_mid_cnt: Dict[Tuple[int, int, int], int] = {}
+    ep_tail30_sum: Dict[Tuple[int, int, int], float] = {}
+    ep_tail30_cnt: Dict[Tuple[int, int, int], int] = {}
 
     with torch.no_grad():
         for sp in val_shards:
@@ -429,6 +480,12 @@ def evaluate_critic_awr_holdout(
                 valid_idx = np.flatnonzero(cand_mask.sum(axis=-1) >= 2)
                 if len(valid_idx) == 0:
                     continue
+                # Compute exact episode end_turn from full shard BEFORE row subsampling (Bug #298 audit)
+                ep_full = np.asarray(z["episode_id"], dtype=np.int64)
+                tr_full = np.asarray(z["turn"], dtype=np.int32)
+                ep_max_turn: Dict[int, int] = {}
+                for e_u in np.unique(ep_full).tolist():
+                    ep_max_turn[int(e_u)] = int(tr_full[ep_full == e_u].max())
                 if max_val_rows_per_shard > 0 and len(valid_idx) > max_val_rows_per_shard:
                     rng = np.random.default_rng(12345)
                     valid_idx = np.sort(rng.choice(valid_idx, size=max_val_rows_per_shard, replace=False))
@@ -464,13 +521,18 @@ def evaluate_critic_awr_holdout(
                 for k_i in range(len(idx)):
                     if not ok_np[k_i]:
                         continue
-                    key = (int(ss_b[k_i]), int(ep_b[k_i]), int(yo_b[k_i]))
+                    e_int = int(ep_b[k_i])
+                    t_int = int(tr_b[k_i])
+                    key = (int(ss_b[k_i]), e_int, int(yo_b[k_i]))
                     dl = float(dlogp[k_i])
                     ep_dlogp_sum[key] = ep_dlogp_sum.get(key, 0.0) + dl
                     ep_dlogp_cnt[key] = ep_dlogp_cnt.get(key, 0) + 1
-                    if 60 <= int(tr_b[k_i]) <= 260:
+                    if 60 <= t_int <= 260:
                         ep_mid_sum[key] = ep_mid_sum.get(key, 0.0) + dl
                         ep_mid_cnt[key] = ep_mid_cnt.get(key, 0) + 1
+                    if t_int > ep_max_turn.get(e_int, t_int) - 30:
+                        ep_tail30_sum[key] = ep_tail30_sum.get(key, 0.0) + dl
+                        ep_tail30_cnt[key] = ep_tail30_cnt.get(key, 0) + 1
 
     def _agg_mixed(d_sum: Dict[Tuple[int, int, int], float], d_cnt: Dict[Tuple[int, int, int], int]) -> Dict[str, Any]:
         by_ss: Dict[int, Dict[int, List[float]]] = {}
@@ -500,6 +562,7 @@ def evaluate_critic_awr_holdout(
         "top1_vs_ens": round(total_agree / max(1, total_n), 5),
         "holdout_causal_all": _agg_mixed(ep_dlogp_sum, ep_dlogp_cnt),
         "holdout_causal_t60_260": _agg_mixed(ep_mid_sum, ep_mid_cnt),
+        "holdout_causal_tail30": _agg_mixed(ep_tail30_sum, ep_tail30_cnt),
     }
 
 
@@ -533,6 +596,8 @@ def train_critic_awr_distill(
     kl_coef: float = 1.0,
     clip_eps: float = 0.15,
     use_terminal_bootstrap: bool = True,
+    tail_mode: str = "zero_mask",
+    min_tail_turns: int = 10,
     permute_outcomes_seed: Optional[int] = None,
     permute_adv_seed: Optional[int] = None,
     seed: int = 42,
@@ -572,7 +637,7 @@ def train_critic_awr_distill(
     opt = torch.optim.AdamW(param_groups, weight_decay=float(weight_decay))
 
     print(
-        f"[critic-awr] scope={scope} adv_mode={adv_mode} kl_anchor={kl_anchor} kl_coef={kl_coef} "
+        f"[critic-awr] scope={scope} adv_mode={adv_mode} tail_mode={tail_mode} kl_anchor={kl_anchor} kl_coef={kl_coef} "
         f"trainable={n_train:,}/{n_total:,} critic={critic_checkpoint.name} "
         f"awr_coef={awr_coef} clip_eps={clip_eps} h={horizon_turns} risk_lam={risk_lambda} cap50_lam={cap50_lambda} term_a={terminal_alpha} "
         f"train_shards={len(train_shards)} val_shards={len(val_shards)} openings={split_info}",
@@ -597,6 +662,8 @@ def train_critic_awr_distill(
             awr_w_max=awr_w_max,
             adv_mode=adv_mode,
             use_terminal_bootstrap=use_terminal_bootstrap,
+            tail_mode=tail_mode,
+            min_tail_turns=min_tail_turns,
             permute_outcomes_seed=(int(permute_outcomes_seed) + s_i if permute_outcomes_seed is not None else None),
             permute_adv_seed=(int(permute_adv_seed) + s_i if permute_adv_seed is not None else None),
             use_bf16=use_bf16,
@@ -671,7 +738,12 @@ def train_critic_awr_distill(
                 sw = sub_w_table[sid]
                 if adv_mode == "contrastive_ppo":
                     assert i_logits is not None
-                    w_centered = w_awr - w_awr.mean()
+                    # Bug #298 guard: center ONLY over active (non-zero-masked) rows so masked tail rows remain exact 0.0
+                    active_w = w_awr != 0.0
+                    if bool(active_w.any().item()):
+                        w_centered = torch.where(active_w, w_awr - w_awr[active_w].mean(), torch.zeros_like(w_awr))
+                    else:
+                        w_centered = torch.zeros_like(w_awr)
                     pg_row, _ = compute_contrastive_ppo_loss_per_row(
                         s_logits, i_logits, a_t, cm, w_centered, clip_eps=clip_eps
                     )
@@ -741,6 +813,8 @@ def train_critic_awr_distill(
         "split_info": split_info,
         "hyperparams": {
             "adv_mode": adv_mode,
+            "tail_mode": tail_mode,
+            "min_tail_turns": int(min_tail_turns),
             "kl_anchor": kl_anchor,
             "kl_coef": kl_coef,
             "clip_eps": clip_eps,
@@ -796,6 +870,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--kl-coef", type=float, default=1.0, help="Forward-KL trust-region coefficient")
     ap.add_argument("--clip-eps", type=float, default=0.15, help="Probability-ratio clip epsilon for contrastive_ppo mode")
     ap.add_argument("--no-terminal-bootstrap", action="store_true", help="Disable terminal y_win bootstrap on final <h turns (100%% pure-critic TD when terminal_alpha=0)")
+    ap.add_argument("--tail-mode", default="zero_mask", choices=("zero_mask", "clamp_end"), help="Bug #298 tail handling when --no-terminal-bootstrap is set: zero_mask excludes <h tail from centering with exact 0.0 weight; clamp_end uses remaining-horizon critic TD V(end)-V(t) for >=min_tail_turns")
+    ap.add_argument("--min-tail-turns", type=int, default=10, help="Minimum remaining turns for tail_mode=clamp_end critic TD (rate-scaled up to 3x)")
     ap.add_argument("--permute-outcomes-seed", type=int, default=None, help="Permute episode-level official_outcome within source_seed for airtight null controls")
     ap.add_argument("--permute-adv-seed", type=int, default=None, help="Permute computed critic (raw_adv, w_awr) across snapshots for distribution-matched, zero-leak null controls (Bug #249)")
     ap.add_argument("--seed", type=int, default=42)
@@ -832,6 +908,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         kl_coef=float(args.kl_coef),
         clip_eps=float(args.clip_eps),
         use_terminal_bootstrap=not bool(args.no_terminal_bootstrap),
+        tail_mode=str(args.tail_mode),
+        min_tail_turns=int(args.min_tail_turns),
         permute_outcomes_seed=args.permute_outcomes_seed,
         permute_adv_seed=args.permute_adv_seed,
         seed=int(args.seed),

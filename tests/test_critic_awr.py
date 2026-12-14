@@ -394,6 +394,83 @@ def test_distill_ensemble_logit_mode_matches_cpp_poe():
     assert not torch.allclose(p_logit[0, :3], p_prob[0, :3], atol=1e-2)
 
 
+def test_bug298_tail_zero_mask_prevents_losing_tail_sign_inversion():
+    """Bug #298 regression guard: on low-WR shards where interior transitions have negative mean
+    advantage, `use_terminal_bootstrap=False, terminal_alpha=0.0, tail_mode='zero_mask'` MUST assign
+    exact 0.0 weight to missing-horizon final-<h tail rows (NEVER shifting 0.0 -> +0.5..+1.0 positive
+    reinforcement of dying capitals), while keeping valid transitions strictly zero-mean."""
+    rng = np.random.default_rng(11)
+    eps, turns, sss, outs, vps, rps, r50s = [], [], [], [], [], [], []
+    for ep_i in range(32):
+        ss_i = ep_i // 4
+        win = 1 if ep_i < 3 else 0
+        end_t = 240 if win else int(rng.integers(90, 210))
+        for t in range(1, end_t + 1):
+            eps.append(ep_i); turns.append(t); sss.append(ss_i); outs.append(win)
+            frac = t / end_t
+            if win:
+                vps.append(min(0.95, 0.15 + 0.75 * frac))
+                rps.append(max(0.02, 0.15 * (1 - frac)))
+                r50s.append(max(0.05, 0.25 * (1 - frac)))
+            else:
+                vps.append(max(0.01, 0.15 * (1 - frac)))
+                rps.append(min(0.95, 0.10 + 0.80 * (frac ** 2)))
+                r50s.append(min(0.95, 0.20 + 0.75 * frac))
+    ep_a = np.array(eps, dtype=np.int64)
+    tr_a = np.array(turns, dtype=np.int32)
+    ss_a = np.array(sss, dtype=np.int64)
+    yo_a = np.array(outs, dtype=np.int8)
+    vp_a = np.array(vps, dtype=np.float32)
+    rp_a = np.array(rps, dtype=np.float32)
+    r50_a = np.array(r50s, dtype=np.float32)
+
+    end_by_ep = {e: int(tr_a[ep_a == e].max()) for e in range(32)}
+    is_tail30 = np.array([int(tr_a[i]) > end_by_ep[int(ep_a[i])] - 30 for i in range(len(ep_a))])
+    is_loss = yo_a == 0
+
+    # 1. zero_mask: EVERY missing-horizon tail row must be identically 0.0
+    _, w_zm, st_zm = cawr.compute_episode_critic_advantages(
+        ep_a, tr_a, ss_a, yo_a, vp_a, rp_a,
+        cap_risk_50t_prob=r50_a,
+        horizon_turns=30, risk_lambda=0.55, cap50_lambda=0.45,
+        terminal_alpha=0.0, awr_beta=1.6, adv_mode="contrastive_ppo",
+        use_terminal_bootstrap=False, tail_mode="zero_mask",
+    )
+    assert st_zm["tail_mode"] == "zero_mask"
+    assert st_zm["raw_adv_mean"] < -0.05, "Fixture must have negative interior mean"
+    assert np.all(w_zm[is_tail30] == 0.0), f"Bug #298 regression: nonzero tail weight {w_zm[is_tail30].max()}"
+    assert abs(float(w_zm[~is_tail30].mean())) < 1e-6
+    assert abs(float(w_zm.mean())) < 1e-6
+    assert st_zm["tail_loss_w_mean"] == 0.0
+
+    # 2. clamp_end: losing final-30T tail gets strictly NEGATIVE weight, winning tail gets POSITIVE,
+    #    final <min_tail_turns rows stay exact 0.0, AND 100% invariant to official_outcome (Bug #238).
+    raw_ce, w_ce, st_ce = cawr.compute_episode_critic_advantages(
+        ep_a, tr_a, ss_a, yo_a, vp_a, rp_a,
+        cap_risk_50t_prob=r50_a,
+        horizon_turns=30, risk_lambda=0.55, cap50_lambda=0.45,
+        terminal_alpha=0.0, awr_beta=1.6, adv_mode="contrastive_ppo",
+        use_terminal_bootstrap=False, tail_mode="clamp_end", min_tail_turns=10,
+    )
+    raw_ce_flip, w_ce_flip, _ = cawr.compute_episode_critic_advantages(
+        ep_a, tr_a, ss_a, 1 - yo_a, vp_a, rp_a,
+        cap_risk_50t_prob=r50_a,
+        horizon_turns=30, risk_lambda=0.55, cap50_lambda=0.45,
+        terminal_alpha=0.0, awr_beta=1.6, adv_mode="contrastive_ppo",
+        use_terminal_bootstrap=False, tail_mode="clamp_end", min_tail_turns=10,
+    )
+    assert np.allclose(raw_ce, raw_ce_flip) and np.allclose(w_ce, w_ce_flip), "clamp_end leaked official_outcome!"
+    is_tiny_tail = np.array([end_by_ep[int(ep_a[i])] - int(tr_a[i]) < 10 for i in range(len(ep_a))])
+    is_active_loss_tail = is_loss & is_tail30 & (~is_tiny_tail)
+    is_active_win_tail = (~is_loss) & is_tail30 & (~is_tiny_tail)
+    assert np.all(w_ce[is_tiny_tail] == 0.0)
+    assert float(w_ce[is_active_loss_tail].mean()) < -0.10, f"Expected negative loss tail, got {w_ce[is_active_loss_tail].mean()}"
+    assert float(w_ce[is_active_win_tail].mean()) > 0.25, f"Expected positive win tail, got {w_ce[is_active_win_tail].mean()}"
+    assert abs(float(w_ce.mean())) < 1e-6
+    assert st_ce["tail_loss_w_mean"] < 0.0 and st_ce["tail_win_w_mean"] > 0.0
+
+
+
 
 
 
