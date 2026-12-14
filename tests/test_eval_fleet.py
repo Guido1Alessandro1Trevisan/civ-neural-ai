@@ -394,3 +394,49 @@ def test_engine_env_contract_enforced_in_canonical_assert_build_and_cli_launch(
             "--n-seeds", "6",
             "--dry-run",
         ])
+
+
+def test_bug256_macro_eps_forwarding_and_requires_positive_temp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug #256 guard: CIV5_FC_MACRO_EPS must be forwarded 1-to-1 to fc_eval.py AND
+    fail closed when > 0 with non-positive --temp / CIV5_FC_TEMP (C++ silent no-op)."""
+    assert "CIV5_FC_MACRO_EPS" in fleet.FORWARDED_ENGINE_ENV_KEYS
+    fc_eval_src = (Path(__file__).resolve().parents[1] / "scripts" / "fc_eval.py").read_text(encoding="utf-8")
+    assert '"CIV5_FC_MACRO_EPS"' in fc_eval_src
+
+    # Forwarded when set alongside positive temp, stripped cleanly by build_canonical_v26_engine_env
+    env = fleet.build_canonical_v26_engine_env(
+        {"PATH": "/usr/bin", "CIV5_FC_MACRO_EPS": "0.15"},
+    )
+    assert "CIV5_FC_MACRO_EPS" not in env
+    env_active = fleet.build_canonical_v26_engine_env(
+        {"PATH": "/usr/bin"},
+        overrides={"CIV5_FC_PLAN_SUB_MASK": "4096", "CIV5_FC_MACRO_EPS": "0.15", "CIV5_FC_TEMP": "0.05"},
+    )
+    fwd = fleet.collect_forwarded_engine_env(env_active, validate=True)
+    assert fwd["CIV5_FC_MACRO_EPS"] == "0.15"
+    assert fwd["CIV5_FC_PLAN_SUB_MASK"] == "4096"
+
+    # Rejects MACRO_EPS > 0 when temp <= 0 (explicit arg or CIV5_FC_TEMP=0)
+    with pytest.raises(ValueError, match="Bug #256"):
+        fleet.validate_engine_env_contract({"CIV5_FC_MACRO_EPS": "0.15"}, temp=0.0)
+    with pytest.raises(ValueError, match="Bug #256"):
+        fleet.validate_engine_env_contract({"CIV5_FC_MACRO_EPS": "0.15", "CIV5_FC_TEMP": "0.0"})
+    # Allows MACRO_EPS=0 with temp=0 and MACRO_EPS>0 with temp>0
+    fleet.validate_engine_env_contract({"CIV5_FC_MACRO_EPS": "0.0"}, temp=0.0)
+    fleet.validate_engine_env_contract({"CIV5_FC_MACRO_EPS": "0.15"}, temp=0.05)
+
+    # CLI main() rejects CIV5_FC_MACRO_EPS > 0 when --temp defaults to 0.0
+    ckpt = tmp_path / "cand.cvfc"
+    ckpt.write_bytes(b"cand")
+    monkeypatch.setenv("CIV5_FC_MACRO_EPS", "0.15")
+    with pytest.raises(ValueError, match="Bug #256"):
+        fleet.main([
+            "--checkpoint", str(ckpt),
+            "--out-dir", str(tmp_path / "dry_eps_notemp"),
+            "--difficulties", "emperor",
+            "--seed-start", "960001",
+            "--n-seeds", "6",
+            "--dry-run",
+        ])

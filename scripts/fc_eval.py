@@ -2997,6 +2997,7 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "CIV5_FC_PLAN_START_TURN",
             "CIV5_FC_PLAN_END_TURN",
             "CIV5_FC_PLAN_SUB_MASK",
+            "CIV5_FC_MACRO_EPS",
             "CIV5_FC_SEED",
         ):
             _ev = os.environ.get(_ek, "")

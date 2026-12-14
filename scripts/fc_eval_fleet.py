@@ -497,6 +497,7 @@ FORWARDED_ENGINE_ENV_KEYS: Tuple[str, ...] = (
     "CIV5_FC_PLAN_START_TURN",
     "CIV5_FC_PLAN_END_TURN",
     "CIV5_FC_PLAN_SUB_MASK",
+    "CIV5_FC_MACRO_EPS",
     "CIV5_FC_SEED",
 )
 
@@ -512,13 +513,19 @@ VALID_CIV5_FC_ENSEMBLE_MODES: Tuple[str, ...] = ("prob", "logit")
 _ALLOWED_DISABLED_WAR_PORTFOLIO_VALUES: FrozenSet[str] = frozenset({"", "off", "0", "false"})
 
 
-def validate_engine_env_contract(env_map: Mapping[str, Any]) -> Dict[str, str]:
+def validate_engine_env_contract(
+    env_map: Mapping[str, Any],
+    *,
+    temp: Optional[float] = None,
+) -> Dict[str, str]:
     """Fail-closed C++ engine env-contract guardrail (prevents silent no-op launches before any VM boots).
 
     Raises `ValueError` immediately if:
       (a) `CIV5_FC_PLAN_BIAS` is set and (lowercased) not in `VALID_CIV5_FC_PLAN_BIAS_MODES`,
       (b) `CIV5_FC_ENSEMBLE_MODE` is set and not in `VALID_CIV5_FC_ENSEMBLE_MODES`,
       (c) `CIV5_FC_MACRO_EPS` is set and outside `[0.0, 0.25]` (C++ silently clamps > 0.25),
+          OR `CIV5_FC_MACRO_EPS > 0` with non-positive `temp` / `CIV5_FC_TEMP <= 0`
+          (compiled v17 `CivFullControlCore.h:2827` requires `effTemp > 0.0f && effEps > 0.0f`, Bug #256),
       (d) `CIV5_FC_PATH2_WAR_PORTFOLIO` is set to anything other than `""`, `"off"`, `"0"`, `"false"`,
       (e) `CIV5_FC_PLAN_START_TURN > CIV5_FC_PLAN_END_TURN` when both `>= 0`.
     """
@@ -558,6 +565,23 @@ def validate_engine_env_contract(env_map: Mapping[str, Any]) -> Dict[str, str]:
                 f"Invalid CIV5_FC_MACRO_EPS={raw_eps!r}: must be in [0.0, 0.25] "
                 "(compiled C++ silently clamps values > 0.25)."
             )
+        if eps_val > 0.0:
+            eff_temp_check: Optional[float] = None
+            if temp is not None:
+                eff_temp_check = float(temp)
+            elif out.get("CIV5_FC_TEMP", "") != "":
+                try:
+                    eff_temp_check = float(out["CIV5_FC_TEMP"])
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"Invalid CIV5_FC_TEMP={out['CIV5_FC_TEMP']!r} paired with CIV5_FC_MACRO_EPS={raw_eps!r}."
+                    ) from exc
+            if eff_temp_check is not None and ((not math.isfinite(eff_temp_check)) or eff_temp_check <= 0.0):
+                raise ValueError(
+                    f"Invalid CIV5_FC_MACRO_EPS={raw_eps!r} with temp={eff_temp_check}: "
+                    "compiled v17 C++ (CivFullControlCore.h:2827) requires effTemp > 0.0f && effEps > 0.0f "
+                    "(pass --temp > 0, e.g. 0.05; Bug #256)."
+                )
 
     raw_wp = out.get("CIV5_FC_PATH2_WAR_PORTFOLIO", "")
     if raw_wp != "":
@@ -2445,7 +2469,7 @@ def _run_shard(
     remote_out = f"{rr}/out{suffix}"
     remote_work_fallback = f"/tmp/fc_fleet_work_{shard_idx}{suffix}"
     remote_work_shm = f"/dev/shm/fc_fleet_work_{shard_idx}{suffix}_$$"
-    validate_engine_env_contract(os.environ)
+    validate_engine_env_contract(os.environ, temp=float(args.temp))
     engine_env = collect_forwarded_engine_env()
     engine_env.pop("CIV5_FC_ENSEMBLE_SHA256", None)
     if vm.get("ensemble_remote_weights"):
@@ -3043,7 +3067,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
     if args.mode == "sealed" or args.sealed:
         assert_no_stop_on_seat0_dead()
-    validate_engine_env_contract(os.environ)
+    validate_engine_env_contract(os.environ, temp=float(args.temp))
     engine_env = collect_forwarded_engine_env()
     assert_binary_supports_plan_bias(Path(args.binary), engine_env)
 
