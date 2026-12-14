@@ -1117,6 +1117,42 @@ def test_plan_bias_and_seed_env_forwarding_and_canonical_strip():
         assert k not in clean, f"stale {k} leaked into canonical env"
 
 
+def test_bug254_assert_binary_supports_plan_bias_and_bug255_ensemble_delim(tmp_path):
+    import fc_eval_fleet as fleet
+
+    fake_bin = tmp_path / "civ5-fake"
+    fake_bin.write_bytes(b"\x00CIV5_FC_PLAN_BIAS\x00buy_defender\x00reposition_units\x00")
+    # Supported mode passes
+    fleet.assert_binary_supports_plan_bias(fake_bin, {"CIV5_FC_PLAN_BIAS": "buy_defender"})
+    fleet.assert_binary_supports_plan_bias(fake_bin, {"CIV5_FC_PLAN_BIAS": "none"})
+    # Unsupported mode fails closed (Bug #254)
+    with pytest.raises(ValueError, match="Bug #254"):
+        fleet.assert_binary_supports_plan_bias(fake_bin, {"CIV5_FC_PLAN_BIAS": "macro_balanced_defense"})
+    # Missing window env symbol fails closed (Bug #254)
+    with pytest.raises(ValueError, match="CIV5_FC_PLAN_START_TURN"):
+        fleet.assert_binary_supports_plan_bias(
+            fake_bin,
+            {"CIV5_FC_PLAN_BIAS": "buy_defender", "CIV5_FC_PLAN_START_TURN": "0"},
+        )
+
+    # Real v17 binary check (when present)
+    v17 = Path("/home/guido/civ-main/runs/bin/v17-tactsearch-avx2")
+    if v17.is_file():
+        fleet.assert_binary_supports_plan_bias(v17, {"CIV5_FC_PLAN_BIAS": "buy_defender"})
+        with pytest.raises(ValueError, match="Bug #254"):
+            fleet.assert_binary_supports_plan_bias(v17, {"CIV5_FC_PLAN_BIAS": "macro_expand_nc"})
+
+    # Bug #255: comma-separated ensemble weights rejected fail-closed
+    a = tmp_path / "a.cvfc"
+    b = tmp_path / "b.cvfc"
+    a.write_bytes(b"a")
+    b.write_bytes(b"b")
+    with pytest.raises(ValueError, match="colon-separated"):
+        fleet.parse_local_ensemble_weights({"CIV5_FC_ENSEMBLE_WEIGHTS": f"{a},{b}"})
+    assert fleet.parse_local_ensemble_weights({"CIV5_FC_ENSEMBLE_WEIGHTS": f"{a}:{b}"}) == [a.resolve(), b.resolve()]
+
+
+
 
 
 

@@ -507,6 +507,10 @@ def parse_local_ensemble_weights(environ: Optional[Mapping[str, str]] = None) ->
     raw = str(src.get("CIV5_FC_ENSEMBLE_WEIGHTS", "") or "").strip()
     if not raw:
         return []
+    if "," in raw and ":" not in raw and not Path(raw).is_file():
+        raise ValueError(
+            f"CIV5_FC_ENSEMBLE_WEIGHTS must be colon-separated (':'), not comma-separated (Bug #255): {raw!r}"
+        )
     paths = [Path(tok).resolve() for tok in raw.split(":") if tok.strip()]
     if len(paths) > 7:
         raise ValueError(f"CIV5_FC_ENSEMBLE_WEIGHTS supports at most 7 extra models (got {len(paths)})")
@@ -543,6 +547,39 @@ def assert_no_stop_on_seat0_dead(environ: Optional[Mapping[str, str]] = None) ->
             f"Refusing CIV5_STOP_ON_SEAT0_DEAD={src.get('CIV5_STOP_ON_SEAT0_DEAD')!r} on official/virgin gate evals; "
             "unset CIV5_STOP_ON_SEAT0_DEAD to preserve exact BNW outcomes."
         )
+
+
+def assert_binary_supports_plan_bias(binary: Path, environ: Optional[Mapping[str, str]] = None) -> None:
+    """Bug #254 permanent fail-closed guard: reject CIV5_FC_PLAN_BIAS modes absent from the compiled binary.
+
+    Compiled binaries silently parse unknown ParsePlanBiasMode() strings to PLAN_BIAS_NONE (0),
+    turning planned treatment arms into silent no-ops if the binary predates new modes.
+    """
+    src = os.environ if environ is None else environ
+    mode = str(src.get("CIV5_FC_PLAN_BIAS", "") or "").strip()
+    window_keys = [
+        k for k in ("CIV5_FC_PLAN_START_TURN", "CIV5_FC_PLAN_END_TURN", "CIV5_FC_PLAN_SUB_MASK")
+        if str(src.get(k, "") or "").strip() != ""
+    ]
+    if (not mode or mode.lower() == "none") and not window_keys:
+        return
+    bin_path = Path(binary)
+    if not bin_path.is_file():
+        raise FileNotFoundError(f"Cannot verify CIV5_FC_PLAN_BIAS support; binary missing: {bin_path}")
+    blob = bin_path.read_bytes()
+    if mode and mode.lower() != "none":
+        needle = mode.lower().encode("ascii", errors="ignore")
+        if not needle or needle not in blob:
+            raise ValueError(
+                f"Binary {bin_path} does NOT contain CIV5_FC_PLAN_BIAS mode {mode!r} "
+                "(would silently parse to PLAN_BIAS_NONE=0; Bug #254). Rebuild binary or use a supported mode."
+            )
+    for k in window_keys:
+        if k.encode("ascii") not in blob:
+            raise ValueError(
+                f"Binary {bin_path} does NOT contain env symbol {k!r} "
+                "(would be silently ignored; Bug #254). Rebuild binary before launching."
+            )
 
 
 # Bug #245/#248 permanent guardrail: canonical v23..v26 pure-neural engine env flags.
@@ -2899,6 +2936,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.mode == "sealed" or args.sealed:
         assert_no_stop_on_seat0_dead()
     engine_env = collect_forwarded_engine_env()
+    assert_binary_supports_plan_bias(binary, engine_env)
 
     if args.express:
         args.physical_cores = True
