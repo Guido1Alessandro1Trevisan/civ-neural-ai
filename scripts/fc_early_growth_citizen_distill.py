@@ -123,7 +123,7 @@ def evaluate_egcd_holdout(
     init_model: PureCivFormer,
     val_shards: Sequence[Path],
     *,
-    device: str,
+    device: str | torch.device,
     use_bf16: bool,
     max_turn: int = 85,
     batch_size: int = 512,
@@ -131,6 +131,7 @@ def evaluate_egcd_holdout(
 ) -> Dict[str, Any]:
     """Evaluate unseen holdout shards for early-growth food focus, settler/threat preservation,
     specialist preservation, and zero non-target subsystem drift."""
+    torch_device = device if isinstance(device, torch.device) else torch.device(device)
     student.eval()
     init_model.eval()
     acc: Dict[str, List[float]] = {
@@ -171,8 +172,8 @@ def evaluate_egcd_holdout(
             for st in range(0, n_rows, batch_size):
                 ed = min(n_rows, st + batch_size)
                 idx = np.arange(st, ed, dtype=np.int64)
-                s_logits, cm = de._forward_logits_batch(student, batch, idx, device=device, use_bf16=use_bf16)
-                i_logits, _ = de._forward_logits_batch(init_model, batch, idx, device=device, use_bf16=use_bf16)
+                s_logits, cm = de._forward_logits_batch(student, batch, idx, device=torch_device, use_bf16=use_bf16)
+                i_logits, _ = de._forward_logits_batch(init_model, batch, idx, device=torch_device, use_bf16=use_bf16)
                 s_m = s_logits.float().masked_fill(~cm, -1e9)
                 i_m = i_logits.float().masked_fill(~cm, -1e9)
                 log_s = F.log_softmax(s_m, dim=-1)
@@ -281,7 +282,8 @@ def train_egcd(
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(seed)
     np.random.seed(seed)
-    use_bf16 = device.startswith("cuda") and torch.cuda.is_bf16_supported()
+    torch_device = device if isinstance(device, torch.device) else torch.device(device)
+    use_bf16 = torch_device.type == "cuda" and torch.cuda.is_bf16_supported()
 
     all_shards = [Path(p) for p in sorted(glob.glob(str(shards_dir / "*.npz")))]
     if len(all_shards) <= holdout_shards:
@@ -289,12 +291,12 @@ def train_egcd(
     train_shards = all_shards[:-holdout_shards]
     val_shards = all_shards[-holdout_shards:]
 
-    init_model = load_cvfc_binary(str(init_ckpt), device=device)
+    init_model = load_cvfc_binary(str(init_ckpt), device=str(torch_device))
     init_model.eval()
     for p in init_model.parameters():
         p.requires_grad_(False)
 
-    student = load_cvfc_binary(str(init_ckpt), device=device)
+    student = load_cvfc_binary(str(init_ckpt), device=str(torch_device))
     bridge_params, trunk_params, n_trainable, n_total = cg.configure_cg_ndd_trainable_params(student, scope)
     param_groups = []
     if bridge_params:
@@ -310,7 +312,7 @@ def train_egcd(
     )
 
     baseline_ev = evaluate_egcd_holdout(
-        student, init_model, val_shards, device=device, use_bf16=use_bf16, max_turn=max_turn, batch_size=batch_size
+        student, init_model, val_shards, device=torch_device, use_bf16=use_bf16, max_turn=max_turn, batch_size=batch_size
     )
     print(f"[egcd] BASELINE: {json.dumps(baseline_ev)}", flush=True)
 
@@ -365,13 +367,13 @@ def train_egcd(
                 for pg in opt.param_groups:
                     pg["lr"] = float(pg["base_lr"]) * lr_scale
 
-                s_logits, cm = de._forward_logits_batch(student, batch, idx, device=device, use_bf16=use_bf16)
+                s_logits, cm = de._forward_logits_batch(student, batch, idx, device=torch_device, use_bf16=use_bf16)
                 with torch.no_grad():
-                    i_logits, _ = de._forward_logits_batch(init_model, batch, idx, device=device, use_bf16=use_bf16)
+                    i_logits, _ = de._forward_logits_batch(init_model, batch, idx, device=torch_device, use_bf16=use_bf16)
 
                 k_eff = int(s_logits.shape[1])
-                tilt_t = torch.from_numpy(food_tilt[idx, :k_eff]).to(device=device)
-                w_t = torch.from_numpy(row_w[idx]).to(device=device)
+                tilt_t = torch.from_numpy(food_tilt[idx, :k_eff]).to(device=torch_device)
+                w_t = torch.from_numpy(row_w[idx]).to(device=torch_device)
 
                 i_m = i_logits.float().masked_fill(~cm, -1e9)
                 t_m = (i_logits.float() + float(strength) * tilt_t).masked_fill(~cm, -1e9)
@@ -398,7 +400,7 @@ def train_egcd(
                 ep_growth_rows += int(is_gt[idx].sum())
 
         ev = evaluate_egcd_holdout(
-            student, init_model, val_shards, device=device, use_bf16=use_bf16, max_turn=max_turn, batch_size=batch_size
+            student, init_model, val_shards, device=torch_device, use_bf16=use_bf16, max_turn=max_turn, batch_size=batch_size
         )
         ep_rec = {
             "epoch": ep,
@@ -411,6 +413,13 @@ def train_egcd(
         }
         history.append(ep_rec)
         print(f"[egcd] EP{ep}: {json.dumps(ep_rec)}", flush=True)
+        # Incremental per-epoch export so Spot preemption during a later epoch never loses Ep1
+        out_cvfc_ep = out_dir / f"student_egcd_{scope}.cvfc"
+        student.eval()
+        student.cpu()
+        export_cvfc_binary(student, str(out_cvfc_ep))
+        student.to(torch_device)
+        (out_dir / f"summary_ep{ep}.json").write_text(json.dumps(ep_rec, indent=2) + "\n", encoding="utf-8")
 
     out_cvfc = out_dir / f"student_egcd_{scope}.cvfc"
     export_cvfc_binary(student.eval().cpu(), str(out_cvfc))

@@ -127,3 +127,46 @@ def test_bug266_bug267_cf_search_strict_prince_and_teardown_contract() -> None:
     # Bug #267: release_vm_claims MUST pass keyword-only claims_dir=...
     assert "claims_dir=fleet.DEFAULT_CLAIMS_DIR" in driver
 
+
+def test_bug270_autocast_and_egcd_accept_str_device_with_bf16(tmp_path: Path) -> None:
+    """Permanent regression guard for Bug #270: _autocast_ctx and evaluate_egcd_holdout
+    must normalize string devices ('cuda'/'cpu') before checking `.type` when use_bf16=True."""
+    import fc_distill_ensemble as de
+
+    ctx_cpu = de._autocast_ctx("cpu", enabled=True)
+    with ctx_cpu:
+        pass
+    ctx_cuda_str = de._autocast_ctx("cuda", enabled=True)
+    assert type(ctx_cuda_str).__name__ == "autocast"
+
+    torch.manual_seed(11)
+    model = PureCivFormer().eval()
+    n, l_w, c_full = 8, 64, 16
+    cm = np.zeros((n, c_full), dtype=bool)
+    cm[:, :8] = True
+    cf = np.zeros((n, c_full, 16), dtype=np.float16)
+    cf[:, 1, 0] = 1.05
+    cf[:, 6, 0] = 0.20
+    sh = tmp_path / "sh_00.npz"
+    np.savez(
+        sh,
+        world_feat=np.zeros((n, l_w, 24), dtype=np.float16),
+        world_type=np.ones((n, l_w), dtype=np.uint8),
+        world_mask=np.ones((n, l_w), dtype=bool),
+        world_rel_packed=np.zeros((n, (l_w * l_w) // 2), dtype=np.uint8),
+        world_hex_qr=np.zeros((n, l_w, 2), dtype=np.int16),
+        act_feat=np.zeros((n, 16), dtype=np.float16),
+        act_qr=np.zeros((n, 2), dtype=np.int16),
+        cand_feat=cf,
+        cand_verb=np.zeros((n, c_full), dtype=np.uint8),
+        cand_ptr=np.full((n, c_full), -1, dtype=np.int16),
+        cand_rel_qr=np.zeros((n, c_full, 2), dtype=np.int16),
+        cand_mask=cm,
+        sub_id=np.full((n,), 2, dtype=np.uint8),
+        mem_prev=np.zeros((n, 64), dtype=np.float16),
+        map_w=np.full((n,), 66, dtype=np.int16),
+        turn=np.full((n,), 35, dtype=np.int16),
+    )
+    ev = egcd.evaluate_egcd_holdout(model, model, [sh], device="cpu", use_bf16=True, batch_size=4)
+    assert ev["n_growth_t0_55"] == n
+

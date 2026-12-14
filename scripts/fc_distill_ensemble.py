@@ -90,8 +90,9 @@ SUBSYSTEM_NAMES: Dict[int, str] = {
 }
 
 
-def _autocast_ctx(device: torch.device, enabled: bool):
-    if enabled and device.type == "cuda":
+def _autocast_ctx(device: str | torch.device, enabled: bool):
+    dev = device if isinstance(device, torch.device) else torch.device(device)
+    if enabled and dev.type == "cuda":
         return torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
     return contextlib.nullcontext()
 
