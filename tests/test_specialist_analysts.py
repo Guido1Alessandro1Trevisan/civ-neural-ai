@@ -596,3 +596,19 @@ def test_scout_uses_matching_archived_iteration_and_engine(tmp_path: Path) -> No
     d = spec.digest_subsystem_obs_action_scout(tmp_path, runs)
     assert d["sources"]["latest_metrics_json"] is None
     assert not d["engine_tracking"]["current_engine_sha256"]
+
+
+def test_bug251_referee_kd_mirage_uses_same_major_civ_denominator(tmp_path: Path) -> None:
+    """Bug #251: referee must not mix barbarian-inclusive combat_kd_ratio with major-civ pooled K/D."""
+    runs = tmp_path / "runs"
+    rows = [
+        {"seed": 1, "rc": 0, "major_combat_kills": 7, "major_combat_losses": 10, "combat_kd_ratio": 1.4},
+        {"seed": 2, "rc": 0, "major_combat_kills": 7, "major_combat_losses": 10, "combat_kd_ratio": 1.6},
+        {"seed": 3, "rc": 0, "major_combat_kills": 0, "major_combat_losses": 0, "combat_kd_ratio": 2.0},
+    ]
+    _write_jsonl(runs / "eval_major_only" / "eval_games.jsonl", rows)
+    d = spec.digest_eval_control_budget_referee(tmp_path, runs)
+    ki = d["kd_integrity"]
+    assert ki["pooled_kd"] == 0.7
+    assert ki["ratio_mean_kd"] == 0.7
+    assert ki["mirage_detected"] is False

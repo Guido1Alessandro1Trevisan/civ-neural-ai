@@ -1225,20 +1225,10 @@ def decide_es_step_action(
     next_rollbacks = 0
     next_damps = int(damp_steps_in_row)
 
-    if health["hard_harm"]:
-        should_rollback = True
-        next_rollbacks = int(rollbacks_in_row) + 1
-        next_step = damped_step
-        next_sigma = damped_sigma
-        next_damps = int(damp_steps_in_row) + 1
-        if next_rollbacks >= int(max_rollbacks_in_row):
-            action = "rollback_and_stop"
-            should_stop = True
-            reason = "hard_harm_max_rollbacks"
-        else:
-            action = "rollback_and_damp"
-            reason = "hard_harm_rollback"
-    elif (
+    # Bug #252 fix: enforce the 2-gen smoke gate BEFORE hard_harm so a severe
+    # Gen-2 collapse (e.g. -3.72pp < -3.5pp) cannot bypass smoke_gate_decline
+    # into rollback_and_damp!
+    if (
         int(smoke_gate_gen) >= 2
         and gen_idx == int(smoke_gate_gen)
         and delta_peak is not None
@@ -1252,6 +1242,19 @@ def decide_es_step_action(
         next_step = damped_step
         next_sigma = damped_sigma
         next_damps = int(damp_steps_in_row) + 1
+    elif health["hard_harm"]:
+        should_rollback = True
+        next_rollbacks = int(rollbacks_in_row) + 1
+        next_step = damped_step
+        next_sigma = damped_sigma
+        next_damps = int(damp_steps_in_row) + 1
+        if next_rollbacks >= int(max_rollbacks_in_row):
+            action = "rollback_and_stop"
+            should_stop = True
+            reason = "hard_harm_max_rollbacks"
+        else:
+            action = "rollback_and_damp"
+            reason = "hard_harm_rollback"
     elif consec_dec >= int(max_consecutive_declines_before_stop) or (
         consec_dec >= int(max_consecutive_declines_before_damp)
         and (int(damp_steps_in_row) >= 1 or step_now <= float(min_step_scale) + 1e-12)

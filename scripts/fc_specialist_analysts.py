@@ -1516,9 +1516,19 @@ def digest_eval_control_budget_referee(
             k_i, l_i = _row_kills_losses(r)
             tot_k += k_i
             tot_l += l_i
-            rg = _safe_float(r.get("combat_kd_ratio"))
-            if rg is None and l_i > 0:
-                rg = float(k_i) / float(l_i)
+            # Bug #251: when major_combat_{kills,losses} are present, compute per-game ratio
+            # from the SAME major-civ counters instead of r["combat_kd_ratio"] (which includes
+            # barbarian/city-state kills in fc_eval.py and caused false KD mirage alerts).
+            has_major_raw = (
+                r.get("major_combat_kills") is not None
+                or r.get("major_combat_losses") is not None
+            )
+            if has_major_raw:
+                rg = float(k_i) / float(l_i) if l_i > 0 else None
+            else:
+                rg = _safe_float(r.get("combat_kd_ratio"))
+                if rg is None and l_i > 0:
+                    rg = float(k_i) / float(l_i)
             if rg is not None:
                 per_game_ratios.append(rg)
         if tot_l > 0:

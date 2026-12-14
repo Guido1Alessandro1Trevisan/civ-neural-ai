@@ -1401,6 +1401,27 @@ def test_bug250_extract_es_pop_wr_pct_by_difficulty() -> None:
         es.extract_es_pop_wr_pct({})
 
 
+def test_bug252_smoke_gate_overrides_hard_harm_on_gen2() -> None:
+    """Bug #252: a severe Gen-2 collapse (-3.72pp < -3.5pp hard_harm) must STILL trip
+    the 2-gen smoke gate (`rollback_and_stop`), never downgrade to `rollback_and_damp`!
+    """
+    gen1 = {"pop_health": {"pop_wr_pct": 14.967, "pop_cap_kept_pct": 39.272, "win_discordant_rate": 0.201}}
+    gen2 = {"pop_health": {"pop_wr_pct": 11.243, "pop_cap_kept_pct": 30.225, "win_discordant_rate": 0.175}}
+    dec = es.decide_es_step_action(
+        [gen1],
+        gen2,
+        current_step_scale=0.05,
+        current_sigma=0.14,
+        smoke_gate_gen=2,
+        smoke_max_drop_pp=2.0,
+    )
+    assert dec["action"] == "rollback_and_stop"
+    assert dec["reason"] == "smoke_gate_decline"
+    assert dec["should_rollback"] is True
+    assert dec["should_stop"] is True
+    assert dec["recommend_skip_final_eval"] is True
+
+
 
 
 
