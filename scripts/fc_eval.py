@@ -2992,6 +2992,12 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "CIV5_FC_PATH2_GENOME",
             "CIV5_FC_PATH2_WAR_PORTFOLIO",
             "CIV5_FC_ENSEMBLE_MODE",
+            "CIV5_FC_PLAN_BIAS",
+            "CIV5_FC_PLAN_BIAS_STRENGTH",
+            "CIV5_FC_PLAN_START_TURN",
+            "CIV5_FC_PLAN_END_TURN",
+            "CIV5_FC_PLAN_SUB_MASK",
+            "CIV5_FC_SEED",
         ):
             _ev = os.environ.get(_ek, "")
             if _ev != "":

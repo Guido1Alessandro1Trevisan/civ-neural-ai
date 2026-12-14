@@ -34,7 +34,9 @@ def test_reveal_requires_new_sighting(monkeypatch, token, visible, ok):
 
 def test_actor_integrity_failure_blocks_both_arms(monkeypatch, tmp_path):
     fleet = MagicMock(spec=hb.fc_eval_fleet)
-    vms = [dict(name="test", ip="stub", remote_root="root")]
+    fleet.MAX_KEEP_WARM_SEC = 600.0
+    fleet._stop_vms_checked.return_value = ([], [])
+    vms = [dict(name="test", zone="us-central1-a", ip="stub", remote_root="root")]
     fleet.select_and_claim_vms.return_value = (vms, [], "owner")
     fleet._boot_fleet_with_backfill.return_value = vms
     monkeypatch.setattr(hb, "fc_eval_fleet", fleet)
@@ -1082,6 +1084,38 @@ def test_bug233_frontier_primary_control_skips_ensemble_scouting_assert(tmp_path
     else:
         with pytest.raises(AssertionError, match="no observable ensemble effect"):
             test_live_unrevealed_water_invariance(monkeypatch)
+
+
+def test_plan_bias_and_seed_env_forwarding_and_canonical_strip():
+    import fc_eval_fleet as fleet
+    plan_keys = (
+        "CIV5_FC_PLAN_BIAS",
+        "CIV5_FC_PLAN_BIAS_STRENGTH",
+        "CIV5_FC_PLAN_START_TURN",
+        "CIV5_FC_PLAN_END_TURN",
+        "CIV5_FC_PLAN_SUB_MASK",
+        "CIV5_FC_SEED",
+    )
+    for k in plan_keys:
+        assert k in fleet.FORWARDED_ENGINE_ENV_KEYS, f"missing {k} in FORWARDED_ENGINE_ENV_KEYS"
+    fake_env = {
+        "PATH": "/usr/bin",
+        "CIV5_FC_PLAN_BIAS": "macro_balanced_defense",
+        "CIV5_FC_PLAN_BIAS_STRENGTH": "1.25",
+        "CIV5_FC_PLAN_START_TURN": "0",
+        "CIV5_FC_PLAN_END_TURN": "100",
+        "CIV5_FC_SEED": "108801",
+    }
+    fwd = fleet.collect_forwarded_engine_env(fake_env)
+    assert fwd["CIV5_FC_PLAN_BIAS"] == "macro_balanced_defense"
+    assert fwd["CIV5_FC_PLAN_BIAS_STRENGTH"] == "1.25"
+    assert fwd["CIV5_FC_PLAN_START_TURN"] == "0"
+    assert fwd["CIV5_FC_PLAN_END_TURN"] == "100"
+    assert fwd["CIV5_FC_SEED"] == "108801"
+    clean = fleet.build_canonical_v26_engine_env(fake_env)
+    for k in plan_keys:
+        assert k not in clean, f"stale {k} leaked into canonical env"
+
 
 
 

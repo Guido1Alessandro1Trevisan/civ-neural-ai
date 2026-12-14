@@ -682,11 +682,26 @@ def certify_arm(
                 explained.extend(e_l)
                 reasons.extend(r_l)
 
-        if env_map.get("CIV5_FC_ENSEMBLE_WEIGHTS"):
-            # Verify live ensemble FoW invariance on all probes above, and check primary checkpoint FP32 parity cleanly.
+        needs_single_parity = bool(
+            env_map.get("CIV5_FC_ENSEMBLE_WEIGHTS")
+            or env_map.get("CIV5_FC_PLAN_BIAS")
+            or (env_map.get("CIV5_FC_TEMP") not in (None, "", "0", "0.0", "0.000"))
+        )
+        if needs_single_parity:
+            # Verify live ensemble/plan-bias/temp FoW invariance on all probes above, and check primary checkpoint FP32 parity cleanly.
             single_env = dict(env_map)
-            single_env.pop("CIV5_FC_ENSEMBLE_WEIGHTS", None)
-            single_env.pop("CIV5_FC_ENSEMBLE_MODE", None)
+            for _k in (
+                "CIV5_FC_ENSEMBLE_WEIGHTS",
+                "CIV5_FC_ENSEMBLE_MODE",
+                "CIV5_FC_PLAN_BIAS",
+                "CIV5_FC_PLAN_BIAS_STRENGTH",
+                "CIV5_FC_PLAN_START_TURN",
+                "CIV5_FC_PLAN_END_TURN",
+                "CIV5_FC_PLAN_SUB_MASK",
+                "CIV5_FC_SEED",
+            ):
+                single_env.pop(_k, None)
+            single_env["CIV5_FC_TEMP"] = "0"
             single_fct1 = td / "parity_single.fct1"
             single_env["CIV5_FC_FCT1_PATH"] = str(single_fct1)
             p_seed, p_map, p_turn = probes[-1]
