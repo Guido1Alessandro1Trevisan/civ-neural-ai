@@ -699,28 +699,68 @@ def test_bug242_screen_checkpoints_on_shards_preserves_mixed_openings_across_con
     assert rep["ranked_subsets"][0]["delta_D_vs_primary"] > 0.0
 
 
-def test_qd_archive_conquest_and_diplo_culture_niches() -> None:
-    """QDArchive tracks conquest_aggressor and diplo_culture_flex elites alongside existing niches."""
+def test_qd_archive_conquest_and_diplo_culture_niches(tmp_path: Path) -> None:
+    """QDArchive tracks all 6 niches without wonder-spam bias, persists diversity BD fields
+    backwards-compatibly, and returns conquest/diplo elites in recommend_diverse_elites()."""
+    assert len(qd.NICHE_NAMES) == 6
     assert "conquest_aggressor" in qd.NICHE_NAMES
     assert "diplo_culture_flex" in qd.NICHE_NAMES
 
     conq_rows = [
-        {"seed": 1, "map": "Pangaea", "official_win": True, "victory_type": "DOM", "cap_lost": False, "cities_captured": 3, "major_combat_kills": 40, "major_combat_losses": 15, "cp_leak": 0},
-        {"seed": 2, "map": "Continents", "official_win": False, "cap_lost": False, "cities_captured": 2, "major_combat_kills": 25, "major_combat_losses": 12, "cp_leak": 0},
+        {"seed": 1, "map": "Pangaea", "official_win": True, "victory_type": "DOM", "cap_lost": False, "cities_captured": 3, "edu_turn": 115, "t200_sci": 250, "major_combat_kills": 40, "major_combat_losses": 15, "cp_leak": 0},
+        {"seed": 2, "map": "Continents", "official_win": False, "cap_lost": False, "cities_captured": 2, "edu_turn": 118, "t200_sci": 240, "major_combat_kills": 25, "major_combat_losses": 12, "cp_leak": 0},
     ]
-    diplo_rows = [
-        {"seed": 1, "map": "Pangaea", "official_win": True, "victory_type": "DIPLO", "cap_lost": False, "cities_captured": 0, "t200_wonders": 8, "major_combat_kills": 8, "major_combat_losses": 10, "cp_leak": 0},
-        {"seed": 2, "map": "Continents", "official_win": False, "cap_lost": False, "cities_captured": 0, "t200_wonders": 6, "major_combat_kills": 6, "major_combat_losses": 10, "cp_leak": 0},
+    diplo_rows_no_wonders = [
+        {"seed": 1, "map": "Pangaea", "official_win": True, "victory_type": "DIPLO", "cap_lost": False, "cities_captured": 0, "t200_wonders": 0, "edu_turn": 90, "t200_sci": 450, "major_combat_kills": 8, "major_combat_losses": 10, "cp_leak": 0},
+        {"seed": 2, "map": "Continents", "official_win": False, "cap_lost": False, "cities_captured": 0, "t200_wonders": 0, "edu_turn": 94, "t200_sci": 420, "major_combat_kills": 6, "major_combat_losses": 10, "cp_leak": 0},
     ]
+    diplo_rows_wonder_spam = [dict(r, t200_wonders=15) for r in diplo_rows_no_wonders]
+
     bd_conq = qd.extract_behavioral_descriptor("conq_spec", conq_rows)
-    bd_diplo = qd.extract_behavioral_descriptor("diplo_spec", diplo_rows)
+    bd_diplo = qd.extract_behavioral_descriptor("diplo_spec", diplo_rows_no_wonders)
+    bd_diplo_wonders = qd.extract_behavioral_descriptor("diplo_wonders", diplo_rows_wonder_spam)
+
+    # Anti-wonder-hoarding: t200_wonders has ZERO effect on diplo_culture_flex
+    assert bd_diplo.niche_scores["diplo_culture_flex"] == bd_diplo_wonders.niche_scores["diplo_culture_flex"]
     assert bd_conq.niche_scores["conquest_aggressor"] > bd_diplo.niche_scores["conquest_aggressor"]
     assert bd_diplo.niche_scores["diplo_culture_flex"] > bd_conq.niche_scores["diplo_culture_flex"]
+
+    # Diversity fields persisted on BehavioralDescriptor + backwards-compatible from_dict
+    assert bd_conq.avg_cities_captured == pytest.approx(2.5, abs=1e-6)
+    assert bd_conq.non_space_wr == pytest.approx(0.5, abs=1e-6)
+    assert bd_diplo.avg_cities_captured == pytest.approx(0.0, abs=1e-6)
+    assert bd_diplo.non_space_wr == pytest.approx(0.5, abs=1e-6)
+    legacy_dict = bd_conq.to_dict()
+    legacy_dict.pop("avg_cities_captured")
+    legacy_dict.pop("non_space_wr")
+    reloaded_legacy = qd.BehavioralDescriptor.from_dict(legacy_dict)
+    assert reloaded_legacy.avg_cities_captured == 0.0
+    assert reloaded_legacy.non_space_wr == 0.0
+
+    # 6-niche recommend_diverse_elites includes conquest_aggressor and diplo_culture_flex!
+    def _niche_bd(name: str, best_niche: str) -> qd.BehavioralDescriptor:
+        scores = {n: (0.95 if n == best_niche else 0.10) for n in qd.NICHE_NAMES}
+        return qd.BehavioralDescriptor(
+            name=name, n_valid_games=12, n_rejected_invalid=0,
+            overall_wr=0.5, pangaea_wr=0.5, archipelago_wr=0.5,
+            cap_kept_rate=0.8, combat_kd=1.2, naval_kd=1.0, eco_tempo=0.6,
+            niche_scores=scores, avg_cities_captured=(2.0 if best_niche == "conquest_aggressor" else 0.0),
+            non_space_wr=(0.3 if best_niche == "diplo_culture_flex" else 0.0),
+        )
+
     arch = qd.QDArchive()
-    arch.add(bd_conq)
-    arch.add(bd_diplo)
-    assert arch.elites["conquest_aggressor"].name == "conq_spec"
-    assert arch.elites["diplo_culture_flex"].name == "diplo_spec"
+    for n in qd.NICHE_NAMES:
+        arch.add(_niche_bd(f"elite_{n}", n))
+    arch_path = tmp_path / "qd_6niche.json"
+    arch.save(arch_path)
+    reloaded_arch = qd.QDArchive.load(arch_path)
+    recs = reloaded_arch.recommend_diverse_elites(max_k=6)
+    rec_names = [e.name for e in recs]
+    assert len(rec_names) == 6
+    assert "elite_conquest_aggressor" in rec_names
+    assert "elite_diplo_culture_flex" in rec_names
+    assert reloaded_arch.elites["conquest_aggressor"].avg_cities_captured == pytest.approx(2.0)
+    assert reloaded_arch.elites["diplo_culture_flex"].non_space_wr == pytest.approx(0.3)
 
 
 

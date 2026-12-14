@@ -469,6 +469,8 @@ def digest_deity_playbook_macro(repo_dir: Path, runs_dir: Path) -> Dict[str, Any
     non_time_wins = 0
     time_wins = 0
     rival_wins = 0
+    cities_captured_vals: List[float] = []
+    dows_initiated_vals: List[float] = []
     for r in valid_rows:
         if bool(r.get("official_win")):
             official_wins += 1
@@ -480,6 +482,24 @@ def digest_deity_playbook_macro(repo_dir: Path, runs_dir: Path) -> Dict[str, Any
                 time_wins += 1
         elif bool(r.get("rival_win")):
             rival_wins += 1
+        cc_v = _safe_float(r.get("cities_captured"))
+        if cc_v is not None:
+            cities_captured_vals.append(max(0.0, cc_v))
+        dow_v = _safe_float(r.get("seat_dows_initiated"))
+        if dow_v is None:
+            dow_v = _safe_float(r.get("seat_dows"))
+        if dow_v is not None:
+            dows_initiated_vals.append(max(0.0, dow_v))
+
+    space_win_modes = ("space", "science", "scientific", "victory_space_race")
+    space_wins = sum(cnt for vt, cnt in win_modes.items() if vt in space_win_modes)
+    non_space_wins = max(0, official_wins - space_wins)
+    non_space_win_pct: Optional[float] = (
+        round(100.0 * float(non_space_wins) / float(official_wins), 2)
+        if official_wins > 0 else None
+    )
+    avg_cities_captured = _mean_opt(cities_captured_vals)
+    avg_dows_initiated = _mean_opt(dows_initiated_vals)
 
     # Fallback enrichment from *_summary.json if eval_games.jsonl wasn't present
     if n_games == 0 and summary_data:
@@ -518,6 +538,9 @@ def digest_deity_playbook_macro(repo_dir: Path, runs_dir: Path) -> Dict[str, Any
         "time_wins": time_wins,
         "rival_wins": rival_wins,
         "win_modes": dict(win_modes),
+        "non_space_win_pct": non_space_win_pct,
+        "avg_cities_captured": avg_cities_captured,
+        "avg_dows_initiated": avg_dows_initiated,
         "bankrupt_turns_mean": _mean_opt(bankrupt_clean),
         "bankrupt_per_alive_turn": _mean_opt(bankrupt_rates),
         "bankrupt_15t_pct": (
@@ -1789,7 +1812,8 @@ def build_specialist_llm_prompt(specialist_name: str, digest: Mapping[str, Any])
         "deity_playbook_macro": (
             "Civ V BNW Quick-Speed Deity Playbook & Macro Economy Analyst. "
             "Focus on non-combat macro curves (T50-T200 cities/pop/sci/workers/wonders), "
-            "bankruptcy/happiness spirals, embarked losses, and Apollo->SS conversion."
+            "bankruptcy/happiness spirals, embarked losses, Apollo->SS conversion, "
+            "and victory-mode diversity (win_modes, non_space_win_pct, avg_cities_captured, avg_dows_initiated)."
         ),
         "subsystem_obs_action_scout": (
             "Full-Control Subsystem Observation & Action-Space Scout. "
@@ -1834,9 +1858,24 @@ def _format_one_specialist_line(name: str, dossier: Mapping[str, Any]) -> str:
         top3 = dig.get("top3_binding_non_combat_gaps") or []
         gaps_txt = ", ".join(f"{g.get('metric')}={g.get('observed')}(tgt:{g.get('target')})" for g in top3[:3]) or "none"
         h = dig.get("health") or {}
+        div_parts: List[str] = []
+        wm = h.get("win_modes")
+        if isinstance(wm, Mapping) and wm:
+            wm_items = sorted(wm.items(), key=lambda kv: (-_safe_int(kv[1], 0), str(kv[0])))
+            div_parts.append("win_modes={" + ",".join(f"{k}:{v}" for k, v in wm_items) + "}")
+        elif isinstance(wm, Mapping) and _safe_int(h.get("n_valid_games"), 0) > 0:
+            div_parts.append("win_modes={}")
+        if h.get("non_space_win_pct") is not None:
+            div_parts.append(f"non_space%={h.get('non_space_win_pct')}%")
+        if h.get("avg_cities_captured") is not None:
+            div_parts.append(f"cap_cities/g={h.get('avg_cities_captured')}")
+        if h.get("avg_dows_initiated") is not None:
+            div_parts.append(f"dows_init/g={h.get('avg_dows_initiated')}")
+        div_txt = (" " + " ".join(div_parts)) if div_parts else ""
         summary = (
             f"n={h.get('n_valid_games', 0)} cap_lost={h.get('cap_lost_pct')}% "
-            f"kd={h.get('pooled_kd')} apollo_ss_rate={h.get('apollo_to_ss_delivery_rate')} "
+            f"kd={h.get('pooled_kd')} apollo_ss_rate={h.get('apollo_to_ss_delivery_rate')}"
+            f"{div_txt} "
             f"top3_non_combat_gaps=[{gaps_txt}]"
         )
     elif name == "subsystem_obs_action_scout":

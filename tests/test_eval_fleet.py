@@ -286,3 +286,111 @@ def test_cli_dry_run_exposes_sequential_futility_flags_and_wave_planning(tmp_pat
     assert out["sequential_futility"] is True
     assert out["min_futility_pairs"] == 180
     assert out["n_hypotheses"] == 4
+
+
+def test_validate_engine_env_contract_accepts_valid_and_rejects_silent_noops() -> None:
+    """Fail-closed C++ env-contract guardrail catches hallucinated PLAN_BIAS, bad ENSEMBLE_MODE,
+    clamped MACRO_EPS, uncompiled WAR_PORTFOLIO, and inverted plan turn windows."""
+    assert fleet.VALID_CIV5_FC_PLAN_BIAS_MODES == (
+        "none",
+        "buy_defender",
+        "reposition_units",
+        "buy_and_reposition",
+    )
+    assert fleet.VALID_CIV5_FC_ENSEMBLE_MODES == ("prob", "logit")
+
+    # Valid combinations pass cleanly (case-insensitive PLAN_BIAS, unbounded negative turns, boundary eps)
+    for bias in ("", "none", "buy_defender", "reposition_units", "buy_and_reposition", "BUY_DEFENDER"):
+        res = fleet.validate_engine_env_contract({
+            "CIV5_FC_PLAN_BIAS": bias,
+            "CIV5_FC_ENSEMBLE_MODE": "logit",
+            "CIV5_FC_MACRO_EPS": "0.25",
+            "CIV5_FC_PATH2_WAR_PORTFOLIO": "off",
+            "CIV5_FC_PLAN_START_TURN": "0",
+            "CIV5_FC_PLAN_END_TURN": "120",
+        })
+        assert res["CIV5_FC_ENSEMBLE_MODE"] == "logit"
+        assert res["CIV5_FC_MACRO_EPS"] == "0.25"
+
+    # Unbounded negative plan window endpoints and equal endpoints are valid
+    fleet.validate_engine_env_contract({"CIV5_FC_PLAN_START_TURN": "100", "CIV5_FC_PLAN_END_TURN": "-1"})
+    fleet.validate_engine_env_contract({"CIV5_FC_PLAN_START_TURN": "-1", "CIV5_FC_PLAN_END_TURN": "50"})
+    fleet.validate_engine_env_contract({"CIV5_FC_PLAN_START_TURN": "50", "CIV5_FC_PLAN_END_TURN": "50"})
+    for off_val in ("", "off", "OFF", "0", "false", "False"):
+        fleet.validate_engine_env_contract({"CIV5_FC_PATH2_WAR_PORTFOLIO": off_val})
+    for eps_ok in ("0", "0.0", "0.12", "0.25", 0.0, 0.25):
+        fleet.validate_engine_env_contract({"CIV5_FC_MACRO_EPS": eps_ok})
+
+    # (a) Hallucinated arb1088/pred_0185 PLAN_BIAS strings MUST fail closed
+    for bad_bias in ("macro_balanced_defense", "macro_expand_nc", "macro_defense_solvency", "aggressive"):
+        with pytest.raises(ValueError, match="CIV5_FC_PLAN_BIAS"):
+            fleet.validate_engine_env_contract({"CIV5_FC_PLAN_BIAS": bad_bias})
+
+    # (b) Invalid CIV5_FC_ENSEMBLE_MODE MUST fail closed
+    for bad_ens in ("softmax", "mean", "weighted", "Logit"):
+        with pytest.raises(ValueError, match="CIV5_FC_ENSEMBLE_MODE"):
+            fleet.validate_engine_env_contract({"CIV5_FC_ENSEMBLE_MODE": bad_ens})
+
+    # (c) Out-of-range or non-finite CIV5_FC_MACRO_EPS MUST fail closed
+    for bad_eps in ("-0.01", "0.2501", "0.5", "nan", "inf", "abc"):
+        with pytest.raises(ValueError, match="CIV5_FC_MACRO_EPS"):
+            fleet.validate_engine_env_contract({"CIV5_FC_MACRO_EPS": bad_eps})
+
+    # (d) Enabled CIV5_FC_PATH2_WAR_PORTFOLIO MUST fail closed (not compiled in v17-tactsearch-avx2)
+    for bad_wp in ("1", "on", "true", "v1", "war"):
+        with pytest.raises(ValueError, match="CIV5_FC_PATH2_WAR_PORTFOLIO"):
+            fleet.validate_engine_env_contract({"CIV5_FC_PATH2_WAR_PORTFOLIO": bad_wp})
+
+    # (e) Inverted non-negative plan turn window MUST fail closed
+    with pytest.raises(ValueError, match="CIV5_FC_PLAN_START_TURN"):
+        fleet.validate_engine_env_contract({"CIV5_FC_PLAN_START_TURN": "120", "CIV5_FC_PLAN_END_TURN": "60"})
+    with pytest.raises(ValueError, match="CIV5_FC_PLAN_START_TURN"):
+        fleet.validate_engine_env_contract({"CIV5_FC_PLAN_START_TURN": "not_an_int"})
+
+
+def test_engine_env_contract_enforced_in_canonical_assert_build_and_cli_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guardrail fires inside assert_canonical_v26_engine_env, build_canonical_v26_engine_env,
+    and fc_eval_fleet.main() BEFORE any VM claims or boots."""
+    # Canonical build accepts valid override
+    good_env = fleet.build_canonical_v26_engine_env(
+        {"PATH": "/usr/bin"},
+        overrides={"CIV5_FC_PLAN_BIAS": "buy_and_reposition", "CIV5_FC_ENSEMBLE_MODE": "prob"},
+    )
+    fwd = fleet.assert_canonical_v26_engine_env(good_env)
+    assert fwd["CIV5_FC_PLAN_BIAS"] == "buy_and_reposition"
+
+    # Canonical build rejects hallucinated override
+    with pytest.raises(ValueError, match="CIV5_FC_PLAN_BIAS"):
+        fleet.build_canonical_v26_engine_env(
+            {"PATH": "/usr/bin"},
+            overrides={"CIV5_FC_PLAN_BIAS": "macro_balanced_defense"},
+        )
+
+    # assert_canonical_v26_engine_env rejects bad PLAN_BIAS, bad MACRO_EPS, and enabled WAR_PORTFOLIO
+    bad_canon_bias = dict(good_env, CIV5_FC_PLAN_BIAS="macro_expand_nc")
+    with pytest.raises(ValueError, match="CIV5_FC_PLAN_BIAS"):
+        fleet.assert_canonical_v26_engine_env(bad_canon_bias)
+
+    bad_canon_eps = dict(good_env, CIV5_FC_MACRO_EPS="0.40")
+    with pytest.raises(ValueError, match="CIV5_FC_MACRO_EPS"):
+        fleet.assert_canonical_v26_engine_env(bad_canon_eps)
+
+    bad_canon_wp = dict(good_env, CIV5_FC_PATH2_WAR_PORTFOLIO="1")
+    with pytest.raises(ValueError, match="CIV5_FC_PATH2_WAR_PORTFOLIO"):
+        fleet.assert_canonical_v26_engine_env(bad_canon_wp)
+
+    # CLI main() fails closed BEFORE --dry-run or VM boot when env carries hallucinated PLAN_BIAS
+    ckpt = tmp_path / "cand.cvfc"
+    ckpt.write_bytes(b"cand")
+    monkeypatch.setenv("CIV5_FC_PLAN_BIAS", "macro_defense_solvency")
+    with pytest.raises(ValueError, match="CIV5_FC_PLAN_BIAS"):
+        fleet.main([
+            "--checkpoint", str(ckpt),
+            "--out-dir", str(tmp_path / "dry_bad"),
+            "--difficulties", "emperor",
+            "--seed-start", "960001",
+            "--n-seeds", "6",
+            "--dry-run",
+        ])

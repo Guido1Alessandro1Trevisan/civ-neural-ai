@@ -1200,3 +1200,70 @@ def test_director_and_council_prompts_inject_method_roi_hyperband_and_causal_tri
             assert required_tok in sp, f"Missing {required_tok!r} in Council Stage-1 Seat {idx + 1}"
 
 
+def test_scientific_council_injects_v17_engine_reality_and_meta_audit_into_both_seats(tmp_path: Path) -> None:
+    """Both Stage-1 seats of the Scientific Research Council (especially Seat 2 Critic) MUST receive
+    the compiled v17 Engine Reality Truth Table and Mandatory Lab Self-Audit Checklist."""
+    runs = tmp_path / "runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    db = runs / "scientific_registry.db"
+    mem.init_db(db)
+
+    # Direct truth-table & helper contract checks
+    blk_default = council.format_engine_reality_and_meta_audit_block()
+    blk_critic = council.format_engine_reality_and_meta_audit_block(is_critic_seat=True)
+    assert "SEAT-2 CRITIC ENFORCEMENT" not in blk_default
+    assert "SEAT-2 CRITIC ENFORCEMENT" in blk_critic
+
+    required_v17_tokens = (
+        "ENGINE REALITY & LAB META-AUDIT LENS",
+        "CIV5_FC_PLAN_BIAS",
+        "buy_defender",
+        "reposition_units",
+        "buy_and_reposition",
+        "CIV5_FC_PLAN_SUB_MASK != 0xFFFFFFFF",
+        "CIV5_FC_MACRO_EPS",
+        "SUB 12",
+        "SUB 10",
+        "SUB 13",
+        "GetTourism()",
+        "CivFullControlDiplo.h:2452-2459",
+        "> 2*iGain",
+        "MANDATORY LAB SELF-AUDIT CHECKLIST",
+        "reward-hacking",
+        "gradient",
+        "win_modes",
+        "dows_init",
+        "cities_captured",
+    )
+    for tok in required_v17_tokens:
+        assert tok in council.V17_ENGINE_CAPABILITY_TRUTH_TABLE or tok in blk_default, f"Missing {tok!r} in truth table"
+        assert tok in blk_critic, f"Missing {tok!r} in critic lens block"
+
+    # End-to-end Scientific Research Council injection into BOTH Stage-1 seats
+    stage1_by_seat: List[str] = []
+
+    def fake_runner(provider: str, prompt: str, _cwd: Path, _timeout: int) -> Tuple[bool, str, str]:
+        if "Stage-1 Seat" in prompt:
+            stage1_by_seat.append(prompt)
+        return True, provider, "AUDIT_OK"
+
+    council.run_two_stage_council(
+        kind="scientific_research",
+        repo_dir=tmp_path,
+        runs_dir=runs,
+        registry_db=db,
+        cycle_idx=0,
+        context_summary="test engine reality lens",
+        agent_runner=fake_runner,
+    )
+    assert len(stage1_by_seat) == 2
+    seat1_prompt = next(p for p in stage1_by_seat if "Stage-1 Seat 1" in p)
+    seat2_prompt = next(p for p in stage1_by_seat if "Stage-1 Seat 2" in p)
+
+    for tok in required_v17_tokens:
+        assert tok in seat1_prompt, f"Missing {tok!r} in Scientific Council Seat 1"
+        assert tok in seat2_prompt, f"Missing {tok!r} in Scientific Council Seat 2"
+    assert "SEAT-2 CRITIC ENFORCEMENT" in seat2_prompt
+    assert "SEAT-2 CRITIC ENFORCEMENT" not in seat1_prompt
+
+

@@ -500,6 +500,105 @@ FORWARDED_ENGINE_ENV_KEYS: Tuple[str, ...] = (
     "CIV5_FC_SEED",
 )
 
+# Single-source-of-truth compiled v17 C++ engine env-contract constants
+# (`wave17-tactsearch/CivFullControlCore.h:2079-2093`, `CivFullControlNet.h:4873`).
+VALID_CIV5_FC_PLAN_BIAS_MODES: Tuple[str, ...] = (
+    "none",
+    "buy_defender",
+    "reposition_units",
+    "buy_and_reposition",
+)
+VALID_CIV5_FC_ENSEMBLE_MODES: Tuple[str, ...] = ("prob", "logit")
+_ALLOWED_DISABLED_WAR_PORTFOLIO_VALUES: FrozenSet[str] = frozenset({"", "off", "0", "false"})
+
+
+def validate_engine_env_contract(env_map: Mapping[str, Any]) -> Dict[str, str]:
+    """Fail-closed C++ engine env-contract guardrail (prevents silent no-op launches before any VM boots).
+
+    Raises `ValueError` immediately if:
+      (a) `CIV5_FC_PLAN_BIAS` is set and (lowercased) not in `VALID_CIV5_FC_PLAN_BIAS_MODES`,
+      (b) `CIV5_FC_ENSEMBLE_MODE` is set and not in `VALID_CIV5_FC_ENSEMBLE_MODES`,
+      (c) `CIV5_FC_MACRO_EPS` is set and outside `[0.0, 0.25]` (C++ silently clamps > 0.25),
+      (d) `CIV5_FC_PATH2_WAR_PORTFOLIO` is set to anything other than `""`, `"off"`, `"0"`, `"false"`,
+      (e) `CIV5_FC_PLAN_START_TURN > CIV5_FC_PLAN_END_TURN` when both `>= 0`.
+    """
+    out: Dict[str, str] = {}
+    for k, v in env_map.items():
+        if v is None:
+            continue
+        vs = str(v).strip()
+        if vs != "":
+            out[str(k)] = vs
+
+    raw_bias = out.get("CIV5_FC_PLAN_BIAS", "")
+    if raw_bias != "":
+        if raw_bias.lower() not in VALID_CIV5_FC_PLAN_BIAS_MODES:
+            raise ValueError(
+                f"Invalid CIV5_FC_PLAN_BIAS={raw_bias!r}: compiled v17 C++ only accepts "
+                f"{VALID_CIV5_FC_PLAN_BIAS_MODES} (any other string silently parses to PLAN_BIAS_NONE=0!)."
+            )
+
+    raw_ens = out.get("CIV5_FC_ENSEMBLE_MODE", "")
+    if raw_ens != "":
+        if raw_ens not in VALID_CIV5_FC_ENSEMBLE_MODES:
+            raise ValueError(
+                f"Invalid CIV5_FC_ENSEMBLE_MODE={raw_ens!r}: expected one of {VALID_CIV5_FC_ENSEMBLE_MODES}."
+            )
+
+    raw_eps = out.get("CIV5_FC_MACRO_EPS", "")
+    if raw_eps != "":
+        try:
+            eps_val = float(raw_eps)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid CIV5_FC_MACRO_EPS={raw_eps!r}: must be a finite float in [0.0, 0.25]."
+            ) from exc
+        if (not math.isfinite(eps_val)) or eps_val < 0.0 or eps_val > 0.25:
+            raise ValueError(
+                f"Invalid CIV5_FC_MACRO_EPS={raw_eps!r}: must be in [0.0, 0.25] "
+                "(compiled C++ silently clamps values > 0.25)."
+            )
+
+    raw_wp = out.get("CIV5_FC_PATH2_WAR_PORTFOLIO", "")
+    if raw_wp != "":
+        if raw_wp.lower() not in _ALLOWED_DISABLED_WAR_PORTFOLIO_VALUES:
+            raise ValueError(
+                f"Invalid CIV5_FC_PATH2_WAR_PORTFOLIO={raw_wp!r}: not compiled in v17-tactsearch-avx2 "
+                "(must be unset or one of '', 'off', '0', 'false')."
+            )
+
+    raw_start = out.get("CIV5_FC_PLAN_START_TURN", "")
+    raw_end = out.get("CIV5_FC_PLAN_END_TURN", "")
+    start_turn: Optional[int] = None
+    end_turn: Optional[int] = None
+    if raw_start != "":
+        try:
+            start_turn = int(raw_start)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid CIV5_FC_PLAN_START_TURN={raw_start!r}: must be an integer."
+            ) from exc
+    if raw_end != "":
+        try:
+            end_turn = int(raw_end)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Invalid CIV5_FC_PLAN_END_TURN={raw_end!r}: must be an integer."
+            ) from exc
+    if (
+        start_turn is not None
+        and end_turn is not None
+        and start_turn >= 0
+        and end_turn >= 0
+        and start_turn > end_turn
+    ):
+        raise ValueError(
+            f"Invalid plan turn window: CIV5_FC_PLAN_START_TURN={start_turn} > "
+            f"CIV5_FC_PLAN_END_TURN={end_turn} (empty/inverted window)."
+        )
+
+    return out
+
 
 def parse_local_ensemble_weights(environ: Optional[Mapping[str, str]] = None) -> List[Path]:
     """Parse colon-separated local `.cvfc` paths from `CIV5_FC_ENSEMBLE_WEIGHTS` (strictly validated)."""
@@ -524,9 +623,15 @@ def remote_ensemble_weight_names(paths: Sequence[Path]) -> List[str]:
     return [f"ens_{i:02d}_{p.name}" for i, p in enumerate(paths)]
 
 
-def collect_forwarded_engine_env(environ: Optional[Mapping[str, str]] = None) -> Dict[str, str]:
+def collect_forwarded_engine_env(
+    environ: Optional[Mapping[str, str]] = None,
+    *,
+    validate: bool = False,
+) -> Dict[str, str]:
     """Return ONLY whitelisted non-empty v23/v24/v25 engine feature flags for remote SSH forwarding."""
     src = os.environ if environ is None else environ
+    if validate:
+        validate_engine_env_contract(src)
     out: Dict[str, str] = {}
     for key in FORWARDED_ENGINE_ENV_KEYS:
         val = str(src.get(key, "") or "").strip()
@@ -615,6 +720,7 @@ def build_canonical_v26_engine_env(
     if overrides:
         for k, v in overrides.items():
             out[str(k)] = str(v)
+    validate_engine_env_contract(out)
     return out
 
 
@@ -645,6 +751,7 @@ def assert_canonical_v26_engine_env(
             f"Refusing non-zero CIV5_FC_PATH2_TACTICS={tactics!r} on pure-neural v26 run "
             "(TACTICS=6 is closed; pass allow_path2_tactics=True only for explicit Path-2 ablations)."
         )
+    validate_engine_env_contract(src)
     return collect_forwarded_engine_env(src)
 
 
@@ -2338,6 +2445,7 @@ def _run_shard(
     remote_out = f"{rr}/out{suffix}"
     remote_work_fallback = f"/tmp/fc_fleet_work_{shard_idx}{suffix}"
     remote_work_shm = f"/dev/shm/fc_fleet_work_{shard_idx}{suffix}_$$"
+    validate_engine_env_contract(os.environ)
     engine_env = collect_forwarded_engine_env()
     engine_env.pop("CIV5_FC_ENSEMBLE_SHA256", None)
     if vm.get("ensemble_remote_weights"):
@@ -2935,6 +3043,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
     if args.mode == "sealed" or args.sealed:
         assert_no_stop_on_seat0_dead()
+    validate_engine_env_contract(os.environ)
     engine_env = collect_forwarded_engine_env()
     assert_binary_supports_plan_bias(binary, engine_env)
 

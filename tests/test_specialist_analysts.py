@@ -612,3 +612,60 @@ def test_bug251_referee_kd_mirage_uses_same_major_civ_denominator(tmp_path: Path
     assert ki["pooled_kd"] == 0.7
     assert ki["ratio_mean_kd"] == 0.7
     assert ki["mirage_detected"] is False
+
+
+def test_deity_playbook_macro_victory_diversity_and_compact_digest_visibility(tmp_path: Path) -> None:
+    """Council & Director compact digest must surface win_modes, non_space%, cap_cities/g, and dows_init/g
+    so 98% Science / 0% DOW collapse is never silently dropped."""
+    runs = tmp_path / "runs"
+    rows = []
+    # 50 games: 49 Space wins + 1 Domination win (2.0% non-space), 0 DOWs initiated, 0.12 avg cities captured
+    for i in range(50):
+        rows.append({
+            "seed": 970001 + i,
+            "rc": 0,
+            "official_win": True,
+            "non_time_win": True,
+            "victory_type": "DOM" if i == 0 else "SPACE",
+            "cap_lost": False,
+            "cities_captured": 6 if i == 0 else 0,
+            "seat_dows_initiated": 0,
+            "units_killed_land": 10,
+            "units_lost_land": 8,
+        })
+    _write_jsonl(runs / "eval_science_collapse" / "eval_games.jsonl", rows)
+
+    d = spec.digest_deity_playbook_macro(tmp_path, runs)
+    h = d["health"]
+    assert h["win_modes"] == {"space": 49, "dom": 1}
+    assert h["non_space_win_pct"] == 2.0
+    assert h["avg_cities_captured"] == 0.12
+    assert h["avg_dows_initiated"] == 0.0
+
+    # Compact digest line MUST expose all 4 victory-diversity fields
+    compact = spec.format_specialist_compact_digest({
+        "deity_playbook_macro": {"status": "deterministic_only", "digest": d}
+    })
+    assert "win_modes={space:49,dom:1}" in compact
+    assert "non_space%=2.0%" in compact
+    assert "cap_cities/g=0.12" in compact
+    assert "dows_init/g=0.0" in compact
+
+    # Verify legacy `seat_dows` fallback & zero-win games (non_space_win_pct is None, no crash)
+    runs2 = tmp_path / "runs2"
+    _write_jsonl(runs2 / "eval_zero_wins" / "eval_games.jsonl", [
+        {"seed": 1, "rc": 0, "official_win": False, "cap_lost": True, "cities_captured": 1, "seat_dows": 2},
+        {"seed": 2, "rc": 0, "official_win": False, "cap_lost": True, "cities_captured": 0, "seat_dows": 0},
+    ])
+    d2 = spec.digest_deity_playbook_macro(tmp_path, runs2)
+    assert d2["health"]["win_modes"] == {}
+    assert d2["health"]["non_space_win_pct"] is None
+    assert d2["health"]["avg_cities_captured"] == 0.5
+    assert d2["health"]["avg_dows_initiated"] == 1.0
+    compact2 = spec.format_specialist_compact_digest({
+        "deity_playbook_macro": {"status": "deterministic_only", "digest": d2}
+    })
+    assert "win_modes={}" in compact2
+    assert "non_space%=" not in compact2
+    assert "cap_cities/g=0.5" in compact2
+    assert "dows_init/g=1.0" in compact2

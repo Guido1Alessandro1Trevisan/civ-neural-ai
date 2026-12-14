@@ -82,6 +82,38 @@ HYPERBAND_RUNG_PROTOCOL = (
     "  - When `plateau_pivot_required=True`, REQUIRE diagnosing champion losses via `scripts/fc_causal_loss_triage.py` (Rung 0 causal loss triage) BEFORE launching another blind parameter sweep."
 )
 
+V17_ENGINE_CAPABILITY_TRUTH_TABLE: str = (
+    "COMPILED v17 ENGINE CAPABILITY TRUTH TABLE (Verify Against Real C++ Before Proposing Any Env Flag or Victory Track):\n"
+    "  (a) CIV5_FC_PLAN_BIAS ONLY accepts: none | buy_defender | reposition_units | buy_and_reposition "
+    "(wave17-tactsearch/CivFullControlCore.h:2079-2093 — ANY other string silently parses to PLAN_BIAS_NONE=0 no-op! "
+    "CIV5_FC_PATH2_WAR_PORTFOLIO is NOT compiled in v17-tactsearch-avx2; CIV5_FC_MACRO_EPS silently clamps at 0.25).\n"
+    "  (b) CIV5_FC_PLAN_SUB_MASK != 0xFFFFFFFF unlocks logged CIV5_FC_MACRO_EPS exploration on "
+    "SUB 12 (DIPLO_DECLARE_WAR / CS gifts), SUB 10 (MILITARY_OP), and SUB 13 (ESPIONAGE/WC) with zero C++ rebuild.\n"
+    "  (c) v17 Culture/Tourism Victory is STRUCTURALLY BLOCKED in C++ (GetTourism() called 0 times — "
+    "NEVER spend budget on Culture/Tourism Victory in v17).\n"
+    "  (d) Diplomacy CS gold-gifts are hard-masked when a rival leads by > 2*iGain "
+    "(CivFullControlDiplo.h:2452-2459 — account for this hard mask in Diplomatic Victory plans).\n"
+    "MANDATORY LAB SELF-AUDIT CHECKLIST (Every Council Turn):\n"
+    "  1. Verify all planned CIV5_FC_* env flags/values/turn windows against compiled C++ reality above (reject silent no-ops).\n"
+    "  2. Audit any new fitness/reward function for proxy reward-hacking, survival-vs-win mismatch, or gradient/action masking.\n"
+    "  3. Inspect win_modes, non_space%, dows_init/g, and cap_cities/g (cities_captured) for victory-mode collapse (e.g., 98% Science / 0% DOW lock-in)."
+)
+
+
+def format_engine_reality_and_meta_audit_block(*, is_critic_seat: bool = False) -> str:
+    """Format the permanent Engine Reality & Lab Meta-Audit Lens for Scientific Research Council Stage-1 seats."""
+    lines = [
+        "=== ENGINE REALITY & LAB META-AUDIT LENS (COMPILED v17 TRUTH TABLE) ===",
+        V17_ENGINE_CAPABILITY_TRUTH_TABLE,
+    ]
+    if is_critic_seat:
+        lines.append(
+            "SEAT-2 CRITIC ENFORCEMENT: Explicitly reject any proposal that uses uncompiled/no-op CIV5_FC_* strings, "
+            "targets C++-blocked Culture/Tourism in v17, introduces a gameable/gradient-masked fitness or reward proxy, "
+            "or fails to address win_modes / dows_init / cities_captured mode collapse."
+        )
+    return "\n".join(lines)
+
 
 def classify_method_family(tag: str, hypothesis: str = "") -> str:
     """Classify a prediction tag (and optional hypothesis) into one of the 8 empirical ROI method families."""
@@ -562,6 +594,7 @@ def _build_stage1_prompts(
     batch_audit: Mapping[str, Any],
     inline_critic_digest: str = "",
     method_roi_block: str = "",
+    engine_reality_block: str = "",
 ) -> Tuple[Tuple[str, str], Tuple[str, str]]:
     """Return `((seat1_role, seat1_prompt), (seat2_role, seat2_prompt))` with strict Stage-1 isolation."""
     audit_json = json.dumps(batch_audit, sort_keys=True)
@@ -595,11 +628,22 @@ def _build_stage1_prompts(
 
     role1 = "Paradigm, Portfolio & Expert-Iteration Strategist"
     role2 = "Independent Research Critic & Paradigm Challenger"
+    eng_block_s1 = (
+        f"\n{engine_reality_block}\n"
+        if engine_reality_block
+        else f"\n{format_engine_reality_and_meta_audit_block(is_critic_seat=False)}\n"
+    )
+    eng_block_s2 = (
+        f"\n{engine_reality_block}\n"
+        if engine_reality_block
+        else f"\n{format_engine_reality_and_meta_audit_block(is_critic_seat=True)}\n"
+    )
     p1 = (
         f"You are Stage-1 Seat 1 ({role1}) of the CivRL Scientific Research Council.\n"
         f"LIVE CONTEXT:\n{context_summary}\n"
         f"{digest_block}"
         f"{roi_block}"
+        f"{eng_block_s1}"
         f"LATEST CONSUMED BATCH DISTRIBUTION AUDIT:\n{audit_json}\n\n"
         f"Read docs/RESEARCH_TASTE.md, docs/STRATEGY_REGISTRY.jsonl, and docs/LAB_BOOK.md (or use the inline empirical digest above if shell reads are restricted) before proposing.\n"
         f"OBJECTIVE: Build the strongest possible legitimate vanilla-BNW Civ V AI capable of consistently beating Deity under strict FoW constraints. "
@@ -610,7 +654,7 @@ def _build_stage1_prompts(
         f"     over winning & losing failure-curriculum states with independent fresh-RNG retests, hybrid strategic search, or novel RL/architectural paradigms).\n"
         f"  2. Target context-dependent decision making (WHEN to expand, fight, trade, or push science) rather than global one-size-fits-all switches.\n"
         f"  3. Propose matched-seed, power-sized controlled comparisons mapped to an explicit Hyperband Rung (Rung 0 -> Rung 1 -> Rung 2 -> Rung 3) with explicit p_success, falsification bars, and estimated $ cost. "
-        f"     Apply the Retire-Config-Not-Family Rule and consult the Empirical Method-ROI Allocator above.\n"
+        f"     Apply the Retire-Config-Not-Family Rule, consult the Empirical Method-ROI Allocator, and pass the Engine Reality & Lab Meta-Audit Lens above.\n"
         f"{EVIDENCE_TAXONOMY_RULES}"
     )
     p2 = (
@@ -618,6 +662,7 @@ def _build_stage1_prompts(
         f"LIVE CONTEXT:\n{context_summary}\n"
         f"{digest_block}"
         f"{roi_block}"
+        f"{eng_block_s2}"
         f"LATEST CONSUMED BATCH DISTRIBUTION AUDIT:\n{audit_json}\n\n"
         f"Read docs/RESEARCH_TASTE.md, docs/STRATEGY_REGISTRY.jsonl, and docs/LAB_BOOK.md (or use the inline empirical digest above if shell reads are restricted) before critiquing.\n"
         f"Your primary job is to CHALLENGE THE DIRECTOR'S RESEARCH STRATEGY AND ASSUMPTIONS — NOT just inspect code bugs:\n"
@@ -625,7 +670,9 @@ def _build_stage1_prompts(
         f"     Enforce the Retire-Config-Not-Family Rule (retire failing configs without dogmatically outlawing an entire family when a repaired variant like Guided ES or Pure-Critic Tight-KL AWR can rescue it).\n"
         f"  2. Challenge hidden assumptions: Is our teacher actually strong enough? Are we optimizing intermediate metrics that do not convert into unseen full-game victories? "
         f"     Are we rejecting potentially useful conditional ideas prematurely on underpowered panels (confusing 'inconclusive' with 'harmful')?\n"
-        f"  3. Audit experimental validity & calibration (confounded arms, un-reseeded RNG selection bias, hidden-information leakage, dev-set reuse, multiple-testing inflation, overconfident predictions) and verify Hyperband Rung discipline (Rung 0 causal triage before Rung 1/2/3 spend).\n"
+        f"  3. Audit experimental validity, engine reality & calibration: verify ALL planned CIV5_FC_* env flags against the compiled v17 Truth Table above (catch silent no-ops like bad CIV5_FC_PLAN_BIAS strings or uncompiled flags), "
+        f"     audit any new fitness/reward function for proxy reward-hacking or gradient masking, inspect win_modes / dows_init / cities_captured for victory-mode collapse, "
+        f"     and check confounded arms, un-reseeded RNG selection bias, hidden-information leakage, dev-set reuse, multiple-testing inflation, overconfident predictions, and Hyperband Rung discipline (Rung 0 causal triage before Rung 1/2/3 spend).\n"
         f"  4. Propose AT LEAST ONE fundamentally different, higher-leverage research paradigm or competing experiment the Director has not considered, with a clean control, Hyperband Rung, p_success, and falsification bar.\n"
         f"{EVIDENCE_TAXONOMY_RULES}"
     )

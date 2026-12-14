@@ -27,7 +27,7 @@ supports up to 8-model FoW-safe ensembles via `CIV5_FC_ENSEMBLE_WEIGHTS` + `CIV5
      `cap_kept_rate`, `combat_kd`, `naval_kd`, `eco_tempo`) from `eval_games.jsonl` logs.
    - Computes seed-aligned complementarity matrices, error-set Jaccard decorrelation, map/phase
      complementarity, union win ceilings, and greedy submodular `ensK` selection.
-   - Provides rank-normalized NSRA-ES novelty scoring and a persistent 4-niche MAP-Elites archive.
+   - Provides rank-normalized NSRA-ES novelty scoring and a persistent 6-niche MAP-Elites archive.
 
 Strict fair vanilla BNW rules: rejects any `cp_leak > 0` or invalid game rows; zero FoW peeking.
 """
@@ -668,6 +668,8 @@ class BehavioralDescriptor:
     eco_tempo: float
     niche_scores: Dict[str, float]
     checkpoint_path: Optional[str] = None
+    avg_cities_captured: float = 0.0
+    non_space_wr: float = 0.0
 
     def vector(self) -> np.ndarray:
         return np.array(
@@ -700,6 +702,8 @@ class BehavioralDescriptor:
             eco_tempo=float(d["eco_tempo"]),
             niche_scores={str(k): float(v) for k, v in dict(d.get("niche_scores", {})).items()},
             checkpoint_path=d.get("checkpoint_path"),
+            avg_cities_captured=float(d.get("avg_cities_captured", 0.0)),
+            non_space_wr=float(d.get("non_space_wr", 0.0)),
         )
 
 
@@ -751,7 +755,7 @@ def extract_behavioral_descriptor(
     checkpoint_path: Optional[str] = None,
     kd_shrinkage: float = 4.0,
 ) -> BehavioralDescriptor:
-    """Compute a FoW-verified 6D Behavioral Descriptor and 4 MAP-Elites niche scores from game logs."""
+    """Compute a FoW-verified 6D Behavioral Descriptor and 6 MAP-Elites niche scores from game logs."""
     valid = [r for r in rows if is_valid_fow_game_row(r)]
     n_rej = len(rows) - len(valid)
     if not valid:
@@ -802,7 +806,6 @@ def extract_behavioral_descriptor(
         eco_tempo = edu_score if edu_turns else sci_score
 
     avg_cities_cap = float(np.mean([max(0.0, float(r.get("cities_captured") or 0.0)) for r in valid]))
-    avg_wonders = float(np.mean([max(0.0, float(r.get("t200_wonders") or 0.0)) for r in valid]))
     non_space_wins = sum(
         1
         for r in valid
@@ -825,9 +828,9 @@ def extract_behavioral_descriptor(
             6,
         ),
         "diplo_culture_flex": round(
-            0.45 * overall_wr
+            0.40 * overall_wr
             + 0.35 * min(non_space_wr / 0.15, 1.0)
-            + 0.10 * min(avg_wonders / 8.0, 1.0)
+            + 0.15 * eco_tempo
             + 0.10 * cap_kept_rate,
             6,
         ),
@@ -846,6 +849,8 @@ def extract_behavioral_descriptor(
         eco_tempo=round(eco_tempo, 6),
         niche_scores=niche_scores,
         checkpoint_path=checkpoint_path,
+        avg_cities_captured=round(avg_cities_cap, 6),
+        non_space_wr=round(non_space_wr, 6),
     )
 
 
@@ -1580,7 +1585,7 @@ def adapt_nsra_novelty_weight(
 
 
 class QDArchive:
-    """Persistent 4-niche MAP-Elites & NSRA-ES Behavioral Archive for orthogonal specialists."""
+    """Persistent 6-niche MAP-Elites & NSRA-ES Behavioral Archive for orthogonal specialists."""
 
     def __init__(
         self,
@@ -1621,7 +1626,14 @@ class QDArchive:
         """Return up to `max_k` distinct archive elites prioritizing generalist + most diverse niches."""
         if not self.elites:
             return []
-        ordered_niches = ("balanced_generalist", "pangaea_survivor", "archipelago_naval", "science_tempo")
+        ordered_niches = (
+            "balanced_generalist",
+            "pangaea_survivor",
+            "archipelago_naval",
+            "science_tempo",
+            "conquest_aggressor",
+            "diplo_culture_flex",
+        )
         picked: List[BehavioralDescriptor] = []
         seen: set[str] = set()
         for niche in ordered_niches:

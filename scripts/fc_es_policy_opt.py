@@ -205,13 +205,13 @@ def compute_es_fitness(row: Mapping[str, Any], fitness_mode: str = "v1") -> floa
         observed on arb1054 without penalizing land-only maps), and stronger happiness &
         solvency deterrence (`0.55 * unh_rate + 0.45 * bkr_rate`), while preserving strict
         win dominance (`>= 13.6` vs `<= 10.0`).
-      - `v5_diverse_victory`: preserves strict win dominance while breaking Science-only
-        lock-in (~98% Space, 0% Domination/Culture, 0 offensive DOWs). Grants a `+2.0`
-        bonus for legitimate non-Space victories (`DOM`/`DIPLO`/`CULT`) and uses
-        `max(science_path, conquest_path, diplo_cult_path)` tempo shaping so productive
-        city-capture conquest (strictly gated on actual `cities_captured > 0` + positive
-        K/D, never rewarding suicide wars) and Diplomacy/Culture paths earn full dense
-        stepping-stone credit alongside Science.
+      - `v5_diverse_victory`: starts from the exact `v4_deity_balanced` Science/NC/Edu/
+        Plastics/Naval/Survival/Solvency body (preserving 100% of the Deity science-tempo
+        gradient with zero `max(...)` masking and zero wonder-hoarding bias) and adds only
+        two strictly additive, non-hackable high-synergy bonuses: `+2.0` for legitimate
+        non-Space victories (`DOM`/`DIPLO`/`CULT`) and `+0.80 * min(1.0, net_cities_cap / 2.0)`
+        strictly gated on `not cap_lost and kd_shrunk >= 0.75`, preserving strict win
+        dominance (`>= 13.6` vs `<= 10.8`).
     """
     win = 1.0 if row.get("official_win") else 0.0
     nt_win = 1.0 if row.get("non_time_win") else 0.0
@@ -227,71 +227,7 @@ def compute_es_fitness(row: Mapping[str, Any], fitness_mode: str = "v1") -> floa
     unh = float(row.get("unhappy_turns") or 0.0)
 
     mode = str(fitness_mode or "v1").strip().lower()
-    if mode == "v5_diverse_victory":
-        vtype = str(row.get("victory_type") or "").strip().upper()
-        non_space_bonus = 2.0 if (win > 0.0 and vtype in ("DOM", "DOMINATION", "DIPLO", "DIPLOMATIC", "CULT", "CULTURE")) else 0.0
-        win_term = 15.0 * win + 3.0 * nt_win * max(0.0, (330.0 - end_t) / 100.0) + non_space_bonus
-        alive_t = max(20.0, min(cap_t, 330.0) if cap_lost else min(end_t, 330.0))
-        bkr_rate = min(1.0, max(0.0, bkr) / alive_t)
-        unh_rate = min(1.0, max(0.0, unh) / alive_t)
-        emb_losses = float(row.get("units_lost_embarked") or 0.0)
-        kd_shrunk = max(0.0, kills) / (max(0.0, losses) + 4.0)
-        nav_k = max(0.0, float(row.get("units_killed_naval") or 0.0))
-        nav_l = max(0.0, float(row.get("units_lost_naval") or 0.0))
-        nav_kd_norm = (
-            min(1.0, (nav_k / (nav_l + 2.0)) / 1.50)
-            if (nav_k + nav_l) > 0.0
-            else min(1.0, kd_shrunk / 1.25)
-        )
-        apollo = 1.0 if (row.get("apollo_done") or row.get("apollo_done_turn")) else 0.0
-        t150_sci = _extract_snapshot_sci(row, "t150", "t150_sci")
-        t100_sci = _extract_snapshot_sci(row, "t100", "t100_sci")
-        nc_t = float(row.get("nc_turn") or 0.0)
-        edu_t = float(row.get("edu_turn") or 0.0)
-        pla_t = float(row.get("plastics_turn") or 0.0)
-        nc_clock = max(0.0, min(1.0, (115.0 - nc_t) / 50.0)) if nc_t > 0.0 else 0.0
-        edu_clock = max(0.0, min(1.0, (130.0 - edu_t) / 50.0)) if edu_t > 0.0 else 0.0
-        pla_clock = max(0.0, min(1.0, (215.0 - pla_t) / 65.0)) if pla_t > 0.0 else 0.0
-        science_path = (
-            0.70 * min(1.0, max(0.0, ss_parts) / 6.0)
-            + 0.30 * apollo
-            + 0.50 * min(1.0, max(0.0, t200_sci) / 550.0)
-            + 0.45 * min(1.0, max(0.0, t150_sci) / 250.0)
-            + 0.35 * min(1.0, max(0.0, t100_sci) / 100.0)
-            + 0.30 * nc_clock
-            + 0.35 * edu_clock
-            + 0.35 * pla_clock
-        )
-        cities_cap = max(0.0, float(row.get("cities_captured") or 0.0))
-        cities_lost = max(0.0, float(row.get("cities_lost") or 0.0))
-        net_cities_cap = max(0.0, cities_cap - cities_lost)
-        dows_init = max(0.0, float(row.get("seat_dows_initiated") or 0.0))
-        productive_offense = 1.0 if (dows_init >= 1.0 and net_cities_cap >= 1.0) else 0.0
-        conquest_path = (
-            1.45 * min(1.0, net_cities_cap / 3.0)
-            + 0.45 * productive_offense
-            + 0.75 * min(1.0, max(0.0, kd_shrunk - 0.50) / 1.00)
-            + 0.45 * nav_kd_norm
-            + 0.20 * min(1.0, max(0.0, t150_sci) / 250.0)
-        )
-        t200_wonders = max(0.0, float(row.get("t200_wonders") or 0.0))
-        t200_cities = max(0.0, float(row.get("t200_cities") or 0.0))
-        diplo_cult_path = (
-            1.15 * min(1.0, t200_wonders / 8.0)
-            + 0.70 * min(1.0, t200_cities / 6.0)
-            + 0.65 * min(1.0, max(0.0, t200_sci) / 500.0)
-            + 0.45 * max(0.0, 1.0 - bkr_rate)
-            + 0.35 * max(0.0, 1.0 - unh_rate)
-        )
-        path_tempo = max(science_path, conquest_path, diplo_cult_path)
-        tempo = path_tempo + 0.35 * min(1.0, kd_shrunk / 1.25) + 0.25 * nav_kd_norm
-        pen = 0.45 * bkr_rate + 0.55 * unh_rate + 0.40 * min(1.0, max(0.0, emb_losses) / 12.0)
-        if not cap_lost:
-            body = 2.2 * (1.0 + 0.45 * tempo) + tempo - pen
-        else:
-            body = 1.1 * (min(max(0.0, cap_t), 330.0) / 330.0) + 0.60 * tempo - pen
-        return float(win_term + body)
-    if mode == "v4_deity_balanced":
+    if mode in ("v4_deity_balanced", "v5_diverse_victory"):
         win_term = 15.0 * win + 3.0 * nt_win * max(0.0, (330.0 - end_t) / 100.0)
         alive_t = max(20.0, min(cap_t, 330.0) if cap_lost else min(end_t, 330.0))
         bkr_rate = min(1.0, max(0.0, bkr) / alive_t)
@@ -331,6 +267,22 @@ def compute_es_fitness(row: Mapping[str, Any], fitness_mode: str = "v1") -> floa
             body = 2.2 * (1.0 + 0.45 * tempo) + tempo - pen
         else:
             body = 1.1 * (min(max(0.0, cap_t), 330.0) / 330.0) + 0.60 * tempo - pen
+        if mode == "v5_diverse_victory":
+            vtype = str(row.get("victory_type") or "").strip().upper()
+            non_space_bonus = (
+                2.0
+                if (win > 0.0 and vtype in ("DOM", "DOMINATION", "DIPLO", "DIPLOMATIC", "CULT", "CULTURE"))
+                else 0.0
+            )
+            cities_cap = max(0.0, float(row.get("cities_captured") or 0.0))
+            cities_lost = max(0.0, float(row.get("cities_lost") or 0.0))
+            net_cities_cap = max(0.0, cities_cap - cities_lost)
+            conquest_bonus = (
+                0.80 * min(1.0, net_cities_cap / 2.0)
+                if (not cap_lost and kd_shrunk >= 0.75)
+                else 0.0
+            )
+            return float(win_term + non_space_bonus + body + conquest_bonus)
         return float(win_term + body)
     if mode == "v3_deity_tempo":
         win_term = 14.0 * win + 3.0 * nt_win * max(0.0, (330.0 - end_t) / 100.0)
@@ -1103,12 +1055,22 @@ def extract_es_pop_wr_pct(summary: Mapping[str, Any], difficulty: Optional[str] 
     return float(wr)
 
 
+NON_SPACE_VICTORY_TYPES: Tuple[str, ...] = (
+    "DOM",
+    "DOMINATION",
+    "DIPLO",
+    "DIPLOMATIC",
+    "CULT",
+    "CULTURE",
+)
+
+
 def summarize_es_generation_population(
     pair_summaries: Sequence[Mapping[str, Any]],
     *,
     step_meta: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Compute generation-level population health telemetry from antithetic pair summaries."""
+    """Compute generation-level population health & victory-diversity telemetry from antithetic pair summaries."""
     n_pairs = len(pair_summaries)
     n_paired_openings = sum(int(p.get("n_paired") or 0) for p in pair_summaries)
     n_paired_games = 2 * n_paired_openings
@@ -1116,6 +1078,32 @@ def summarize_es_generation_population(
     cap_kept = sum(int(p.get("plus_cap_kept") or 0) + int(p.get("minus_cap_kept") or 0) for p in pair_summaries)
     total_disc = sum(int(p.get("win_discordant") or 0) for p in pair_summaries)
     abs_deltas = [abs(float(p.get("delta_fitness_mean") or 0.0)) for p in pair_summaries]
+    win_modes: Dict[str, int] = {}
+    non_space_wins = 0
+    cities_captured_sum = 0.0
+    dows_initiated_sum = 0.0
+    for p in pair_summaries:
+        pm = p.get("win_modes")
+        if isinstance(pm, Mapping):
+            for k, v in pm.items():
+                kk = str(k).strip().upper() or "UNKNOWN"
+                win_modes[kk] = win_modes.get(kk, 0) + int(v or 0)
+        if p.get("non_space_wins") is not None:
+            non_space_wins += int(p.get("non_space_wins") or 0)
+        elif isinstance(pm, Mapping):
+            non_space_wins += sum(
+                int(v or 0)
+                for k, v in pm.items()
+                if str(k).strip().upper() in NON_SPACE_VICTORY_TYPES
+            )
+        if p.get("cities_captured_sum") is not None:
+            cities_captured_sum += float(p.get("cities_captured_sum") or 0.0)
+        elif p.get("avg_cities_captured") is not None:
+            cities_captured_sum += float(p.get("avg_cities_captured") or 0.0) * (2 * int(p.get("n_paired") or 0))
+        if p.get("dows_initiated_sum") is not None:
+            dows_initiated_sum += float(p.get("dows_initiated_sum") or 0.0)
+        elif p.get("avg_dows_initiated") is not None:
+            dows_initiated_sum += float(p.get("avg_dows_initiated") or 0.0) * (2 * int(p.get("n_paired") or 0))
     sm = dict(step_meta or {})
     return {
         "n_pairs": n_pairs,
@@ -1127,6 +1115,11 @@ def summarize_es_generation_population(
         "total_win_discordant": total_disc,
         "win_discordant_rate": round(total_disc / max(1, n_paired_openings), 5),
         "mean_abs_delta_fitness": round(float(np.mean(abs_deltas)) if abs_deltas else 0.0, 5),
+        "win_modes": dict(sorted(win_modes.items())),
+        "non_space_wins": non_space_wins,
+        "non_space_win_pct": round(100.0 * non_space_wins / wins, 3) if wins > 0 else 0.0,
+        "avg_cities_captured": round(cities_captured_sum / max(1, n_paired_games), 4),
+        "avg_dows_initiated": round(dows_initiated_sum / max(1, n_paired_games), 4),
         "delta_std": sm.get("delta_std"),
         "lm_p_sigma_ratio": sm.get("lm_p_sigma_ratio"),
         "lm_sigma_next": sm.get("lm_sigma_next"),
@@ -1768,6 +1761,10 @@ def summarize_antithetic_pair(
     plus_cap_kept = 0
     minus_cap_kept = 0
     win_discordant = 0
+    win_modes: Dict[str, int] = {}
+    non_space_wins = 0
+    cities_captured_sum = 0.0
+    dows_initiated_sum = 0.0
     by_diff_accum: Dict[str, Dict[str, Any]] = {}
     for s in common:
         rp = plus_by_seed[s]
@@ -1782,6 +1779,16 @@ def summarize_antithetic_pair(
         minus_wins += int(wm)
         if wp != wm:
             win_discordant += 1
+        for r_arm, w_arm in ((rp, wp), (rm, wm)):
+            cities_captured_sum += max(0.0, float(r_arm.get("cities_captured") or 0.0))
+            dows_initiated_sum += max(0.0, float(r_arm.get("seat_dows_initiated") or 0.0))
+            if w_arm:
+                vt = str(r_arm.get("victory_type") or "").strip().upper()
+                if not vt:
+                    vt = "TIME" if (r_arm.get("non_time_win") is False) else "UNKNOWN"
+                win_modes[vt] = win_modes.get(vt, 0) + 1
+                if vt in NON_SPACE_VICTORY_TYPES:
+                    non_space_wins += 1
         ck_p = int(not rp.get("cap_lost"))
         ck_m = int(not rm.get("cap_lost"))
         plus_cap_kept += ck_p
@@ -1830,6 +1837,10 @@ def summarize_antithetic_pair(
         "win_discordant": win_discordant,
         "plus_cap_kept": plus_cap_kept,
         "minus_cap_kept": minus_cap_kept,
+        "win_modes": dict(sorted(win_modes.items())),
+        "non_space_wins": non_space_wins,
+        "cities_captured_sum": round(cities_captured_sum, 4),
+        "dows_initiated_sum": round(dows_initiated_sum, 4),
     }
     if by_difficulty:
         out["by_difficulty"] = by_difficulty

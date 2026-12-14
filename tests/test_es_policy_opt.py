@@ -1423,9 +1423,30 @@ def test_bug252_smoke_gate_overrides_hard_harm_on_gen2() -> None:
 
 
 def test_v5_diverse_victory_fitness_dominance_and_anti_suicide() -> None:
-    """v5_diverse_victory preserves strict win dominance, rewards DOM/DIPLO/CULT wins,
-    and credits productive city captures without rewarding suicide wars."""
+    """v5_diverse_victory preserves strict win dominance, exact v4 Deity science-tempo gradients
+    (zero wonder-hoarding / zero max() masking), rewards DOM/DIPLO/CULT wins, and credits only
+    strictly gated net city captures (`not cap_lost and kd_shrunk >= 0.75`)."""
     assert "v5_diverse_victory" in es.ES_FITNESS_MODES
+
+    # 1. Strict win dominance: worst possible win > best possible loss (with full conquest bonus!) by wide margin
+    worst_win = es.compute_es_fitness({
+        "official_win": True, "non_time_win": False, "victory_type": "TIME", "end_turn": 330,
+        "cap_lost": True, "cap_loss_turn": 20, "ss_parts_added": 0, "t200_sci": 0,
+        "major_combat_kills": 0, "major_combat_losses": 50, "units_lost_embarked": 20,
+        "units_killed_naval": 0, "units_lost_naval": 20, "bankrupt_turns": 20, "unhappy_turns": 20,
+    }, "v5_diverse_victory")
+    best_loss = es.compute_es_fitness({
+        "official_win": False, "non_time_win": False, "end_turn": 330,
+        "cap_lost": False, "apollo_done_turn": 190, "ss_parts_added": 6, "t200_sci": 900,
+        "snapshots": {"t100": {"sci": 160}, "t150": {"sci": 400}},
+        "nc_turn": 60, "edu_turn": 78, "plastics_turn": 145,
+        "cities_captured": 6, "cities_lost": 0, "t200_wonders": 20, "t200_cities": 12,
+        "major_combat_kills": 100, "major_combat_losses": 0, "units_lost_embarked": 0,
+        "units_killed_naval": 40, "units_lost_naval": 0, "bankrupt_turns": 0, "unhappy_turns": 0,
+    }, "v5_diverse_victory")
+    assert worst_win > best_loss + 2.5
+
+    # 2. Legitimate non-Space wins beat equal-turn/equal-science Space wins via +2.0 additive bonus
     space_win = es.compute_es_fitness(
         {"official_win": True, "non_time_win": True, "victory_type": "SPACE", "end_turn": 255, "cap_lost": False, "t200_sci": 400, "ss_parts_added": 6, "apollo_done": True},
         "v5_diverse_victory",
@@ -1435,11 +1456,15 @@ def test_v5_diverse_victory_fitness_dominance_and_anti_suicide() -> None:
         "v5_diverse_victory",
     )
     diplo_win = es.compute_es_fitness(
-        {"official_win": True, "non_time_win": True, "victory_type": "DIPLO", "end_turn": 255, "cap_lost": False, "t200_wonders": 7, "t200_cities": 5, "t200_sci": 380},
+        {"official_win": True, "non_time_win": True, "victory_type": "DIPLO", "end_turn": 255, "cap_lost": False, "t200_sci": 400},
+        "v5_diverse_victory",
+    )
+    cult_win = es.compute_es_fitness(
+        {"official_win": True, "non_time_win": True, "victory_type": "CULT", "end_turn": 255, "cap_lost": False, "t200_sci": 400},
         "v5_diverse_victory",
     )
     strong_conquest_loss = es.compute_es_fitness(
-        {"official_win": False, "cap_lost": False, "end_turn": 220, "cities_captured": 3, "seat_dows_initiated": 1, "major_combat_kills": 30, "major_combat_losses": 12},
+        {"official_win": False, "cap_lost": False, "end_turn": 220, "cities_captured": 3, "cities_lost": 0, "seat_dows_initiated": 1, "major_combat_kills": 30, "major_combat_losses": 12},
         "v5_diverse_victory",
     )
     passive_loss = es.compute_es_fitness(
@@ -1452,6 +1477,116 @@ def test_v5_diverse_victory_fitness_dominance_and_anti_suicide() -> None:
     )
     assert dom_win > space_win > strong_conquest_loss > passive_loss > suicide_dow_loss
     assert diplo_win > space_win
+    assert cult_win > space_win
+
+
+def test_v5_diverse_victory_anti_wonder_hoarding_non_masking_and_strict_conquest_gate() -> None:
+    """Seat 3 regression: v5 must give ZERO credit for wonder-hoarding, preserve 100% of v4
+    Deity science/NC/Edu/Plastics gradients (no max() masking or T65 death floor), and strictly
+    gate conquest bonus on `not cap_lost and kd_shrunk >= 0.75 and net_cities_cap > 0`."""
+    deity_loss = {
+        "official_win": False, "cap_lost": False, "end_turn": 240,
+        "t200_sci": 320, "snapshots": {"t100": {"sci": 55}, "t150": {"sci": 160}},
+        "nc_turn": 95, "edu_turn": 110, "plastics_turn": 190,
+        "major_combat_kills": 15, "major_combat_losses": 15,
+        "bankrupt_turns": 5, "unhappy_turns": 10,
+        "t200_wonders": 0, "t200_cities": 3, "cities_captured": 0, "cities_lost": 0,
+    }
+    # Bit-identical to v4_deity_balanced when no non-space win and no net conquest
+    f_v4 = es.compute_es_fitness(deity_loss, "v4_deity_balanced")
+    f_v5 = es.compute_es_fitness(deity_loss, "v5_diverse_victory")
+    assert f_v5 == pytest.approx(f_v4, abs=1e-12)
+
+    # Zero wonder-hoarding / city-count / raw-DOW reward-hacking
+    wonder_hoarder = dict(deity_loss, t200_wonders=15, t200_cities=10, seat_dows_initiated=4)
+    assert es.compute_es_fitness(wonder_hoarder, "v5_diverse_victory") == pytest.approx(f_v5, abs=1e-12)
+
+    # T65 early death gets exact v4 fitness (no free +0.80 (1-bkr)+(1-unh) floor!)
+    t65_death = {
+        "official_win": False, "cap_lost": True, "cap_loss_turn": 65, "end_turn": 65,
+        "t200_sci": 0, "bankrupt_turns": 0, "unhappy_turns": 0, "t200_wonders": 4,
+    }
+    assert es.compute_es_fitness(t65_death, "v5_diverse_victory") == pytest.approx(
+        es.compute_es_fitness(t65_death, "v4_deity_balanced"), abs=1e-12
+    )
+
+    # Non-masking: improving nc_turn / edu_turn / plastics_turn gives identical delta in v5 as v4,
+    # EVEN when the empire also captured enemy cities!
+    conq_base = dict(deity_loss, cities_captured=2, cities_lost=0, major_combat_kills=20, major_combat_losses=16)  # kd_shrunk = 20/20 = 1.0 >= 0.75
+    conq_faster = dict(conq_base, nc_turn=68, edu_turn=85, plastics_turn=155)
+    delta_v4 = es.compute_es_fitness(conq_faster, "v4_deity_balanced") - es.compute_es_fitness(conq_base, "v4_deity_balanced")
+    delta_v5 = es.compute_es_fitness(conq_faster, "v5_diverse_victory") - es.compute_es_fitness(conq_base, "v5_diverse_victory")
+    assert delta_v4 > 0.8
+    assert delta_v5 == pytest.approx(delta_v4, abs=1e-9)
+
+    # Conquest bonus (+0.80 * min(1, net_cities_cap / 2)) strictly gated on:
+    # (a) net_cities_cap > 0 (recapturing own lost city gets 0)
+    recapture = dict(conq_base, cities_captured=2, cities_lost=2)
+    assert es.compute_es_fitness(recapture, "v5_diverse_victory") == pytest.approx(
+        es.compute_es_fitness(recapture, "v4_deity_balanced"), abs=1e-12
+    )
+    # (b) not cap_lost
+    cap_lost_conq = dict(conq_base, cap_lost=True, cap_loss_turn=200)
+    assert es.compute_es_fitness(cap_lost_conq, "v5_diverse_victory") == pytest.approx(
+        es.compute_es_fitness(cap_lost_conq, "v4_deity_balanced"), abs=1e-12
+    )
+    # (c) kd_shrunk >= 0.75 (poor K/D trade gets 0)
+    bad_kd_conq = dict(conq_base, major_combat_kills=10, major_combat_losses=16)  # 10/20 = 0.50 < 0.75
+    assert es.compute_es_fitness(bad_kd_conq, "v5_diverse_victory") == pytest.approx(
+        es.compute_es_fitness(bad_kd_conq, "v4_deity_balanced"), abs=1e-12
+    )
+    # (d) capped at +0.80 for >= 2 net cities (1 net city -> +0.40, 2+ net cities -> +0.80)
+    one_cap = dict(conq_base, cities_captured=1, cities_lost=0)
+    two_cap = dict(conq_base, cities_captured=2, cities_lost=0)
+    five_cap = dict(conq_base, cities_captured=5, cities_lost=0)
+    v4_ref = es.compute_es_fitness(one_cap, "v4_deity_balanced")
+    assert es.compute_es_fitness(one_cap, "v5_diverse_victory") == pytest.approx(v4_ref + 0.40, abs=1e-9)
+    assert es.compute_es_fitness(two_cap, "v5_diverse_victory") == pytest.approx(v4_ref + 0.80, abs=1e-9)
+    assert es.compute_es_fitness(five_cap, "v5_diverse_victory") == pytest.approx(v4_ref + 0.80, abs=1e-9)
+
+
+def test_summarize_es_generation_population_logs_victory_diversity_telemetry() -> None:
+    """summarize_antithetic_pair + summarize_es_generation_population log win_modes,
+    non_space_win_pct, avg_cities_captured, and avg_dows_initiated in pop_health."""
+    def _row(arm: str, seed: int, **kw):
+        base = dict(
+            arm=arm, seed=seed, rc=0, cp_leak=0, unhandled=0,
+            summary_valid=True, official_ended=True, missing_audit=False,
+            neural_ownership_pct=100, official_win=False, non_time_win=False,
+            cap_lost=False, cities_captured=0, seat_dows_initiated=0,
+        )
+        base.update(kw)
+        return base
+
+    p0 = es.summarize_antithetic_pair([
+        _row("challenger", 1, official_win=True, non_time_win=True, victory_type="SPACE", cities_captured=0, seat_dows_initiated=0),
+        _row("champion", 1, official_win=True, non_time_win=True, victory_type="DOM", cities_captured=3, seat_dows_initiated=2),
+        _row("challenger", 2, official_win=True, non_time_win=True, victory_type="DIPLO", cities_captured=1, seat_dows_initiated=0),
+        _row("champion", 2, official_win=False, cap_lost=True, cities_captured=0, seat_dows_initiated=1),
+    ], fitness_mode="v5_diverse_victory")
+    p1 = es.summarize_antithetic_pair([
+        _row("challenger", 3, official_win=True, non_time_win=True, victory_type="SPACE", cities_captured=0, seat_dows_initiated=0),
+        _row("champion", 3, official_win=False, cap_lost=False, cities_captured=0, seat_dows_initiated=1),
+    ], fitness_mode="v5_diverse_victory")
+
+    pop = es.summarize_es_generation_population([p0, p1])
+    assert pop["n_paired_games"] == 6
+    assert pop["wins"] == 4
+    assert pop["win_modes"] == {"DIPLO": 1, "DOM": 1, "SPACE": 2}
+    assert pop["non_space_wins"] == 2
+    assert pop["non_space_win_pct"] == pytest.approx(50.0, abs=1e-3)
+    assert pop["avg_cities_captured"] == pytest.approx(4.0 / 6.0, abs=1e-4)
+    assert pop["avg_dows_initiated"] == pytest.approx(4.0 / 6.0, abs=1e-4)
+
+    # Backwards-compatible on legacy pair summaries missing diversity fields
+    legacy_pop = es.summarize_es_generation_population([
+        {"n_paired": 4, "plus_wins": 0, "minus_wins": 0, "plus_cap_kept": 2, "minus_cap_kept": 2, "win_discordant": 0, "delta_fitness_mean": 0.1},
+    ])
+    assert legacy_pop["win_modes"] == {}
+    assert legacy_pop["non_space_win_pct"] == 0.0
+    assert legacy_pop["avg_cities_captured"] == 0.0
+    assert legacy_pop["avg_dows_initiated"] == 0.0
+
 
 
 
