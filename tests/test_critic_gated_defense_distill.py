@@ -103,3 +103,96 @@ def test_configure_cg_ndd_trainable_params_bridge_head_u1_freezes_lower_trunk():
     for blk in (0, 1, 2):
         assert not any(n.startswith(f"world_blocks.{blk}.") and "hex_bias" not in n for n in trainable_names)
     assert not any(n.startswith("mem_gru.") for n in trainable_names)
+
+
+def test_bug265_cg_ndd_eval_and_train_handle_trimmed_k_eff_candidates(tmp_path: Path):
+    """Regression test for Bug #265: _forward_logits_batch trims C=64 -> k_eff<64; def_tilt must slice [:k_eff]."""
+    from civ_ai.civ5.models.pure_civformer import export_cvfc_binary
+    import fc_train_value_critic as vc
+
+    init_cvfc = tmp_path / "init.cvfc"
+    model = PureCivFormer()
+    model.eval()
+    export_cvfc_binary(model, str(init_cvfc))
+
+    critic = vc.PureCivFormerValueCritic(model, hidden_dim=256, use_cap_risk_50t=True)
+    critic_pt = tmp_path / "critic.pt"
+    torch.save(
+        {
+            "state_dict": critic.state_dict(),
+            "hidden_dim": 256,
+            "use_cap_risk_50t": True,
+            "unfreeze_top_blocks": 1,
+        },
+        critic_pt,
+    )
+
+    shards_dir = tmp_path / "shards"
+    shards_dir.mkdir()
+    rng = np.random.default_rng(7)
+    n, l_max, c_max, k_active = 24, 16, 64, 10
+    rel_bytes = (l_max * l_max + 3) // 4
+    for s_idx in range(2):
+        cm = np.zeros((n, c_max), dtype=bool)
+        cm[:, :k_active] = True
+        sub_id = np.array([1, 3, 10, 11] * (n // 4), dtype=np.int64)
+        cand_verb = np.zeros((n, c_max), dtype=np.int64)
+        cand_verb[sub_id == 1, 0] = 4
+        cand_verb[sub_id == 3, 1] = 13
+        cand_verb[sub_id == 10, 2] = 41
+        cand_feat = np.zeros((n, c_max, 16), dtype=np.float32)
+        cand_feat[sub_id == 1, 0, 9] = 1.0
+        cand_feat[sub_id == 3, 1, 8] = 1.0
+        ep_id = np.array([s_idx * 10 + (i // 6) for i in range(n)], dtype=np.int64)
+        turn = np.array([50 + (i % 6) * 10 for i in range(n)], dtype=np.int64)
+        c20_lbl = np.where((ep_id % 2 == 0) & (turn >= 80), 1.0, 0.0).astype(np.float32)
+        c20_val = np.ones(n, dtype=bool)
+        np.savez(
+            shards_dir / f"shard_{s_idx:02d}.npz",
+            world_feat=rng.normal(size=(n, l_max, 24)).astype(np.float32),
+            world_type=rng.integers(0, 8, size=(n, l_max), dtype=np.int64),
+            world_mask=np.ones((n, l_max), dtype=bool),
+            world_len=np.full(n, l_max, dtype=np.int64),
+            world_hex_qr=np.zeros((n, l_max, 2), dtype=np.int64),
+            world_rel_packed=np.zeros((n, rel_bytes), dtype=np.uint8),
+            mem_prev=np.zeros((n, 64), dtype=np.float32),
+            act_feat=np.zeros((n, 16), dtype=np.float32),
+            act_qr=np.zeros((n, 2), dtype=np.int64),
+            sub_id=sub_id,
+            cand_feat=cand_feat,
+            cand_verb=cand_verb,
+            cand_ptr=np.zeros((n, c_max), dtype=np.int64),
+            cand_rel_qr=np.zeros((n, c_max, 2), dtype=np.int64),
+            cand_mask=cm,
+            map_w=np.full(n, 64, dtype=np.int64),
+            diff_id=np.full(n, 5, dtype=np.uint8),
+            cf_group_id=np.full(n, 1000 + s_idx, dtype=np.int64),
+            episode_id=ep_id,
+            turn=turn,
+            source_seed=np.full(n, 1000 + s_idx, dtype=np.int64),
+            seed=np.full(n, 1000 + s_idx, dtype=np.int64),
+            official_outcome=np.zeros(n, dtype=np.float32),
+            cap_risk_20t_label=c20_lbl,
+            cap_risk_20t_valid=c20_val,
+        )
+
+    out_dir = tmp_path / "out"
+    summary = cg.train_cg_ndd(
+        init_checkpoint=init_cvfc,
+        critic_checkpoint=critic_pt,
+        critic_base_checkpoint=init_cvfc,
+        shards_dir=shards_dir,
+        out_dir=out_dir,
+        scope="bridge_head_u1",
+        holdout_shards=1,
+        epochs=1,
+        batch_size=8,
+        tau_lo=0.5,
+        tau_hi=0.9,
+        gate_mode="quantile",
+        device_str="cpu",
+    )
+    assert Path(summary["out_cvfc"]).is_file()
+    assert "combined_buy_prod" in summary["final"]
+    assert summary["final"]["combined_buy_prod"]["n_risk50"] > 0
+    assert summary["final"]["combined_buy_prod"]["n_peace"] > 0

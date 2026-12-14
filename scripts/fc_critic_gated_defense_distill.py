@@ -433,7 +433,8 @@ def evaluate_cg_ndd_holdout(
                 kl_i = (p_i * (log_i - log_s)).masked_fill(~cm, 0.0).sum(dim=-1).clamp_min(0.0).cpu().numpy()
                 agree = (s_m.argmax(dim=-1) == i_m.argmax(dim=-1)).cpu().numpy()
 
-                dt_t = torch.from_numpy(def_tilt[idx]).to(device=device)
+                k_eff = int(s_logits.shape[1])
+                dt_t = torch.from_numpy(def_tilt[idx, :k_eff]).to(device=device)
                 p_def_s = (p_s * dt_t).sum(dim=-1).cpu().numpy()
                 p_def_i = (p_i * dt_t).sum(dim=-1).cpu().numpy()
 
@@ -638,7 +639,8 @@ def train_cg_ndd(
                 with torch.no_grad():
                     i_logits, cm = de._forward_logits_batch(init_model, batch, idx, device=device, use_bf16=use_bf16)
                 s_logits, _ = de._forward_logits_batch(student, batch, idx, device=device, use_bf16=use_bf16)
-                dt = torch.from_numpy(batch["def_tilt"][idx]).to(device=device)
+                k_eff = int(s_logits.shape[1])
+                dt = torch.from_numpy(batch["def_tilt"][idx, :k_eff]).to(device=device)
                 rg = torch.from_numpy(batch["risk_gate"][idx]).to(device=device)
                 sub_t = torch.from_numpy(batch["sub_id"][idx].astype(np.int64)).to(device=device)
 
