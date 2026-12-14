@@ -127,7 +127,8 @@ def _run_local_game(
     env.update(env_map)
     env["CIV5_FULL_CONTROL_MASK"] = "1"
     env["CIV5_FC_WEIGHTS"] = str(checkpoint)
-    env["CIV5_FC_TEMP"] = "0.000"
+    if not str(env.get("CIV5_FC_TEMP") or "").strip():
+        env["CIV5_FC_TEMP"] = "0.000"
     env["CIV5_FC_FEAT_SCHEMA"] = "2"
     env["CIV5_VARIANT_MASK"] = "1"
     env["CIV5_NN_OPPONENT_HANDICAP"] = "HANDICAP_KING"
@@ -685,6 +686,7 @@ def certify_arm(
         needs_single_parity = bool(
             env_map.get("CIV5_FC_ENSEMBLE_WEIGHTS")
             or env_map.get("CIV5_FC_PLAN_BIAS")
+            or (str(env_map.get("CIV5_FC_MACRO_EPS") or "").strip() not in ("", "0", "0.0", "0.000"))
             or (env_map.get("CIV5_FC_TEMP") not in (None, "", "0", "0.0", "0.000"))
         )
         if needs_single_parity:
@@ -698,6 +700,7 @@ def certify_arm(
                 "CIV5_FC_PLAN_START_TURN",
                 "CIV5_FC_PLAN_END_TURN",
                 "CIV5_FC_PLAN_SUB_MASK",
+                "CIV5_FC_MACRO_EPS",
                 "CIV5_FC_SEED",
             ):
                 single_env.pop(_k, None)

@@ -454,8 +454,20 @@ end)
                     script.write_text(lua_src)
                 env = dict(cert.BASE_ENV, CIV5_FC_PATH2_WORKERS="0", CIV5_FC_FCT1_PATH=str(path),
                            CIV5_FC_RECORD_BC_PATH=str(work / "choices.jsonl"))
-                # Bug #197: the frontier probe must run the arm under test, not BASE_ENV defaults.
-                for knob in ("CIV5_FC_PATH2_TACTICS", "CIV5_FC_PATH2_DIPLO"):
+                # Bug #197 & #259: the frontier probe must run the exact arm under test (including
+                # plan-bias, SUB-mask, MACRO_EPS, seed, and temp), not greedy BASE_ENV defaults.
+                for knob in (
+                    "CIV5_FC_PATH2_TACTICS",
+                    "CIV5_FC_PATH2_DIPLO",
+                    "CIV5_FC_PLAN_BIAS",
+                    "CIV5_FC_PLAN_BIAS_STRENGTH",
+                    "CIV5_FC_PLAN_START_TURN",
+                    "CIV5_FC_PLAN_END_TURN",
+                    "CIV5_FC_PLAN_SUB_MASK",
+                    "CIV5_FC_MACRO_EPS",
+                    "CIV5_FC_SEED",
+                    "CIV5_FC_TEMP",
+                ):
                     if os.environ.get(knob) is not None:
                         env[knob] = os.environ[knob]
                 if mode != "primary":
@@ -1150,6 +1162,65 @@ def test_bug254_assert_binary_supports_plan_bias_and_bug255_ensemble_delim(tmp_p
     with pytest.raises(ValueError, match="colon-separated"):
         fleet.parse_local_ensemble_weights({"CIV5_FC_ENSEMBLE_WEIGHTS": f"{a},{b}"})
     assert fleet.parse_local_ensemble_weights({"CIV5_FC_ENSEMBLE_WEIGHTS": f"{a}:{b}"}) == [a.resolve(), b.resolve()]
+
+
+def test_bug259_local_fow_cert_preserves_nonzero_temp_and_macro_eps(tmp_path, monkeypatch):
+    """Bug #259: fc_local_fow_cert._run_local_game must NOT overwrite CIV5_FC_TEMP='0.000'
+    when certifying stochastic / CIV5_FC_MACRO_EPS arms, and must default to '0.000' when unset.
+    """
+    captured_envs = []
+
+    def _fake_run(cmd, env=None, **kw):
+        captured_envs.append(dict(env or {}))
+
+        class _Res:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        return _Res()
+
+    monkeypatch.setattr(cert.subprocess, "run", _fake_run)
+    monkeypatch.setattr(cert.shutil, "copyfile", lambda src, dst: Path(dst).write_bytes(b""))
+    monkeypatch.setattr(cert.fc_eval, "_discover_lua_flags", lambda p: [])
+
+    fake_bin = tmp_path / "civ5-fake"
+    fake_bin.write_bytes(b"")
+    fake_ckpt = tmp_path / "ckpt.cvfc"
+    fake_ckpt.write_bytes(b"")
+
+    # 1. Explicit non-zero temp + MACRO_EPS + SEED must be preserved
+    cert._run_local_game(
+        tmp_path / "g1",
+        binary=fake_bin,
+        checkpoint=fake_ckpt,
+        seed=991022,
+        map_name="Pangaea",
+        turns=5,
+        env_map={
+            "CIV5_FC_TEMP": "0.250",
+            "CIV5_FC_MACRO_EPS": "0.15",
+            "CIV5_FC_PLAN_SUB_MASK": "4096",
+            "CIV5_FC_SEED": "10931",
+        },
+    )
+    assert captured_envs[-1]["CIV5_FC_TEMP"] == "0.250"
+    assert captured_envs[-1]["CIV5_FC_MACRO_EPS"] == "0.15"
+    assert captured_envs[-1]["CIV5_FC_PLAN_SUB_MASK"] == "4096"
+    assert captured_envs[-1]["CIV5_FC_SEED"] == "10931"
+
+    # 2. Unset temp still defaults cleanly to "0.000"
+    cert._run_local_game(
+        tmp_path / "g2",
+        binary=fake_bin,
+        checkpoint=fake_ckpt,
+        seed=991022,
+        map_name="Pangaea",
+        turns=5,
+        env_map={},
+    )
+    assert captured_envs[-1]["CIV5_FC_TEMP"] == "0.000"
+
 
 
 
