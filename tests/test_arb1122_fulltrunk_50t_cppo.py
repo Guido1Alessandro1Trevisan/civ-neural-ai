@@ -49,3 +49,17 @@ def test_arb1122_evaluate_causal_gate_reads_t60_260() -> None:
     # Fails cleanly if real and perm collapse to high cosine
     cg_bad = mod.evaluate_causal_gate(fv_r, fv_p, {"cos_all": 0.45, "cos_head": 0.45}, stats)
     assert cg_bad["pass_causal_gate"] is False
+
+
+def test_war_t115_probe_set_registered_and_non_protected() -> None:
+    import fc_local_fow_cert as fow_cert
+
+    assert "war_t115" in fow_cert.PROBE_SETS
+    probes = fow_cert.PROBE_SETS["war_t115"]
+    assert len(probes) == 6
+    assert {m for _, m, _ in probes} == {"Pangaea", "Continents", "Archipelago"}
+    for seed, _, _ in probes:
+        assert not (970001 <= seed <= 970072)
+        assert not (900001 <= seed <= 900036)
+    src = (ROOT / "runs/arb1122_fulltrunk_50t_cppo_2xa100/launch_2xa100.py").read_text(encoding="utf-8")
+    assert "WAR_T115_PROBES" in src

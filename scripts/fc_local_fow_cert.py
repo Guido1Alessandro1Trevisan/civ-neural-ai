@@ -104,11 +104,20 @@ WAR_T65_PROBES: List[Tuple[int, str, int]] = [
     (960050, "Continents", 95),
     (991040, "Pangaea", 45),
 ]
+WAR_T115_PROBES: List[Tuple[int, str, int]] = [
+    (991022, "Pangaea", 115),
+    (960001, "Pangaea", 40),
+    (960003, "Archipelago", 40),
+    (960030, "Pangaea", 90),
+    (960050, "Continents", 95),
+    (991040, "Pangaea", 55),
+]
 PROBE_SETS: Dict[str, List[Tuple[int, str, int]]] = {
     "war_mid": WAR_MID_PROBES,
     "primary": DEFAULT_PROBES,
     "alt_3map": ALT_3MAP_PROBES,
     "war_t65": WAR_T65_PROBES,
+    "war_t115": WAR_T115_PROBES,
 }
 
 
