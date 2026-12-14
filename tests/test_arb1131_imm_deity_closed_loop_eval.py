@@ -136,3 +136,47 @@ def test_bug296_arb1131_certify_local_v17_strict_real_fow_api(monkeypatch, tmp_p
     assert len(seen) == 5
     assert seen[0]["key"].endswith("_war_t115")
     assert cache.is_file()
+
+
+def test_arb1131_strict_cert_fallback_selects_certified_prior_gen(monkeypatch, tmp_path: Path):
+    """If best_gen fails strict v17 cert, fall back to gen03 ONLY if strictly certified; fail closed if none pass."""
+    mod = _load_mod()
+    for g in (2, 3, 4):
+        d = tmp_path / f"gen{g:02d}"
+        d.mkdir()
+        (d / "es_real.cvfc").write_bytes(f"CVFC_G{g}".encode())
+    st1130 = tmp_path / "state.json"
+    st1130.write_text(json.dumps({
+        "gens_completed": 4,
+        "best_gen": 4,
+        "stop_reason": "completed_all_gens",
+        "recommend_skip_final_eval": False,
+        "best_cvfc": str(tmp_path / "gen04" / "es_real.cvfc"),
+    }), encoding="utf-8")
+
+    calls = []
+
+    def _fake_cert_g3_pass(ckpt: Path, cache: Path, tag: str):
+        calls.append(tag)
+        ok = tag.endswith("g03")
+        return {"ok": ok, "ckpt": str(ckpt), "probe_set": "alt_3map" if ok else "war_t115"}
+
+    monkeypatch.setattr(mod, "certify_local_v17_strict", _fake_cert_g3_pass)
+    arms, diag = mod.discover_imm_deity_arms(
+        arb1129_summary_path=tmp_path / "missing_1129.json",
+        arb1130_state_path=st1130,
+        run_cert_if_needed=True,
+    )
+    assert calls == ["arb1130_g04", "arb1130_g03"]
+    assert any(a["name"] == "imm_deity_ges_g03" and a["role"] == "challenger_arb1130_ges_cert_fallback" for a in arms)
+    assert diag["arb1130"]["selected_gen"] == 3
+
+    # If ALL gens fail strict cert -> fail closed (control only)
+    monkeypatch.setattr(mod, "certify_local_v17_strict", lambda ckpt, cache, tag: {"ok": False})
+    arms_fail, _ = mod.discover_imm_deity_arms(
+        arb1129_summary_path=tmp_path / "missing_1129.json",
+        arb1130_state_path=st1130,
+        run_cert_if_needed=True,
+    )
+    assert [a["name"] for a in arms_fail] == ["tight_awr_perm"]
+
