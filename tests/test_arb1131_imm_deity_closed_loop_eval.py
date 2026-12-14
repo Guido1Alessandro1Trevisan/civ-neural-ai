@@ -110,3 +110,29 @@ def test_arb1131_paired_stats_exact():
     assert p["n_paired"] == 3
     assert p["win_gained"] == 1 and p["win_lost"] == 0
     assert p["cap_gained"] == 2 and p["cap_lost"] == 0
+
+
+def test_bug296_arb1131_certify_local_v17_strict_real_fow_api(monkeypatch, tmp_path: Path):
+    """Bug #296: verify certify_local_v17_strict uses real fc_local_fow_cert.certify_arm
+    and valid probe constants (not nonexistent FRONTIER_WATER_PROBES/run_local_fow_certificate)."""
+    import inspect
+    import fc_local_fow_cert as fow_cert
+
+    mod = _load_mod()
+    sig = inspect.signature(fow_cert.certify_arm)
+    seen = []
+
+    def _fake_certify_arm(**kwargs):
+        sig.bind(**kwargs)
+        seen.append(kwargs)
+        return {"passed": False, "reasons": ["mock"], "parity": {"max_abs_diff": 1e-6}}
+
+    monkeypatch.setattr(mod.fow_cert, "certify_arm", _fake_certify_arm)
+    fake_ckpt = tmp_path / "ges.cvfc"
+    fake_ckpt.write_bytes(b"CVFC")
+    cache = tmp_path / "cert_cache.json"
+    out = mod.certify_local_v17_strict(fake_ckpt, cache, "unit_test")
+    assert out["ok"] is False
+    assert len(seen) == 5
+    assert seen[0]["key"].endswith("_war_t115")
+    assert cache.is_file()

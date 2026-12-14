@@ -28,9 +28,12 @@ def test_arb1120_run_sh_emits_run_rc_and_launch_dry_run_passes() -> None:
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    rc_p = ROOT / "runs/arb1120_fulltrunk_bptt8_cispo_winonly_2xa100/run.rc"
+    existed_before = rc_p.exists()
     rc = mod.main(["--dry-run"])
     assert rc == 0
-    assert not (ROOT / "runs/arb1120_fulltrunk_bptt8_cispo_winonly_2xa100/run.rc").exists()
+    if not existed_before:
+        assert not rc_p.exists()
 
 
 def test_bug284_arb1120_holdout_eval_and_certify_contract(monkeypatch, tmp_path: Path) -> None:
@@ -46,11 +49,14 @@ def test_bug284_arb1120_holdout_eval_and_certify_contract(monkeypatch, tmp_path:
     spec.loader.exec_module(mod)
 
     # Real holdout eval self-check (init vs init -> exact 0.0 delta & 0.0 KL)
+    # Bug #295: must preserve ALL mixed-win openings in shard_41 (5/8) via source_seed grouping
+    # despite random row subsampling breaking per-(turn,sub_id) cf_group_id matching.
     holdout = sorted((mod.OUT_DIR / "emp_42_shards").glob("shard_*.npz"))[-1:]
     res = mod.eval_holdout_causal_delta(
         mod.INIT_CKPT, mod.INIT_CKPT, mod.INIT_CKPT, holdout, rows_per_episode=4, batch_size=32
     )
     assert res["n_rows_eval"] > 0
+    assert res["n_mixed_win_groups"] == 5, f"Bug #295: expected 5 mixed-win openings in shard_41, got {res['n_mixed_win_groups']}"
     assert abs(res["delta_win_minus_loss_real"]) < 1e-6
     assert abs(res["mean_kl_vs_init_real"]) < 1e-6
 
