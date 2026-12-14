@@ -212,6 +212,66 @@ def compute_fow_horizon_score(row: Mapping[str, Any]) -> float:
     return round(float(score), 4)
 
 
+DEFAULT_EI_RESEED_BUCKETS: Tuple[str, ...] = (
+    "ei_reseed_pos",
+    "ei_reseed_neg_greedy",
+    "ei_ctrl_k1",
+)
+
+
+def _handicap_to_diff_id(handicap: str) -> int:
+    h = str(handicap or "").strip().upper()
+    if "PRINCE" in h:
+        return 0
+    if "KING" in h:
+        return 1
+    if "EMPEROR" in h:
+        return 2
+    if "IMMORTAL" in h:
+        return 3
+    if "DEITY" in h:
+        return 4
+    return 1
+
+
+def _handicap_to_name(handicap: str) -> str:
+    h = str(handicap or "").strip().upper()
+    if h.startswith("HANDICAP_"):
+        return h[len("HANDICAP_"):].lower()
+    return h.lower() or "king"
+
+
+def parse_handicap_specs(
+    opp_handicap: str,
+    default_seeds_per_map: int,
+    seed_base: int,
+) -> List[Tuple[str, int, int]]:
+    """Parse single handicap ('HANDICAP_EMPEROR') or mixed spec ('HANDICAP_EMPEROR:16,HANDICAP_IMMORTAL:8').
+
+    Returns list of `(handicap, seeds_per_map, block_seed_base)` with strictly disjoint seed blocks.
+    """
+    raw = str(opp_handicap or "HANDICAP_KING").strip()
+    if ":" not in raw and "," not in raw:
+        return [(raw, int(default_seeds_per_map), int(seed_base))]
+    specs: List[Tuple[str, int, int]] = []
+    cur_base = int(seed_base)
+    for part in raw.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if ":" in part:
+            h_name, spm_s = part.split(":", 1)
+            spm = int(spm_s.strip())
+        else:
+            h_name, spm = part, int(default_seeds_per_map)
+        h_name = h_name.strip()
+        if not h_name.upper().startswith("HANDICAP_"):
+            h_name = f"HANDICAP_{h_name.upper()}"
+        specs.append((h_name, spm, cur_base))
+        cur_base += max(1000, spm * 3 + 100)
+    return specs
+
+
 def run_segment_rollout(
     *,
     env: Dict[str, str],
@@ -228,6 +288,8 @@ def run_segment_rollout(
     record_fct1: bool = False,
     ep_id_base: int = 0,
     reseed: bool = False,
+    unit_order_keep_prob: float = 0.25,
+    diff_id: int = 1,
 ) -> Dict[str, Any]:
     t0 = time.monotonic()
     shm_root = Path("/dev/shm") if Path("/dev/shm").is_dir() else Path(tempfile.gettempdir())
@@ -437,7 +499,7 @@ def run_segment_rollout(
                 fct1,
                 {0: 0.0, max(1, end_turn): 0.0},
                 seed=int(seed),
-                unit_order_keep_prob=0.25,
+                unit_order_keep_prob=float(unit_order_keep_prob),
                 micro_keep_prob=1.0,
                 rng=np.random.default_rng((int(seed) * 97 + int(ep_id_base)) & 0x7FFFFFFF),
                 siege_keep_all=False,
@@ -448,7 +510,7 @@ def run_segment_rollout(
                 rec["done"] = False
                 rec["episode_id"] = ep_id
                 rec["ret"] = float(1.0 if not cap_lost else 0.0)
-                rec["diff_id"] = 1
+                rec["diff_id"] = int(diff_id)
                 rec["behavior_temp"] = 1.0
                 rec["cap_risk_20t_label"] = float(1.0 if cap_lost else 0.0)
                 rec["cap_risk_20t_valid"] = True
@@ -699,8 +761,11 @@ def run_receding_horizon_game(
     opp_handicap: str = "HANDICAP_KING",
     use_v26_env: bool = False,
     reseed_verify: bool = False,
+    record_ei_reseed: bool = False,
+    unit_order_keep_prob: float = 1.0,
 ) -> Dict[str, Any]:
     t0 = time.monotonic()
+    diff_id = _handicap_to_diff_id(opp_handicap)
     v26_env: Dict[str, str] = {}
     if use_v26_env:
         v26_env = fleet.build_canonical_v26_engine_env({})
@@ -738,6 +803,7 @@ def run_receding_horizon_game(
     reseed_checked = 0
     reseed_retained = 0
     reseed_margin_sum = 0.0
+    ei_buckets: Dict[str, List[Dict[str, Any]]] = {k: [] for k in DEFAULT_EI_RESEED_BUCKETS}
 
     try:
         seg_idx = 0
@@ -776,6 +842,10 @@ def run_receding_horizon_game(
                     save_turn=target_turn,
                     save_out=so,
                     timeout_sec=180.0,
+                    record_fct1=bool(record_ei_reseed),
+                    ep_id_base=seg_idx * 10 + ci,
+                    unit_order_keep_prob=float(unit_order_keep_prob),
+                    diff_id=diff_id,
                 )
                 return ci, res, so
 
@@ -903,6 +973,43 @@ def run_receding_horizon_game(
                 "term_cities": best_r.get("term_cities"),
             })
 
+            if record_ei_reseed:
+                best_recs = best_r.pop("_recs", None) or []
+                greedy_recs = (cand_results[0][1].pop("_recs", None) or []) if best_ci != 0 else []
+                for _ci_drop, _r_drop, _s_drop in cand_results:
+                    _r_drop.pop("_recs", None)
+                grp_id = int(seed) * 100 + int(seg_idx)
+                if len(temps) == 1:
+                    ep_ctrl = int(seed) * 1000 + int(seg_idx) * 10 + 3
+                    for rec in best_recs:
+                        rec["episode_id"] = ep_ctrl
+                        rec["cf_group_id"] = grp_id
+                        rec["cf_score"] = 0.0
+                        rec["behavior_temp"] = 0.0
+                        rec["diff_id"] = diff_id
+                        rec["done"] = False
+                    ei_buckets["ei_ctrl_k1"].extend(best_recs)
+                elif best_ci != 0 and seg_reseed_margin is not None and seg_reseed_margin > 0.0:
+                    ep_pos = int(seed) * 1000 + int(seg_idx) * 10 + 1
+                    pos_temp = float(temps[best_ci])
+                    for rec in best_recs:
+                        rec["episode_id"] = ep_pos
+                        rec["cf_group_id"] = grp_id
+                        rec["cf_score"] = float(seg_reseed_margin)
+                        rec["behavior_temp"] = pos_temp
+                        rec["diff_id"] = diff_id
+                        rec["done"] = False
+                    ei_buckets["ei_reseed_pos"].extend(best_recs)
+                    ep_neg = int(seed) * 1000 + int(seg_idx) * 10 + 2
+                    for rec in greedy_recs:
+                        rec["episode_id"] = ep_neg
+                        rec["cf_group_id"] = grp_id
+                        rec["cf_score"] = float(-seg_reseed_margin)
+                        rec["behavior_temp"] = 0.0
+                        rec["diff_id"] = diff_id
+                        rec["done"] = False
+                    ei_buckets["ei_reseed_neg_greedy"].extend(greedy_recs)
+
             if best_r.get("official_win"):
                 official_win = True
             if best_r.get("dead"):
@@ -921,12 +1028,14 @@ def run_receding_horizon_game(
             shutil.rmtree(seg_dir, ignore_errors=True)
             seg_idx += 1
 
-        return {
+        out_row: Dict[str, Any] = {
             "ok": True,
             "rc": 0,
             "arm": arm,
             "seed": int(seed),
             "map": map_name,
+            "opp_handicap": str(opp_handicap),
+            "difficulty": _handicap_to_name(opp_handicap),
             "end_turn": int(cur_turn),
             "official_win": bool(official_win),
             "winner": winner,
@@ -960,6 +1069,24 @@ def run_receding_horizon_game(
             "seg_trace": seg_trace,
             "wall_s": round(time.monotonic() - t0, 2),
         }
+        if record_ei_reseed:
+            final_outcome = int(1 if official_win else (0 if not cap_lost_any else -1))
+            final_ret = float(1.0 if official_win else (0.5 if not cap_lost_any else 0.0))
+            ei_counts: Dict[str, int] = {}
+            for bname, brecs in ei_buckets.items():
+                per_ep_idx: Dict[int, int] = {}
+                for rec in brecs:
+                    ep_id = int(rec["episode_id"])
+                    idx_r = per_ep_idx.get(ep_id, 0)
+                    per_ep_idx[ep_id] = idx_r + 1
+                    rec["official_outcome"] = final_outcome
+                    rec["ret"] = final_ret
+                    rec["cap_risk_20t_label"] = float(1.0 if cap_lost_any else 0.0)
+                    rec["decision_id"] = int(ep_id * 100_000 + idx_r)
+                ei_counts[bname] = len(brecs)
+            out_row["ei_rec_counts"] = ei_counts
+            out_row["_ei_recs"] = ei_buckets
+        return out_row
     finally:
         shutil.rmtree(sdir, ignore_errors=True)
 
@@ -1117,28 +1244,37 @@ def run_worker(args: argparse.Namespace) -> None:
                 rows = list(ex.map(_run_mp, my_jobs_mp))
     elif args.exp == "receding-search":
         seed_base = int(getattr(args, "seed_base", 8600001))
-        opp_handicap = str(getattr(args, "opp_handicap", "HANDICAP_KING") or "HANDICAP_KING")
+        opp_handicap_raw = str(getattr(args, "opp_handicap", "HANDICAP_KING") or "HANDICAP_KING")
         use_v26_env = bool(getattr(args, "use_v26_env", False))
         reseed_verify = bool(getattr(args, "reseed_verify", False))
-        seeds18 = make_matched_king_seeds(int(args.seeds_per_map), seed_base=seed_base)
+        record_ei_reseed = bool(getattr(args, "record_ei_reseed", False))
+        unit_keep_prob = float(getattr(args, "unit_keep_prob", 1.0))
+        if record_ei_reseed and not reseed_verify:
+            reseed_verify = True
+        h_specs = parse_handicap_specs(opp_handicap_raw, int(args.seeds_per_map), seed_base)
         protected = set(range(900001, 900037)) | set(range(970001, 970073))
-        if {s for s, _ in seeds18} & protected:
-            raise ValueError(f"Refusing to run receding-search on protected seeds (seed_base={seed_base})")
-        jobs_s: List[Tuple[str, int, str, Tuple[float, ...]]] = []
-        for s, m in make_matched_king_seeds(max(1, int(getattr(args, "ctrl_seeds_per_map", 1))), seed_base=seed_base):
-            jobs_s.append(("receding_greedy_k1_ctrl", s, m, (0.0,)))
-        for s, m in seeds18:
-            jobs_s.append(("receding_fow_k6", s, m, DEFAULT_SEARCH_TEMPS))
+        jobs_s: List[Tuple[str, int, str, Tuple[float, ...], str]] = []
+        ctrl_spm_arg = int(getattr(args, "ctrl_seeds_per_map", 1))
+        for h_name, spm, block_base in h_specs:
+            seeds_blk = make_matched_king_seeds(spm, seed_base=block_base)
+            if {s for s, _ in seeds_blk} & protected:
+                raise ValueError(f"Refusing to run receding-search on protected seeds (seed_base={block_base})")
+            ctrl_spm = spm if (len(h_specs) > 1 and ctrl_spm_arg >= int(args.seeds_per_map)) else min(spm, max(1, ctrl_spm_arg))
+            for s, m in make_matched_king_seeds(ctrl_spm, seed_base=block_base):
+                jobs_s.append(("receding_greedy_k1_ctrl", s, m, (0.0,), h_name))
+            for s, m in seeds_blk:
+                jobs_s.append(("receding_fow_k6", s, m, DEFAULT_SEARCH_TEMPS, h_name))
         my_jobs_s = [j for i, j in enumerate(jobs_s) if (i % n_sh) == si]
         print(
             f"[p0-ceiling shard {si}/{n_sh}] receding-search jobs={len(my_jobs_s)} "
-            f"(base={seed_base}, handicap={opp_handicap}, v26={use_v26_env}, reseed_verify={reseed_verify})",
+            f"(base={seed_base}, handicap={opp_handicap_raw}, v26={use_v26_env}, "
+            f"reseed_verify={reseed_verify}, record_ei_reseed={record_ei_reseed})",
             flush=True,
         )
         outer_w = max(1, min(len(my_jobs_s), max(1, int(args.workers) // 6)))
 
-        def _run_s(job: Tuple[str, int, str, Tuple[float, ...]]) -> Dict[str, Any]:
-            arm, seed, map_name, temps = job
+        def _run_s(job: Tuple[str, int, str, Tuple[float, ...], str]) -> Dict[str, Any]:
+            arm, seed, map_name, temps, h_name = job
             return run_receding_horizon_game(
                 seed=seed,
                 map_name=map_name,
@@ -1152,14 +1288,29 @@ def run_worker(args: argparse.Namespace) -> None:
                 lua_flags=lua_flags,
                 checkpoint=args.checkpoint,
                 inner_workers=min(6, max(1, int(args.workers) // max(1, outer_w))),
-                opp_handicap=opp_handicap,
+                opp_handicap=h_name,
                 use_v26_env=use_v26_env,
                 reseed_verify=reseed_verify and (len(temps) > 1),
+                record_ei_reseed=record_ei_reseed,
+                unit_order_keep_prob=unit_keep_prob,
             )
 
         if my_jobs_s:
             with concurrent.futures.ThreadPoolExecutor(max_workers=outer_w) as ex:
-                rows = list(ex.map(_run_s, my_jobs_s))
+                raw_rows = list(ex.map(_run_s, my_jobs_s))
+            ei_agg: Dict[str, List[Dict[str, Any]]] = {k: [] for k in DEFAULT_EI_RESEED_BUCKETS}
+            for r in raw_rows:
+                eb = r.pop("_ei_recs", None)
+                if isinstance(eb, dict):
+                    for k, v in eb.items():
+                        if v:
+                            ei_agg.setdefault(k, []).extend(v)
+                rows.append(r)
+            if record_ei_reseed:
+                for bname, brecs in ei_agg.items():
+                    if brecs:
+                        worker_mod.pack_31key_batch_npz(brecs, out_dir / f"train_{bname}_shard_{si:02d}.npz")
+                        print(f"[p0-ceiling shard {si}] packed train_{bname}: {len(brecs)} recs", flush=True)
     else:
         raise ValueError(f"Unknown --exp: {args.exp}")
 
@@ -1245,6 +1396,22 @@ def summarize_p0(out_dir: Path, *, baseline_h10_dir: Optional[Path] = None) -> D
             }
     if reseed_summary:
         summary["reseed_verification"] = reseed_summary
+    diffs = sorted({str(r.get("difficulty") or "") for r in rows if r.get("difficulty")})
+    if len(diffs) > 1:
+        by_diff: Dict[str, Any] = {}
+        for dname in diffs:
+            d_rows = [r for r in rows if r.get("difficulty") == dname]
+            d_by_arm = {a: [r for r in d_rows if r["arm"] == a] for a in sorted({str(r["arm"]) for r in d_rows})}
+            entry: Dict[str, Any] = {
+                "arms": {a: h10.summarize_arm_rows(rs) for a, rs in d_by_arm.items()},
+            }
+            if d_by_arm.get("receding_greedy_k1_ctrl"):
+                entry["paired_vs_segmented_k1_ctrl"] = {
+                    a: h10.summarize_paired_vs_base(d_by_arm["receding_greedy_k1_ctrl"], rs)
+                    for a, rs in d_by_arm.items() if a != "receding_greedy_k1_ctrl"
+                }
+            by_diff[dname] = entry
+        summary["by_difficulty"] = by_diff
     return summary
 
 
@@ -1337,6 +1504,8 @@ def launch_fleet(args: argparse.Namespace) -> int:
                     f"--opp-handicap {str(getattr(args, 'opp_handicap', 'HANDICAP_KING'))} "
                     f"{'--use-v26-env ' if getattr(args, 'use_v26_env', False) else ''}"
                     f"{'--reseed-verify ' if getattr(args, 'reseed_verify', False) else ''}"
+                    f"{'--record-ei-reseed ' if getattr(args, 'record_ei_reseed', False) else ''}"
+                    f"--unit-keep-prob {float(getattr(args, 'unit_keep_prob', 1.0)):.3f} "
                     f"--workers {int(args.workers)}"
                 )
                 r = subprocess.run([*fleet._ssh_base(ip), remote_cmd], capture_output=True, text=True, timeout=3000)
@@ -1354,6 +1523,12 @@ def launch_fleet(args: argparse.Namespace) -> int:
                             fleet._scp_from(ip, f"{rr}/out/train_{aname}_shard_{si:02d}.npz", out_dir / f"train_{aname}_shard_{si:02d}.npz")
                         except Exception:
                             pass
+                if bool(getattr(args, "record_ei_reseed", False)):
+                    for bname in DEFAULT_EI_RESEED_BUCKETS:
+                        try:
+                            fleet._scp_from(ip, f"{rr}/out/train_{bname}_shard_{si:02d}.npz", out_dir / f"train_{bname}_shard_{si:02d}.npz")
+                        except Exception:
+                            pass
                 return {"shard": si, "vm": info["name"], "rc": r.returncode, "pulled": pulled}
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(shard_pairs)) as ex:
@@ -1366,6 +1541,11 @@ def launch_fleet(args: argparse.Namespace) -> int:
                     parts = sorted(out_dir.glob(f"train_{aname}_shard_*.npz"))
                     if parts:
                         merged_train[aname] = ei.merge_npz_files(parts, out_dir / f"train_{aname}.npz")
+            if bool(getattr(args, "record_ei_reseed", False)):
+                for bname in DEFAULT_EI_RESEED_BUCKETS:
+                    parts = sorted(out_dir.glob(f"train_{bname}_shard_*.npz"))
+                    if parts:
+                        merged_train[bname] = ei.merge_npz_files(parts, out_dir / f"train_{bname}.npz")
             summary = summarize_p0(out_dir)
             summary["exp"] = args.exp
             summary["seed_base"] = int(args.seed_base)
@@ -1408,9 +1588,11 @@ def main() -> int:
     ap.add_argument("--num-shards", type=int, default=1)
     ap.add_argument("--only-shards", default="", help="Comma-separated shard indices to rerun")
     ap.add_argument("--total-shards", type=int, default=0, help="Total shard count when using --only-shards")
-    ap.add_argument("--opp-handicap", default="HANDICAP_KING", help="Opponent handicap (e.g. HANDICAP_KING, HANDICAP_EMPEROR)")
+    ap.add_argument("--opp-handicap", default="HANDICAP_KING", help="Opponent handicap (e.g. HANDICAP_EMPEROR or HANDICAP_EMPEROR:16,HANDICAP_IMMORTAL:8)")
     ap.add_argument("--use-v26-env", action="store_true", help="Enforce canonical v26 pure-neural engine env (Bug #312 guard)")
     ap.add_argument("--reseed-verify", action="store_true", help="Verify non-greedy receding segments under independent --reseed RNG")
+    ap.add_argument("--record-ei-reseed", action="store_true", help="Record 31-key .npz shards for reseed-verified positive, same-save rejected greedy, and k1 control")
+    ap.add_argument("--unit-keep-prob", type=float, default=1.0, help="Unit-order retention probability when --record-ei-reseed is active (default 1.0)")
     args = ap.parse_args()
 
     if args.mode == "worker":
