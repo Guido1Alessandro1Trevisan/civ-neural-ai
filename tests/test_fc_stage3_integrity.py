@@ -584,6 +584,38 @@ def test_simultaneous_city_hp_and_unit_sighting(monkeypatch, fault):
         assert result["verdict"] == "UNEXPLAINED_WORLD_DIFF"
 
 
+@pytest.mark.parametrize("fault", [None, "seen", "far", "wrong_type", "memory"])
+def test_bug310_simultaneous_extra_enemy_unit_and_same_hex_swap(monkeypatch, fault):
+    """Bug #310: extra newly-revealed nearby enemy unit + same-hex swapped newly-revealed enemy unit."""
+    a, b = _presence_pair(8, (5, 7))
+    # Own unit in _presence_pair is at (5, 5). Put a second enemy unit at (5, 6) (dist=1) or (12, 12) (far).
+    swap_hex = (12, 12) if fault == "far" else (5, 6)
+    swap_type = 9 if fault == "wrong_type" else 8
+    for stream in (a, b):
+        # Prefix frame (epoch 1): only include swap_hex if testing fault=="seen".
+        if fault == "seen":
+            stream.worlds[0].type_id[1] = 8
+            stream.worlds[0].hex_qr[1] = swap_hex
+        else:
+            stream.worlds[0].type_id[1] = 9
+            stream.worlds[0].hex_qr[1] = (0, 0)
+        # Divergent frame (epoch 2): row 1 is the same-hex enemy unit in both runs.
+        stream.worlds[1].type_id[1] = swap_type
+        stream.worlds[1].hex_qr[1] = swap_hex
+    b.worlds[1].feat[1, 3] = 0.75
+    b.worlds[1].feat[1, 5] = 0.25
+    if fault == "memory":
+        b.worlds[1].mem[0] = 1
+    monkeypatch.setattr(cert, "read_cpp_fct1_stream", lambda p, **kw: {"a": a, "b": b}[p])
+    result = cert._classify_mid_turn_reveal("a", "b", 55)
+    if fault is None:
+        assert result["verdict"] == "LEGIT_REVEAL"
+        assert result["kind"] == "enemy_unit_presence_and_swap"
+        assert result["diff_types"] == [8]
+    else:
+        assert result["verdict"] == "UNEXPLAINED_WORLD_DIFF"
+
+
 @pytest.mark.parametrize("retry", ["pass", "unexplained", "exhausted"])
 def test_explained_probe_never_substitutes_for_pass(tmp_path, monkeypatch, retry):
     attempts = []

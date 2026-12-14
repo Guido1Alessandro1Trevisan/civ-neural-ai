@@ -27,7 +27,9 @@ import fc_lab_ledger as ledger  # noqa: E402
 @pytest.fixture(autouse=True)
 def _isolate_spot_health(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(fleet, "DEFAULT_SPOT_HEALTH_PATH", tmp_path / "spot_health.json")
+    monkeypatch.setattr(fleet, "DEFAULT_WARM_VMS_PATH", tmp_path / "warm_vms.json")
     monkeypatch.setattr(fleet, "DEFAULT_EXPERIMENT_LEDGER_PATH", tmp_path / "EXPERIMENT_LEDGER.jsonl")
+    monkeypatch.setattr(fleet, "DEFAULT_REGISTRY_DB_PATH", tmp_path / "scientific_registry.db")
 
 
 # ---------------------------------------------------------------------------
@@ -1062,5 +1064,15 @@ def test_full_fleet_saturation_defaults_never_underprovision_cpus() -> None:
     # 3. Eval fleet CLI defaults to ALL provisioned Spot VMs (auto-capped to non-empty seed shards at runtime)
     eval_src = (REPO_ROOT / "scripts" / "fc_eval_fleet.py").read_text(encoding="utf-8")
     assert 'default=str(len(DEFAULT_FLEET))' in eval_src
+
+
+def test_bug311_harness_hardening_isolates_warm_vms_and_registry_db(tmp_path: Path) -> None:
+    """Bug #311: autouse fixture must isolate warm_vms.json and scientific_registry.db from live runs/."""
+    assert fleet.DEFAULT_WARM_VMS_PATH.parent == tmp_path
+    assert fleet.DEFAULT_REGISTRY_DB_PATH.parent == tmp_path
+    assert fleet.DEFAULT_SPOT_HEALTH_PATH.parent == tmp_path
+    assert fleet.DEFAULT_EXPERIMENT_LEDGER_PATH.parent == tmp_path
+    assert fleet.load_warm_vms() == {}
+
 
 

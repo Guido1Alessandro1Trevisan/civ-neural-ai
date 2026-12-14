@@ -369,24 +369,50 @@ def _classify_token_presence(a: Any, b: Any, prefix: Sequence[Any], seen: set) -
         diff = big.feat[keep] != small.feat[:nb]
         dropped_hexes = [tuple(int(v) for v in big.hex_qr[r]) for r in drop]
         if diff.any():
-            # After removing the extra enemy units, only newly seen major city HP
-            # adjacent to a dropped unit (or newly revealed by the same own move) may differ.
+            # After removing the extra enemy units, `_find_extra_enemy_rows` has already
+            # verified identical `type_id`, `hex_qr`, and `rel_id` on every kept row.
+            # Only two rule-driven residuals are permitted (matching `_classify_mid_turn_reveal`):
+            #   (a) newly seen visible major city HP (`type_id==4`, col 2) adjacent to a dropped hex,
+            #   (b) same-hex enemy-unit swap (`type_id==8`, `hx not in seen`, `dist<=3` to own unit/city).
             changes = np.argwhere(diff)
-            ok_city = True
+            ok_residual = True
+            has_city_hp = False
+            has_enemy_swap = False
             for r, col in changes:
-                city = tuple(int(v) for v in small.hex_qr[r])
-                if (int(col) != 2 or int(small.type_id[r]) != 4 or small.feat[r, 8] != 1
-                        or small.feat[r, 9] != 0 or city in seen
-                        or not any(_hex_distance(small, h, city) == 1 for h in dropped_hexes)):
-                    ok_city = False
+                r_i = int(r)
+                t_i = int(small.type_id[r_i])
+                hx = tuple(int(v) for v in small.hex_qr[r_i])
+                if t_i == 4:
+                    if (int(col) != 2 or small.feat[r_i, 8] != 1
+                            or small.feat[r_i, 9] != 0 or hx in seen
+                            or not any(_hex_distance(small, h, hx) == 1 for h in dropped_hexes)):
+                        ok_residual = False
+                        break
+                    has_city_hp = True
+                elif t_i == _TOK_ENEMY_UNIT:
+                    if hx in seen or not any(_hex_distance(small, hx, o) <= 3 for o in own):
+                        ok_residual = False
+                        break
+                    has_enemy_swap = True
+                else:
+                    ok_residual = False
                     break
-            if ok_city:
+            if ok_residual:
+                if has_city_hp and has_enemy_swap:
+                    kind_name = "enemy_unit_swap_and_city_hp"
+                    diff_types = [4, _TOK_ENEMY_UNIT]
+                elif has_city_hp:
+                    kind_name = "enemy_unit_and_city_hp"
+                    diff_types = [4, _TOK_ENEMY_UNIT]
+                else:
+                    kind_name = "enemy_unit_presence_and_swap"
+                    diff_types = [_TOK_ENEMY_UNIT]
                 return {
-                    "kind": "enemy_unit_and_city_hp",
+                    "kind": kind_name,
                     "extra_in": extra,
                     "extra_count": len(drop),
                     "plan_emergency": plan_only_meta_diff,
-                    "diff_types": [4, 8],
+                    "diff_types": diff_types,
                 }
         else:
             return {
