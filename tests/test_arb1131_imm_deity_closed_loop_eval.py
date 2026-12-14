@@ -134,7 +134,7 @@ def test_bug296_arb1131_certify_local_v17_strict_real_fow_api(monkeypatch, tmp_p
     out = mod.certify_local_v17_strict(fake_ckpt, cache, "unit_test")
     assert out["ok"] is False
     assert len(seen) == 5
-    assert seen[0]["key"].endswith("_war_t115")
+    assert seen[0]["key"].endswith("_war_t65")
     assert cache.is_file()
 
 
