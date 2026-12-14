@@ -260,6 +260,38 @@ def evaluate_egcd_holdout(
     }
 
 
+def build_egcd_target_logits(
+    i_logits: torch.Tensor,
+    cm: torch.Tensor,
+    tilt_t: torch.Tensor,
+    *,
+    strength: float,
+    target_margin: float = 0.0,
+) -> torch.Tensor:
+    """Build EGCD teacher target logits.
+
+    When `target_margin > 0`, on `is_growth_target` rows (`tilt_t[:, 1] > 0.5`), enforces
+    `t_m[:, 1] >= logsumexp(other_legal_logits) + target_margin` so `q_target(FOCUS_FOOD) >= sigmoid(target_margin)`
+    even when `tight_awr_perm`'s T0-25 initial logit gap is -9 to -13 (preserving exact relative probs among all other
+    candidates and exact zero-drift `q_target == p_init` on all non-target rows).
+    """
+    t_m = (i_logits.float() + float(strength) * tilt_t).masked_fill(~cm, -1e9)
+    if float(target_margin) > 0.0 and t_m.shape[1] > IDX_FOCUS_FOOD:
+        is_gt = tilt_t[:, IDX_FOCUS_FOOD] > 0.5
+        if torch.any(is_gt):
+            other_cm = cm.clone()
+            other_cm[:, IDX_FOCUS_FOOD] = False
+            has_other = other_cm.any(dim=-1)
+            eff_gt = is_gt & has_other
+            if torch.any(eff_gt):
+                other_logits = i_logits.float().masked_fill(~other_cm, -1e9)
+                lse_other = torch.logsumexp(other_logits, dim=-1)
+                floor_logit = lse_other + float(target_margin)
+                t_m = t_m.clone()
+                t_m[eff_gt, IDX_FOCUS_FOOD] = torch.maximum(t_m[eff_gt, IDX_FOCUS_FOOD], floor_logit[eff_gt])
+    return t_m
+
+
 def train_egcd(
     *,
     init_ckpt: Path,
@@ -268,6 +300,7 @@ def train_egcd(
     scope: str = "bridge_head",
     max_turn: int = 85,
     strength: float = 4.5,
+    target_margin: float = 0.0,
     growth_boost: float = 12.0,
     cit_anchor_boost: float = 4.0,
     holdout_shards: int = 9,
@@ -307,7 +340,8 @@ def train_egcd(
 
     print(
         f"[egcd] scope={scope} trainable={n_trainable:,}/{n_total:,} max_turn={max_turn} "
-        f"strength={strength} growth_boost={growth_boost} train_shards={len(train_shards)} val_shards={len(val_shards)}",
+        f"strength={strength} target_margin={target_margin} growth_boost={growth_boost} "
+        f"train_shards={len(train_shards)} val_shards={len(val_shards)}",
         flush=True,
     )
 
@@ -376,7 +410,9 @@ def train_egcd(
                 w_t = torch.from_numpy(row_w[idx]).to(device=torch_device)
 
                 i_m = i_logits.float().masked_fill(~cm, -1e9)
-                t_m = (i_logits.float() + float(strength) * tilt_t).masked_fill(~cm, -1e9)
+                t_m = build_egcd_target_logits(
+                    i_logits, cm, tilt_t, strength=strength, target_margin=target_margin
+                )
                 s_m = s_logits.float().masked_fill(~cm, -1e9)
 
                 q_target = F.softmax(t_m, dim=-1).masked_fill(~cm, 0.0)
@@ -432,6 +468,7 @@ def train_egcd(
         "config": {
             "max_turn": max_turn,
             "strength": strength,
+            "target_margin": target_margin,
             "growth_boost": growth_boost,
             "cit_anchor_boost": cit_anchor_boost,
             "epochs": epochs,
@@ -457,6 +494,7 @@ def main() -> int:
     ap.add_argument("--scope", default="bridge_head")
     ap.add_argument("--max-turn", type=int, default=85)
     ap.add_argument("--strength", type=float, default=4.5)
+    ap.add_argument("--target-margin", type=float, default=0.0)
     ap.add_argument("--growth-boost", type=float, default=12.0)
     ap.add_argument("--cit-anchor-boost", type=float, default=4.0)
     ap.add_argument("--holdout-shards", type=int, default=9)
@@ -476,6 +514,7 @@ def main() -> int:
         scope=args.scope,
         max_turn=args.max_turn,
         strength=args.strength,
+        target_margin=args.target_margin,
         growth_boost=args.growth_boost,
         cit_anchor_boost=args.cit_anchor_boost,
         holdout_shards=args.holdout_shards,

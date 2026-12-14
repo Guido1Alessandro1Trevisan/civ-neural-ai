@@ -170,3 +170,39 @@ def test_bug270_autocast_and_egcd_accept_str_device_with_bf16(tmp_path: Path) ->
     ev = egcd.evaluate_egcd_holdout(model, model, [sh], device="cpu", use_bf16=True, batch_size=4)
     assert ev["n_growth_t0_55"] == n
 
+
+def test_egcd_target_margin_overcomes_large_negative_init_gap() -> None:
+    """EGCD-v2 adaptive margin: overcomes tight_awr_perm's -9.4..-13.0 T0-25 logit barrier
+    so q_target(FOCUS_FOOD) >= sigmoid(target_margin) while keeping non-target rows 100% invariant."""
+    i_logits = torch.tensor(
+        [
+            [2.0, -9.0, -1.0, -2.0, -3.0, -4.0, 2.5, -5.0],  # target row: gap = -11.5
+            [1.0, -5.0, -1.0, -2.0, -3.0, -4.0, 3.0, -5.0],  # non-target row (tilt=0)
+        ],
+        dtype=torch.float32,
+    )
+    cm = torch.ones((2, 8), dtype=torch.bool)
+    tilt = torch.zeros((2, 8), dtype=torch.float32)
+    tilt[0, 1] = 1.0
+
+    t_flat = egcd.build_egcd_target_logits(i_logits, cm, tilt, strength=4.5, target_margin=0.0)
+    p_flat = torch.softmax(t_flat, dim=-1)
+    assert float(p_flat[0, 1]) < 0.01  # reproduces the v1 T0-25 flat-strength ceiling!
+
+    t_adapt = egcd.build_egcd_target_logits(i_logits, cm, tilt, strength=4.5, target_margin=2.2)
+    p_adapt = torch.softmax(t_adapt, dim=-1)
+    assert abs(float(p_adapt[0, 1]) - float(torch.sigmoid(torch.tensor(2.2)))) < 1e-4
+    # Relative distribution among non-food candidates is preserved
+    p_init_other = torch.softmax(i_logits[0, [0, 2, 3, 4, 5, 6, 7]], dim=-1)
+    p_adapt_other = p_adapt[0, [0, 2, 3, 4, 5, 6, 7]] / p_adapt[0, [0, 2, 3, 4, 5, 6, 7]].sum()
+    assert torch.allclose(p_init_other, p_adapt_other, atol=1e-5)
+    # Non-target row is 100% identical to init logits
+    assert torch.allclose(t_adapt[1], i_logits[1], atol=1e-6)
+
+
+def test_bug273_arb1103_discovers_arb1101_arms_schema() -> None:
+    """Permanent regression guard for Bug #273: arb1103/run_eval.py must read arb1101's 'arms' key."""
+    src = (ROOT / "runs/arb1103_bm2_cg_ndd_and_early_growth_eval/run_eval.py").read_text(encoding="utf-8")
+    assert 's101.get("arms") or s101.get("results")' in src
+
+
