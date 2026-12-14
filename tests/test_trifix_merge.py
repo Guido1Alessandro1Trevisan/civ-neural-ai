@@ -118,6 +118,7 @@ def test_bug274_arb1110_cert_matches_engine_sha_and_uses_certify_arm():
     mod = importlib.util.module_from_spec(spec)
     assert spec and spec.loader
     spec.loader.exec_module(mod)
-    if mod.CERT_TIGHT.is_file() and mod.C_TIGHT.is_file() and mod.BIN.is_file():
+    if mod.C_TIGHT.is_file() and mod.BIN.is_file():
+        assert mod.CERT_TIGHT.is_file(), f"Bug #277: CERT_TIGHT path does not exist: {mod.CERT_TIGHT}"
         matched = mod.cert_matches(mod.CERT_TIGHT, mod.C_TIGHT)
         assert matched is not None, "cert_matches failed to match verified tight_awr_perm cert (engine_sha256)"
