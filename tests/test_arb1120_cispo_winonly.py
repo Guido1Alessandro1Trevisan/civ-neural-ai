@@ -68,5 +68,12 @@ def test_bug284_arb1120_holdout_eval_and_certify_contract(monkeypatch, tmp_path:
     fake_ckpt.write_bytes(b"mock")
     out = mod.certify_local_v17(fake_ckpt, "unit_test")
     assert out["ok"] is False
-    assert len(seen_kwargs) == 4
+    assert len(seen_kwargs) == 5
+    assert any(kw["key"].endswith("_war_t115") for kw in seen_kwargs), "Bug #287: war_t115 probes must be included"
     assert all("env_overrides" in kw and "out_json" in kw and "probes" in kw for kw in seen_kwargs)
+
+
+def test_bug288_highbatch_rl_causal_logs_arm_error_immediately() -> None:
+    src = (ROOT / "scripts" / "fc_highbatch_rl_causal.py").read_text(encoding="utf-8")
+    assert 'error.txt' in src, "Bug #288: train_arm_on_gpu must persist error.txt immediately on arm failure"
+    assert "One or more GPU arms failed" in src, "Bug #288: main() must surface both arm futures instead of hiding perm behind real"

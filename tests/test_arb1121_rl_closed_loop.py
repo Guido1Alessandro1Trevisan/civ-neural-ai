@@ -137,3 +137,35 @@ def test_bug285_arb1119_holdout_causal_t60_260_key_rescue_and_arb1122_discovery(
     assert diag["arb1119"]["pass_causal_gate"] is True
     assert diag["arb1122"]["pass_causal_gate"] is True
     assert [a["name"] for a in arms] == ["tight_awr_perm", "cppo50t_u1_real", "cppo50t_full_real"]
+
+
+def test_bug289_arb1121_no_double_read_and_major_combat_kd(tmp_path: Path) -> None:
+    """Bug #289: _load_rows must not double-count eval_games.jsonl + shard_*_games.jsonl,
+    and summarize_results must read major_combat_kills/major_combat_losses for K/D."""
+    mod = _load_mod()
+    eval_dir = tmp_path / "eval_emperor_pangaea_tight_awr_perm"
+    eval_dir.mkdir(parents=True)
+    row = {
+        "seed": 1049001,
+        "official_win": True,
+        "cap_lost": False,
+        "cp_leak": 0,
+        "major_combat_kills": 18,
+        "major_combat_losses": 12,
+    }
+    (eval_dir / "eval_games.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+    (eval_dir / "shard_0_games.jsonl").write_text(json.dumps(row) + "\n", encoding="utf-8")
+
+    loaded = mod._load_rows(eval_dir)
+    assert len(loaded) == 1, f"Expected 1 row from eval_games.jsonl, got {len(loaded)}"
+
+    orig_out = mod.OUT_DIR
+    try:
+        mod.OUT_DIR = tmp_path
+        summ = mod.summarize_results([{"name": "tight_awr_perm", "ckpt": "x.cvfc", "role": "incumbent"}])
+        ov = summ["arms"]["tight_awr_perm"]["overall"]
+        assert ov["n"] == 1
+        assert ov["wins"] == 1
+        assert abs(ov["kd"] - 1.5) < 1e-6, f"Expected kd=1.5 from major_combat_kills/losses, got {ov['kd']}"
+    finally:
+        mod.OUT_DIR = orig_out

@@ -538,6 +538,18 @@ def train_arm_on_gpu(
                         time.sleep(20.0)
                         ip, gpu_python = _connect_gpu()
                         continue
+                    print(
+                        f"[hb-rl:{arm_prefix}_{arm}] FAILED on chunk {ci} (attempt {attempt}/{max_spot_retries + 1}): "
+                        f"{type(exc).__name__}: {exc}",
+                        flush=True,
+                    )
+                    try:
+                        (arm_dir / "error.txt").write_text(
+                            f"chunk={ci} attempt={attempt} {type(exc).__name__}: {exc}\n",
+                            encoding="utf-8",
+                        )
+                    except Exception:
+                        pass
                     raise
 
         result = dict(
@@ -662,8 +674,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
         f_real = ex.submit(train_arm_on_gpu, "real", "civ5-rl-learner", train_shards, base_ckpt, out_dir, args)
         f_perm = ex.submit(train_arm_on_gpu, "perm", "civ5-rl-learner-e1", train_shards, base_ckpt, out_dir, args)
-        p_real = f_real.result()
-        p_perm = f_perm.result()
+        errs: List[Tuple[str, BaseException]] = []
+        results: Dict[str, Path] = {}
+        for name, fut in (("real", f_real), ("perm", f_perm)):
+            try:
+                results[name] = fut.result()
+            except BaseException as exc:
+                print(f"[hb-rl] Arm {name} failed: {type(exc).__name__}: {exc}", flush=True)
+                errs.append((name, exc))
+        if errs:
+            raise RuntimeError(
+                "One or more GPU arms failed: "
+                + "; ".join(f"{n}: {type(e).__name__}: {e}" for n, e in errs)
+            ) from errs[0][1]
+        p_real = results["real"]
+        p_perm = results["perm"]
     print(f"[hb-rl] Both A100 arms complete: {p_real}, {p_perm}", flush=True)
     return 0
 
