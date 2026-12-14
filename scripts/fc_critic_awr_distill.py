@@ -72,9 +72,11 @@ def load_frozen_value_critic(
     """Load a trained `PureCivFormerValueCritic` checkpoint in strict eval/frozen mode."""
     payload = torch.load(str(critic_pt), map_location="cpu", weights_only=False)
     unfreeze = int(payload.get("unfreeze_top_blocks", 0))
+    sd = payload.get("state_dict") or {}
+    use_cap50 = bool(payload.get("use_cap_risk_50t", False)) or ("cap_risk_50t_head.weight" in sd)
     base_model = load_cvfc_binary(str(base_checkpoint))
-    critic = vc.PureCivFormerValueCritic(base_model, unfreeze_top_blocks=unfreeze)
-    critic.load_state_dict(payload["state_dict"], strict=True)
+    critic = vc.PureCivFormerValueCritic(base_model, unfreeze_top_blocks=unfreeze, use_cap_risk_50t=use_cap50)
+    critic.load_state_dict(sd, strict=True)
     critic.to(device=device).eval()
     for p in critic.parameters():
         p.requires_grad_(False)

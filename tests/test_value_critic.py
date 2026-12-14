@@ -414,4 +414,79 @@ def test_derive_cap_risk_50t_labels_and_within_difficulty_perm_zero_leak(tmp_pat
     assert "cap_risk_50t_head.weight" in saved["state_dict"]
 
 
+def test_bug263_within_difficulty_perm_decorrelates_episode_length_and_early_mid_weights(tmp_path):
+    """Bug #263: (1) unconstrained single permutation of episodes can draw large chance correlation
+    with episode_length (+0.070 in arb1099) aligning Epoch-1 gradients along the frozen trunk's 1D
+    survival axis; orthogonal multi-draw selection drives |ep_win_corr|, |ep_len_corr|, |row_win_corr|
+    near 0 and isolates RNG streams across win/cap20/cap50. (2) select_epoch matches null control to
+    real best_epoch without real-val cherry-picking. (3) early_mid turn weighting upweights T50-150."""
+    rows_ep, rows_t, rows_seed, rows_diff, rows_out, rows_c20, rows_v20 = [], [], [], [], [], [], []
+    # 200 episodes with strong length-win correlation (winners=10 turns, losers=3 turns)
+    for ep_id in range(1, 201):
+        win = 1 if (ep_id % 4 == 0) else 0
+        n_t = 10 if win else 3
+        for ti in range(n_t):
+            rows_ep.append(ep_id)
+            rows_t.append(20 + ti * 20)
+            rows_seed.append(7000 + (ep_id - 1) // 4)
+            rows_diff.append(5)
+            rows_out.append(win)
+            rows_v20.append(True)
+            rows_c20.append(0.0 if win else (1.0 if ti == n_t - 1 else 0.0))
+    data = {
+        "episode_id": np.array(rows_ep, dtype=np.int64),
+        "turn": np.array(rows_t, dtype=np.int32),
+        "source_seed": np.array(rows_seed, dtype=np.int64),
+        "cf_group_id": np.array(rows_seed, dtype=np.int64),
+        "diff_id": np.array(rows_diff, dtype=np.uint8),
+        "official_outcome": np.array(rows_out, dtype=np.int8),
+        "cap_risk_20t_label": np.array(rows_c20, dtype=np.float32),
+        "cap_risk_20t_valid": np.array(rows_v20, dtype=bool),
+    }
+    perm_no50, meta_no50 = vc.permute_episode_outcomes_within_group(data, seed=20269924, scope="within_difficulty")
+    assert abs(meta_no50["episode_win_corr_real_vs_perm"]) < 0.05
+    assert abs(meta_no50["episode_len_corr_real_vs_perm"]) < 0.05
+    assert abs(meta_no50["row_win_corr_real_vs_perm"]) < 0.05
+
+    # Adding cap_risk_50t must NOT change the win permutation (independent spawned RNG streams)
+    c50, v50 = vc.derive_cap_risk_50t_labels(data, horizon=50)
+    data50 = dict(data, cap_risk_50t_label=c50, cap_risk_50t_valid=v50)
+    perm_w50, _ = vc.permute_episode_outcomes_within_group(data50, seed=20269924, scope="within_difficulty")
+    assert np.array_equal(perm_no50["official_outcome"], perm_w50["official_outcome"])
+
+    # early_mid turn weighting puts strictly more weight on T100 than T260 (opposite of late_heavy)
+    wl_early_bad = torch.tensor([-2.0, 2.0, 2.0, -2.0])  # wrong at T100 (grp 1), right at T260 (grp 2)
+    yw = torch.tensor([1.0, 0.0, 1.0, 0.0])
+    cy = torch.zeros(4)
+    cv = torch.ones(4, dtype=torch.bool)
+    grp = torch.tensor([1, 1, 2, 2])
+    trn = torch.tensor([100, 100, 260, 260])
+    loss_late, _ = vc.compute_pairwise_and_bce_loss(
+        wl_early_bad, torch.zeros(4), yw, cy, cv, grp, trn, turn_weight_mode="late_heavy"
+    )
+    loss_early, _ = vc.compute_pairwise_and_bce_loss(
+        wl_early_bad, torch.zeros(4), yw, cy, cv, grp, trn, turn_weight_mode="early_mid"
+    )
+    assert float(loss_early.item()) > float(loss_late.item())
+
+    # select_epoch saves exact matched epoch when save_best_epoch=False
+    s_tr, s_va = tmp_path / "b263_tr.npz", tmp_path / "b263_va.npz"
+    _make_synthetic_shard(s_tr, group_start=7100, n_groups=3)
+    _make_synthetic_shard(s_va, group_start=7200, n_groups=2)
+    tr = vc.extract_turn_snapshots_from_shards([s_tr])
+    va = vc.extract_turn_snapshots_from_shards([s_va])
+    ckpt = tmp_path / "b263.cvfc"
+    export_cvfc_binary(PureCivFormer(), str(ckpt))
+    res = vc.train_one_arm(
+        base_checkpoint=ckpt, train_data=tr, val_data=va,
+        out_pt=tmp_path / "b263_perm.pt", device=torch.device("cpu"),
+        epochs=2, batch_size=32, unfreeze_top_blocks=0, turn_weight_mode="early_mid",
+        use_bf16=False, save_best_epoch=False, select_epoch=1,
+    )
+    assert res["best_epoch"] == 1
+    assert res["history"][0]["is_best_epoch"] is True
+    assert res["history"][1]["is_best_epoch"] is False
+
+
+
 

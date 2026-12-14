@@ -266,16 +266,18 @@ def permute_episode_outcomes_within_group(
     """
     if scope not in ("within_difficulty", "within_opening"):
         raise ValueError(f"Unsupported perm scope={scope!r}; expected 'within_difficulty' or 'within_opening'")
-    rng = np.random.default_rng(int(seed))
+    seed_seq = np.random.SeedSequence(int(seed))
+    rng_win, rng_cap20, rng_cap50 = [np.random.default_rng(s) for s in seed_seq.spawn(3)]
     ep_ids = np.asarray(data["episode_id"], dtype=np.int64)
     groups = _opening_ids(data)
     diffs = np.asarray(data["diff_id"], dtype=np.int64)
     outcomes = np.asarray(data["official_outcome"], dtype=np.int8)
 
-    # Map each episode to its (opening_id, diff_id) and episode-level binary win label
+    # Map each episode to its (opening_id, diff_id), binary win label, and episode row length
     ep_to_rows: Dict[int, np.ndarray] = {}
     ep_to_gd: Dict[int, Tuple[int, int]] = {}
     ep_to_win: Dict[int, int] = {}
+    ep_to_len: Dict[int, int] = {}
     order = np.argsort(ep_ids, kind="mergesort")
     sorted_ep = ep_ids[order]
     uniq_ep, starts, counts = np.unique(sorted_ep, return_index=True, return_counts=True)
@@ -284,6 +286,7 @@ def permute_episode_outcomes_within_group(
         ep_to_rows[u] = rows
         ep_to_gd[u] = (int(groups[rows[0]]), int(diffs[rows[0]]))
         ep_to_win[u] = int(outcomes[rows[0]] > 0)
+        ep_to_len[u] = int(cnt)
 
     gd_to_eps: Dict[Tuple[int, int], List[int]] = {}
     perm_buckets: Dict[Any, List[int]] = {}
@@ -310,9 +313,48 @@ def permute_episode_outcomes_within_group(
     new_cap50_valid = orig_cap50_valid.copy() if orig_cap50_valid is not None else None
     real_ep_w: List[float] = []
     perm_ep_w: List[float] = []
+    ep_lens: List[float] = []
+
+    def _safe_corr(a: np.ndarray, b: np.ndarray) -> float:
+        if a.size < 3 or np.std(a) <= 1e-12 or np.std(b) <= 1e-12:
+            return 0.0
+        return float(np.corrcoef(a, b)[0, 1])
+
     for bkey in sorted(perm_buckets.keys()):
         eps = sorted(perm_buckets[bkey])
-        perm_idx = rng.permutation(len(eps))
+        if scope == "within_difficulty" and len(eps) >= 8:
+            # Bug #263 fix: single unconstrained permutation of N~700-1440 episodes has SD(corr)~0.026;
+            # a +2.7sigma draw (corr(len, perm)=+0.070 in arb1099) aligns Epoch-1 gradients along the
+            # dominant 1D survival/strength axis of PureCivFormer's trunk (perm val_w100=0.7908 vs 0.2765).
+            # Select the most orthogonal draw across up to 64 independent permutations minimizing
+            # max(|corr(y_real, y_perm)|, |corr(ep_len, y_perm)|, |row_weighted_corr|).
+            r_vec = np.array([float(ep_to_win[e]) for e in eps], dtype=np.float64)
+            l_vec = np.array([float(ep_to_len[e]) for e in eps], dtype=np.float64)
+            best_perm = None
+            best_obj = 1e9
+            for _ in range(64):
+                cand = rng_win.permutation(len(eps))
+                p_vec = r_vec[cand]
+                c_win = abs(_safe_corr(r_vec, p_vec))
+                c_len = abs(_safe_corr(l_vec, p_vec))
+                # Row-weighted correlation via exact episode-length weights
+                w_sum = float(l_vec.sum())
+                mu_r = float((l_vec * r_vec).sum() / max(1.0, w_sum))
+                mu_p = float((l_vec * p_vec).sum() / max(1.0, w_sum))
+                dr = r_vec - mu_r
+                dp = p_vec - mu_p
+                vr = float((l_vec * dr * dr).sum())
+                vp = float((l_vec * dp * dp).sum())
+                c_row = abs(float((l_vec * dr * dp).sum()) / np.sqrt(vr * vp)) if (vr > 1e-12 and vp > 1e-12) else 0.0
+                obj = max(c_win, c_len, c_row)
+                if obj < best_obj:
+                    best_obj = obj
+                    best_perm = cand
+                    if best_obj <= 0.003:
+                        break
+            perm_idx = best_perm if best_perm is not None else rng_win.permutation(len(eps))
+        else:
+            perm_idx = rng_win.permutation(len(eps))
         bucket_rows_list: List[np.ndarray] = []
         for dst_i, src_i in enumerate(perm_idx.tolist()):
             dst_ep = eps[dst_i]
@@ -334,28 +376,28 @@ def permute_episode_outcomes_within_group(
                     new_cap50_valid[dst_rows] = orig_cap50_valid[src_rows][map_i]
             real_ep_w.append(float(ep_to_win[dst_ep]))
             perm_ep_w.append(float(src_w))
+            ep_lens.append(float(ep_to_len[dst_ep]))
         if scope == "within_difficulty" and bucket_rows_list:
             # Break terminal-turn linspace tail-alignment leak (+0.325 corr across losing episodes):
-            # permute cap_risk labels across all valid rows in the difficulty bucket while preserving
-            # exact per-difficulty positive rate and keeping invalid (-1.0) rows untouched.
+            # permute cap_risk labels across all valid rows in the difficulty bucket using independent
+            # RNG streams while preserving exact per-difficulty positive rate and invalid (-1.0) rows.
             b_rows = np.concatenate(bucket_rows_list)
             v_rows = b_rows[orig_cap_valid[b_rows]]
             if v_rows.size > 1:
-                new_cap_label[v_rows] = orig_cap_label[v_rows[rng.permutation(v_rows.size)]]
+                new_cap_label[v_rows] = orig_cap_label[v_rows[rng_cap20.permutation(v_rows.size)]]
             if has_cap50 and orig_cap50_label is not None and orig_cap50_valid is not None:
                 v50_rows = b_rows[orig_cap50_valid[b_rows]]
                 if v50_rows.size > 1:
-                    new_cap50_label[v50_rows] = orig_cap50_label[v50_rows[rng.permutation(v50_rows.size)]]
+                    new_cap50_label[v50_rows] = orig_cap50_label[v50_rows[rng_cap50.permutation(v50_rows.size)]]
 
     r_arr = np.asarray(real_ep_w, dtype=np.float64)
     p_arr = np.asarray(perm_ep_w, dtype=np.float64)
-    corr = float(np.corrcoef(r_arr, p_arr)[0, 1]) if (np.std(r_arr) > 0 and np.std(p_arr) > 0) else 0.0
+    l_arr = np.asarray(ep_lens, dtype=np.float64)
+    corr = _safe_corr(r_arr, p_arr)
+    len_corr = _safe_corr(l_arr, p_arr)
+    row_corr = _safe_corr((outcomes > 0).astype(np.float64), (new_outcomes > 0).astype(np.float64))
     vm_cap = orig_cap_valid & new_cap_valid
-    cap_corr = (
-        float(np.corrcoef(orig_cap_label[vm_cap], new_cap_label[vm_cap])[0, 1])
-        if (vm_cap.sum() > 2 and np.std(orig_cap_label[vm_cap]) > 0 and np.std(new_cap_label[vm_cap]) > 0)
-        else 0.0
-    )
+    cap_corr = _safe_corr(orig_cap_label[vm_cap], new_cap_label[vm_cap]) if vm_cap.sum() > 2 else 0.0
     out = dict(data)
     out["official_outcome"] = new_outcomes
     out["cap_risk_20t_label"] = new_cap_label
@@ -367,6 +409,8 @@ def permute_episode_outcomes_within_group(
         "n_perm_buckets": len(perm_buckets),
         "n_mixed_groups": mixed_groups,
         "episode_win_corr_real_vs_perm": round(corr, 5),
+        "episode_len_corr_real_vs_perm": round(len_corr, 5),
+        "row_win_corr_real_vs_perm": round(row_corr, 5),
         "cap_risk_corr_real_vs_perm": round(cap_corr, 5),
     }
     if has_cap50 and orig_cap50_label is not None and orig_cap50_valid is not None:
@@ -525,11 +569,30 @@ def compute_pairwise_and_bce_loss(
     cap50_valid: Optional[torch.Tensor] = None,
     cap_risk_50t_weight: float = 0.0,
     turn_bucket_width: int = 5,
+    turn_weight_mode: str = "late_heavy",
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     """Combined calibrated BCE + turn-matched within-opening pairwise Bradley-Terry loss (+ optional 50T cap risk)."""
+    if turn_weight_mode not in ("late_heavy", "early_mid"):
+        raise ValueError(f"Unsupported turn_weight_mode={turn_weight_mode!r}; expected 'late_heavy' or 'early_mid'")
     win_f = win_logits.float()
     y_f = y_win.float()
-    bce_loss = F.binary_cross_entropy_with_logits(win_f, y_f)
+    if turn_weight_mode == "early_mid":
+        tf = turn.float()
+        # Focus gradient on causal turning-point window T50..T150 (1.35x) instead of late decided games T200+ (0.70x)
+        t_w_row = torch.where(
+            tf < 50.0,
+            torch.full_like(tf, 1.0),
+            torch.where(
+                tf <= 150.0,
+                torch.full_like(tf, 1.35),
+                torch.clamp(1.35 - 0.65 * (tf - 150.0) / 180.0, min=0.70, max=1.35),
+            ),
+        )
+        bce_rows = F.binary_cross_entropy_with_logits(win_f, y_f, reduction="none")
+        bce_loss = (bce_rows * t_w_row).sum() / t_w_row.sum().clamp(min=1e-6)
+    else:
+        t_w_row = torch.clamp(turn.float() / 100.0, min=0.25, max=1.5)
+        bce_loss = F.binary_cross_entropy_with_logits(win_f, y_f)
 
     # Cap-risk 20T BCE on valid rows (fail closed if -1.0 sentinel leaks into valid rows)
     cap_v = cap_valid.bool()
@@ -563,9 +626,7 @@ def compute_pairwise_and_bce_loss(
     n_pairs = int(pos_pair.sum().item())
     if n_pairs > 0:
         diff_logits = win_f.unsqueeze(1) - win_f.unsqueeze(0)
-        # Weight later turns gently higher (early identical turns have less causal divergence)
-        t_w = torch.clamp(turn.float() / 100.0, min=0.25, max=1.5)
-        w_pair = 0.5 * (t_w.unsqueeze(1) + t_w.unsqueeze(0))
+        w_pair = 0.5 * (t_w_row.unsqueeze(1) + t_w_row.unsqueeze(0))
         pair_losses = F.softplus(-diff_logits[pos_pair]) * w_pair[pos_pair]
         pw_loss = pair_losses.sum() / w_pair[pos_pair].sum().clamp(min=1e-6)
     else:
@@ -883,9 +944,11 @@ def train_one_arm(
     bce_weight: float = 1.0,
     cap_risk_weight: float = 0.5,
     cap_risk_50t_weight: float = 0.0,
+    turn_weight_mode: str = "late_heavy",
     seed: int = 42,
     use_bf16: bool = True,
     save_best_epoch: bool = True,
+    select_epoch: Optional[int] = None,
 ) -> Dict[str, Any]:
     torch.manual_seed(int(seed))
     rng = np.random.default_rng(int(seed))
@@ -956,6 +1019,7 @@ def train_one_arm(
                 pairwise_weight=pairwise_weight, bce_weight=bce_weight, cap_risk_weight=cap_risk_weight,
                 cap50_logits=c50l, cap50_label=c50_y, cap50_valid=c50_v,
                 cap_risk_50t_weight=cap_risk_50t_weight if use_cap50 else 0.0,
+                turn_weight_mode=turn_weight_mode,
             )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
@@ -974,6 +1038,12 @@ def train_one_arm(
             best_epoch = int(ep)
             best_state = {k: v.detach().cpu().clone() for k, v in critic.state_dict().items()}
             best_eval = ev
+        elif (not save_best_epoch) and select_epoch is not None and int(ep) == int(select_epoch):
+            best_score = float(val_sel_score)
+            best_epoch = int(ep)
+            best_state = {k: v.detach().cpu().clone() for k, v in critic.state_dict().items()}
+            best_eval = ev
+        selected_flag = bool(is_best if save_best_epoch else (int(ep) == int(select_epoch) if select_epoch is not None else ep == int(epochs)))
         ep_row = {
             "epoch": ep,
             "steps": steps,
@@ -983,7 +1053,7 @@ def train_one_arm(
             "val_cap_risk_auroc": ev["cap_risk_20t_auroc"],
             "val_cap_risk_50t_auroc": ev.get("cap_risk_50t_auroc"),
             "val_sel_score": round(float(val_sel_score), 6),
-            "is_best_epoch": bool(is_best if save_best_epoch else ep == int(epochs)),
+            "is_best_epoch": selected_flag,
         }
         history.append(ep_row)
         c50_str = f" cap50_auroc={ep_row['val_cap_risk_50t_auroc']}" if ep_row["val_cap_risk_50t_auroc"] is not None else ""
@@ -997,7 +1067,7 @@ def train_one_arm(
         )
 
     out_pt.parent.mkdir(parents=True, exist_ok=True)
-    if save_best_epoch and best_state is not None and best_eval is not None:
+    if best_state is not None and best_eval is not None and (save_best_epoch or select_epoch is not None):
         save_state = best_state
         final_eval = best_eval
         selected_epoch = best_epoch
@@ -1038,11 +1108,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--batch-size", type=int, default=512)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--encoder-lr", type=float, default=3e-5)
+    ap.add_argument("--weight-decay", type=float, default=1e-2)
     ap.add_argument("--unfreeze-top-blocks", type=int, default=2)
     ap.add_argument("--pairwise-weight", type=float, default=1.0)
     ap.add_argument("--bce-weight", type=float, default=1.0)
     ap.add_argument("--cap-risk-weight", type=float, default=0.5)
     ap.add_argument("--cap-risk-50t-weight", type=float, default=0.0)
+    ap.add_argument("--turn-weight-mode", default="late_heavy", choices=("late_heavy", "early_mid"))
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--perm-seed", type=int, default=20261213)
     ap.add_argument("--perm-scope", default="within_difficulty", choices=("within_difficulty", "within_opening"))
@@ -1084,15 +1156,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         batch_size=int(args.batch_size),
         lr=float(args.lr),
         encoder_lr=float(args.encoder_lr),
+        weight_decay=float(args.weight_decay),
         unfreeze_top_blocks=int(args.unfreeze_top_blocks),
         pairwise_weight=float(args.pairwise_weight),
         bce_weight=float(args.bce_weight),
         cap_risk_weight=float(args.cap_risk_weight),
         cap_risk_50t_weight=float(args.cap_risk_50t_weight),
+        turn_weight_mode=str(args.turn_weight_mode),
         seed=int(args.seed),
         use_bf16=use_bf16,
         save_best_epoch=bool(args.save_best_epoch),
     )
+    # Bug #263 fix: NEVER allow the null control (`critic_perm`) to cherry-pick its best epoch
+    # on real validation outcomes; always evaluate it at the exact matched epoch selected by `real_res`.
     perm_res = train_one_arm(
         base_checkpoint=Path(args.base_checkpoint),
         train_data=perm_train_data,
@@ -1103,14 +1179,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         batch_size=int(args.batch_size),
         lr=float(args.lr),
         encoder_lr=float(args.encoder_lr),
+        weight_decay=float(args.weight_decay),
         unfreeze_top_blocks=int(args.unfreeze_top_blocks),
         pairwise_weight=float(args.pairwise_weight),
         bce_weight=float(args.bce_weight),
         cap_risk_weight=float(args.cap_risk_weight),
         cap_risk_50t_weight=float(args.cap_risk_50t_weight),
+        turn_weight_mode=str(args.turn_weight_mode),
         seed=int(args.seed),
         use_bf16=use_bf16,
-        save_best_epoch=bool(args.save_best_epoch),
+        save_best_epoch=False,
+        select_epoch=int(real_res["best_epoch"]),
     )
     gate = evaluate_critic_go_gate(real_res["final_eval"], perm_res["final_eval"])
     report = {
@@ -1121,6 +1200,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "n_train_snapshots": int(len(train_data["turn"])),
         "n_val_snapshots": int(len(val_data["turn"])),
         "unfreeze_top_blocks": int(args.unfreeze_top_blocks),
+        "turn_weight_mode": str(args.turn_weight_mode),
+        "weight_decay": float(args.weight_decay),
         "perm_meta": perm_meta,
         "gate": gate,
         "real": real_res,
