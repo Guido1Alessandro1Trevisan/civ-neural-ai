@@ -83,3 +83,57 @@ def test_arb1121_discovery_fail_closed_gating(tmp_path: Path) -> None:
         "cispo_bptt8_win_real",
         "cispo_bptt8_win_perm",
     ]
+
+
+def test_bug285_arb1119_holdout_causal_t60_260_key_rescue_and_arb1122_discovery(tmp_path: Path) -> None:
+    """Bug #285 regression: pre-fix arb1119 read `holdout_causal_mid` instead of `holdout_causal_t60_260`,
+    falsely writing pass_causal_gate=False despite +0.0381 real vs -0.0019 perm causal signal."""
+    mod = _load_mod()
+    ck_19 = tmp_path / "r19.cvfc"
+    ck_22 = tmp_path / "r22.cvfc"
+    for ck in (ck_19, ck_22):
+        ck.write_bytes(b"cvfc")
+
+    # Simulate stale pre-fix arb1119 summary.json with Bug #285 d_real_mid=0.0
+    s19 = tmp_path / "s19_bug285.json"
+    s19.write_text(json.dumps({
+        "causal_gate": {
+            "pass_causal_gate": False,
+            "null_clean": True,
+            "ortho_clean": True,
+            "d_real_all": 0.036222,
+            "d_perm_all": -0.002064,
+            "d_real_mid": 0.0,
+            "d_perm_mid": 0.0,
+            "kl_vs_init_real": 0.013881,
+        },
+        "cert_real": {"ok": True},
+        "arms": {
+            "cppo50t_u1_real": {
+                "cvfc": str(ck_19),
+                "final_val": {
+                    "mean_kl_vs_init": 0.013881,
+                    "holdout_causal_all": {"mean_D": 0.036222},
+                    "holdout_causal_t60_260": {"mean_D": 0.038067},
+                },
+            },
+            "cppo50t_u1_perm": {
+                "final_val": {
+                    "holdout_causal_all": {"mean_D": -0.002064},
+                    "holdout_causal_t60_260": {"mean_D": -0.001904},
+                },
+            },
+        },
+    }))
+    s20 = tmp_path / "s20_missing.json"
+    s22 = tmp_path / "s22.json"
+    s22.write_text(json.dumps({
+        "causal_gate": {"pass_causal_gate": True},
+        "cert_real": {"ok": True},
+        "arms": {"cppo50t_full_real": {"cvfc": str(ck_22)}},
+    }))
+
+    arms, diag = mod.discover_certified_rl_arms(s19, s20, ck_19, s22)
+    assert diag["arb1119"]["pass_causal_gate"] is True
+    assert diag["arb1122"]["pass_causal_gate"] is True
+    assert [a["name"] for a in arms] == ["tight_awr_perm", "cppo50t_u1_real", "cppo50t_full_real"]
