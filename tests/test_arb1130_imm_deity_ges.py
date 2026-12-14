@@ -49,3 +49,29 @@ def test_arb1130_config_seed_safety_and_diff_mix_balance() -> None:
     assert len(specs) == 2
     assert any("arb1119_cppo_50t_u1_higher_kl_2xa100" in s for s in specs)
     assert any("arb1107_anti_suicide_embark_distill_a100" in s for s in specs)
+
+
+def test_arb1130_stop_unclaimed_warm_vms_handles_tuple_fleet(monkeypatch) -> None:
+    """Bug #297 regression: DEFAULT_FLEET contains (name, zone) tuples, not .name objects."""
+    mod = _load_mod("arb1130_driver_mod_b297", ROOT / "runs/arb1130_imm_deity_ges_cppo50t/driver.py")
+    stopped_targets = []
+    cleared_names = []
+
+    monkeypatch.setattr(mod.coord, "list_active_claims", lambda _p: {"civ5-rl-train-1": {"owner": "arb1121"}})
+    monkeypatch.setattr(
+        mod.fleet,
+        "DEFAULT_FLEET",
+        [("civ5-rl-train-1", "us-central1-a"), ("civ5-rl-train-2", "us-central1-a")],
+    )
+    monkeypatch.setattr(
+        mod.fleet,
+        "_stop_vms_checked",
+        lambda targets: (stopped_targets.extend(targets) or [(t[0], t[1]) for t in targets], []),
+    )
+    monkeypatch.setattr(mod.fleet, "clear_warm_vms", lambda names: cleared_names.extend(names))
+
+    n_st, bad = mod.stop_unclaimed_warm_vms()
+    assert n_st == 1
+    assert bad == []
+    assert stopped_targets == [("civ5-rl-train-2", "us-central1-a")]
+    assert cleared_names == ["civ5-rl-train-2"]
