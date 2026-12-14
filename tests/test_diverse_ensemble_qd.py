@@ -328,7 +328,7 @@ def test_qd_behavioral_descriptor_fow_filter_complementarity_and_nsra_archive(tm
     arch_path = tmp_path / "qd_archive.json"
     arch.save(arch_path)
     reloaded = qd.QDArchive.load(arch_path)
-    assert len(reloaded.elites) == 4
+    assert len(reloaded.elites) == len(qd.NICHE_NAMES)
     assert reloaded.elites["archipelago_naval"].name == "bridge_arch"
     assert reloaded.elites["pangaea_survivor"].name == "head_champ"
     assert len(reloaded.recommend_diverse_elites(max_k=3)) == 3
@@ -697,5 +697,30 @@ def test_bug242_screen_checkpoints_on_shards_preserves_mixed_openings_across_con
     assert rep["singles"]["a"]["margin"]["n_mixed_openings"] == 2
     assert rep["ranked_subsets"][0]["margin"]["n_mixed_openings"] == 2
     assert rep["ranked_subsets"][0]["delta_D_vs_primary"] > 0.0
+
+
+def test_qd_archive_conquest_and_diplo_culture_niches() -> None:
+    """QDArchive tracks conquest_aggressor and diplo_culture_flex elites alongside existing niches."""
+    assert "conquest_aggressor" in qd.NICHE_NAMES
+    assert "diplo_culture_flex" in qd.NICHE_NAMES
+
+    conq_rows = [
+        {"seed": 1, "map": "Pangaea", "official_win": True, "victory_type": "DOM", "cap_lost": False, "cities_captured": 3, "major_combat_kills": 40, "major_combat_losses": 15, "cp_leak": 0},
+        {"seed": 2, "map": "Continents", "official_win": False, "cap_lost": False, "cities_captured": 2, "major_combat_kills": 25, "major_combat_losses": 12, "cp_leak": 0},
+    ]
+    diplo_rows = [
+        {"seed": 1, "map": "Pangaea", "official_win": True, "victory_type": "DIPLO", "cap_lost": False, "cities_captured": 0, "t200_wonders": 8, "major_combat_kills": 8, "major_combat_losses": 10, "cp_leak": 0},
+        {"seed": 2, "map": "Continents", "official_win": False, "cap_lost": False, "cities_captured": 0, "t200_wonders": 6, "major_combat_kills": 6, "major_combat_losses": 10, "cp_leak": 0},
+    ]
+    bd_conq = qd.extract_behavioral_descriptor("conq_spec", conq_rows)
+    bd_diplo = qd.extract_behavioral_descriptor("diplo_spec", diplo_rows)
+    assert bd_conq.niche_scores["conquest_aggressor"] > bd_diplo.niche_scores["conquest_aggressor"]
+    assert bd_diplo.niche_scores["diplo_culture_flex"] > bd_conq.niche_scores["diplo_culture_flex"]
+    arch = qd.QDArchive()
+    arch.add(bd_conq)
+    arch.add(bd_diplo)
+    assert arch.elites["conquest_aggressor"].name == "conq_spec"
+    assert arch.elites["diplo_culture_flex"].name == "diplo_spec"
+
 
 

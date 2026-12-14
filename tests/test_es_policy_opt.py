@@ -1422,6 +1422,39 @@ def test_bug252_smoke_gate_overrides_hard_harm_on_gen2() -> None:
     assert dec["recommend_skip_final_eval"] is True
 
 
+def test_v5_diverse_victory_fitness_dominance_and_anti_suicide() -> None:
+    """v5_diverse_victory preserves strict win dominance, rewards DOM/DIPLO/CULT wins,
+    and credits productive city captures without rewarding suicide wars."""
+    assert "v5_diverse_victory" in es.ES_FITNESS_MODES
+    space_win = es.compute_es_fitness(
+        {"official_win": True, "non_time_win": True, "victory_type": "SPACE", "end_turn": 255, "cap_lost": False, "t200_sci": 400, "ss_parts_added": 6, "apollo_done": True},
+        "v5_diverse_victory",
+    )
+    dom_win = es.compute_es_fitness(
+        {"official_win": True, "non_time_win": True, "victory_type": "DOM", "end_turn": 255, "cap_lost": False, "cities_captured": 4, "seat_dows_initiated": 2, "major_combat_kills": 45, "major_combat_losses": 20},
+        "v5_diverse_victory",
+    )
+    diplo_win = es.compute_es_fitness(
+        {"official_win": True, "non_time_win": True, "victory_type": "DIPLO", "end_turn": 255, "cap_lost": False, "t200_wonders": 7, "t200_cities": 5, "t200_sci": 380},
+        "v5_diverse_victory",
+    )
+    strong_conquest_loss = es.compute_es_fitness(
+        {"official_win": False, "cap_lost": False, "end_turn": 220, "cities_captured": 3, "seat_dows_initiated": 1, "major_combat_kills": 30, "major_combat_losses": 12},
+        "v5_diverse_victory",
+    )
+    passive_loss = es.compute_es_fitness(
+        {"official_win": False, "cap_lost": False, "end_turn": 220, "cities_captured": 0, "seat_dows_initiated": 0, "major_combat_kills": 5, "major_combat_losses": 10},
+        "v5_diverse_victory",
+    )
+    suicide_dow_loss = es.compute_es_fitness(
+        {"official_win": False, "cap_lost": True, "cap_loss_turn": 95, "end_turn": 95, "cities_captured": 0, "seat_dows_initiated": 2, "major_combat_kills": 2, "major_combat_losses": 15},
+        "v5_diverse_victory",
+    )
+    assert dom_win > space_win > strong_conquest_loss > passive_loss > suicide_dow_loss
+    assert diplo_win > space_win
+
+
+
 
 
 

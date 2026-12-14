@@ -151,7 +151,7 @@ ES_TRUNK_LORA_NAMES: Tuple[str, ...] = (
 )
 
 ES_PARAM_SCOPES: Tuple[str, ...] = ("head", "bridge", "trunk_lora")
-ES_FITNESS_MODES: Tuple[str, ...] = ("v1", "v2_tempo", "v3_deity_tempo", "v4_deity_balanced")
+ES_FITNESS_MODES: Tuple[str, ...] = ("v1", "v2_tempo", "v3_deity_tempo", "v4_deity_balanced", "v5_diverse_victory")
 
 
 def resolve_es_param_groups(
@@ -205,6 +205,13 @@ def compute_es_fitness(row: Mapping[str, Any], fitness_mode: str = "v1") -> floa
         observed on arb1054 without penalizing land-only maps), and stronger happiness &
         solvency deterrence (`0.55 * unh_rate + 0.45 * bkr_rate`), while preserving strict
         win dominance (`>= 13.6` vs `<= 10.0`).
+      - `v5_diverse_victory`: preserves strict win dominance while breaking Science-only
+        lock-in (~98% Space, 0% Domination/Culture, 0 offensive DOWs). Grants a `+2.0`
+        bonus for legitimate non-Space victories (`DOM`/`DIPLO`/`CULT`) and uses
+        `max(science_path, conquest_path, diplo_cult_path)` tempo shaping so productive
+        city-capture conquest (strictly gated on actual `cities_captured > 0` + positive
+        K/D, never rewarding suicide wars) and Diplomacy/Culture paths earn full dense
+        stepping-stone credit alongside Science.
     """
     win = 1.0 if row.get("official_win") else 0.0
     nt_win = 1.0 if row.get("non_time_win") else 0.0
@@ -220,6 +227,70 @@ def compute_es_fitness(row: Mapping[str, Any], fitness_mode: str = "v1") -> floa
     unh = float(row.get("unhappy_turns") or 0.0)
 
     mode = str(fitness_mode or "v1").strip().lower()
+    if mode == "v5_diverse_victory":
+        vtype = str(row.get("victory_type") or "").strip().upper()
+        non_space_bonus = 2.0 if (win > 0.0 and vtype in ("DOM", "DOMINATION", "DIPLO", "DIPLOMATIC", "CULT", "CULTURE")) else 0.0
+        win_term = 15.0 * win + 3.0 * nt_win * max(0.0, (330.0 - end_t) / 100.0) + non_space_bonus
+        alive_t = max(20.0, min(cap_t, 330.0) if cap_lost else min(end_t, 330.0))
+        bkr_rate = min(1.0, max(0.0, bkr) / alive_t)
+        unh_rate = min(1.0, max(0.0, unh) / alive_t)
+        emb_losses = float(row.get("units_lost_embarked") or 0.0)
+        kd_shrunk = max(0.0, kills) / (max(0.0, losses) + 4.0)
+        nav_k = max(0.0, float(row.get("units_killed_naval") or 0.0))
+        nav_l = max(0.0, float(row.get("units_lost_naval") or 0.0))
+        nav_kd_norm = (
+            min(1.0, (nav_k / (nav_l + 2.0)) / 1.50)
+            if (nav_k + nav_l) > 0.0
+            else min(1.0, kd_shrunk / 1.25)
+        )
+        apollo = 1.0 if (row.get("apollo_done") or row.get("apollo_done_turn")) else 0.0
+        t150_sci = _extract_snapshot_sci(row, "t150", "t150_sci")
+        t100_sci = _extract_snapshot_sci(row, "t100", "t100_sci")
+        nc_t = float(row.get("nc_turn") or 0.0)
+        edu_t = float(row.get("edu_turn") or 0.0)
+        pla_t = float(row.get("plastics_turn") or 0.0)
+        nc_clock = max(0.0, min(1.0, (115.0 - nc_t) / 50.0)) if nc_t > 0.0 else 0.0
+        edu_clock = max(0.0, min(1.0, (130.0 - edu_t) / 50.0)) if edu_t > 0.0 else 0.0
+        pla_clock = max(0.0, min(1.0, (215.0 - pla_t) / 65.0)) if pla_t > 0.0 else 0.0
+        science_path = (
+            0.70 * min(1.0, max(0.0, ss_parts) / 6.0)
+            + 0.30 * apollo
+            + 0.50 * min(1.0, max(0.0, t200_sci) / 550.0)
+            + 0.45 * min(1.0, max(0.0, t150_sci) / 250.0)
+            + 0.35 * min(1.0, max(0.0, t100_sci) / 100.0)
+            + 0.30 * nc_clock
+            + 0.35 * edu_clock
+            + 0.35 * pla_clock
+        )
+        cities_cap = max(0.0, float(row.get("cities_captured") or 0.0))
+        cities_lost = max(0.0, float(row.get("cities_lost") or 0.0))
+        net_cities_cap = max(0.0, cities_cap - cities_lost)
+        dows_init = max(0.0, float(row.get("seat_dows_initiated") or 0.0))
+        productive_offense = 1.0 if (dows_init >= 1.0 and net_cities_cap >= 1.0) else 0.0
+        conquest_path = (
+            1.45 * min(1.0, net_cities_cap / 3.0)
+            + 0.45 * productive_offense
+            + 0.75 * min(1.0, max(0.0, kd_shrunk - 0.50) / 1.00)
+            + 0.45 * nav_kd_norm
+            + 0.20 * min(1.0, max(0.0, t150_sci) / 250.0)
+        )
+        t200_wonders = max(0.0, float(row.get("t200_wonders") or 0.0))
+        t200_cities = max(0.0, float(row.get("t200_cities") or 0.0))
+        diplo_cult_path = (
+            1.15 * min(1.0, t200_wonders / 8.0)
+            + 0.70 * min(1.0, t200_cities / 6.0)
+            + 0.65 * min(1.0, max(0.0, t200_sci) / 500.0)
+            + 0.45 * max(0.0, 1.0 - bkr_rate)
+            + 0.35 * max(0.0, 1.0 - unh_rate)
+        )
+        path_tempo = max(science_path, conquest_path, diplo_cult_path)
+        tempo = path_tempo + 0.35 * min(1.0, kd_shrunk / 1.25) + 0.25 * nav_kd_norm
+        pen = 0.45 * bkr_rate + 0.55 * unh_rate + 0.40 * min(1.0, max(0.0, emb_losses) / 12.0)
+        if not cap_lost:
+            body = 2.2 * (1.0 + 0.45 * tempo) + tempo - pen
+        else:
+            body = 1.1 * (min(max(0.0, cap_t), 330.0) / 330.0) + 0.60 * tempo - pen
+        return float(win_term + body)
     if mode == "v4_deity_balanced":
         win_term = 15.0 * win + 3.0 * nt_win * max(0.0, (330.0 - end_t) / 100.0)
         alive_t = max(20.0, min(cap_t, 330.0) if cap_lost else min(end_t, 330.0))

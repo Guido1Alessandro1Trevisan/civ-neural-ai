@@ -72,6 +72,8 @@ NICHE_NAMES: Tuple[str, ...] = (
     "archipelago_naval",
     "science_tempo",
     "balanced_generalist",
+    "conquest_aggressor",
+    "diplo_culture_flex",
 )
 
 # Canonical parameter-scope sets matching `scripts/fc_es_policy_opt.py` without coupling imports.
@@ -799,11 +801,36 @@ def extract_behavioral_descriptor(
     else:
         eco_tempo = edu_score if edu_turns else sci_score
 
+    avg_cities_cap = float(np.mean([max(0.0, float(r.get("cities_captured") or 0.0)) for r in valid]))
+    avg_wonders = float(np.mean([max(0.0, float(r.get("t200_wonders") or 0.0)) for r in valid]))
+    non_space_wins = sum(
+        1
+        for r in valid
+        if _row_won(r)
+        and str(r.get("victory_type") or "").strip().upper()
+        in ("DOM", "DOMINATION", "DIPLO", "DIPLOMATIC", "CULT", "CULTURE")
+    )
+    non_space_wr = float(non_space_wins) / float(len(valid))
+
     niche_scores = {
         "pangaea_survivor": round(0.55 * pangaea_wr + 0.30 * cap_kept_rate + 0.15 * min(combat_kd, 2.0) / 2.0, 6),
         "archipelago_naval": round(0.60 * archipelago_wr + 0.25 * min(naval_kd, 2.5) / 2.5 + 0.15 * cap_kept_rate, 6),
         "science_tempo": round(0.55 * overall_wr + 0.35 * eco_tempo + 0.10 * cap_kept_rate, 6),
         "balanced_generalist": round(0.65 * overall_wr + 0.20 * cap_kept_rate + 0.15 * eco_tempo, 6),
+        "conquest_aggressor": round(
+            0.40 * overall_wr
+            + 0.30 * min(avg_cities_cap / 2.0, 1.0)
+            + 0.20 * min(combat_kd, 2.0) / 2.0
+            + 0.10 * cap_kept_rate,
+            6,
+        ),
+        "diplo_culture_flex": round(
+            0.45 * overall_wr
+            + 0.35 * min(non_space_wr / 0.15, 1.0)
+            + 0.10 * min(avg_wonders / 8.0, 1.0)
+            + 0.10 * cap_kept_rate,
+            6,
+        ),
     }
 
     return BehavioralDescriptor(
