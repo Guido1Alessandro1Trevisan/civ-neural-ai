@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -59,3 +60,63 @@ def test_arb1117_dry_run_passes() -> None:
     )
     assert p.returncode == 0, f"dry-run failed:\n{p.stdout}\n{p.stderr}"
     assert "DRY-RUN PASS" in p.stdout
+
+
+def test_bug282_arb1117_emits_run_rc_and_gates_broken_mlhsd(tmp_path: Path) -> None:
+    """Bug #282A/B regression: run.sh+run_eval.py emit run.rc (no arb1118 deadlock) & reject Space-corrupted MLHSD."""
+    run_sh = (REPO_ROOT / "runs/arb1117_bm1_map_moe_and_mlhsd_eval/run.sh").read_text(encoding="utf-8")
+    run_py = (REPO_ROOT / "runs/arb1117_bm1_map_moe_and_mlhsd_eval/run_eval.py").read_text(encoding="utf-8")
+    assert "run.rc" in run_sh, "Bug #282A: arb1117/run.sh must emit run.rc so queued arb1118 never deadlocks"
+    assert '"run.rc"' in run_py, "Bug #282A: arb1117/run_eval.py must emit run.rc on non-dry-run exit"
+
+    mod = _load_arb1117()
+    # Space-corrupted Ep1-like MLHSD (top1_s1_vic=0.799) must be rejected even if v17_cert is ok!
+    bad_summary = tmp_path / "bad_summary.json"
+    bad_summary.write_text(
+        json.dumps(
+            {
+                "arms": {
+                    "mlhsd_from_defender": {
+                        "out_cvfc": str(mod.C_TIGHT),
+                        "v17_cert": {"ok": True, "cert_path": str(mod.CERT_TIGHT)},
+                        "final_val": {
+                            "pass_mlhsd_gate": False,
+                            "p_s1_hap_stu": 0.811,
+                            "p_s1_sci_stu": 0.841,
+                            "top1_s1_vic": 0.799,
+                            "top1_s1_war": 0.882,
+                            "kl_nontarget_subs": 0.0054,
+                        },
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert mod.discover_mlhsd_arm(bad_summary) is None
+
+    # Clean MLHSD passing preservation gate must be accepted
+    good_summary = tmp_path / "good_summary.json"
+    good_summary.write_text(
+        json.dumps(
+            {
+                "arms": {
+                    "mlhsd_from_defender": {
+                        "out_cvfc": str(mod.C_TIGHT),
+                        "v17_cert": {"ok": True, "cert_path": str(mod.CERT_TIGHT)},
+                        "final_val": {
+                            "pass_mlhsd_gate": True,
+                            "p_s1_hap_stu": 0.78,
+                            "p_s1_sci_stu": 0.84,
+                            "top1_s1_vic": 0.985,
+                            "top1_s1_war": 0.972,
+                            "kl_nontarget_subs": 0.004,
+                        },
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    found = mod.discover_mlhsd_arm(good_summary)
+    assert found is not None and found[0] == "mlhsd_from_defender"
