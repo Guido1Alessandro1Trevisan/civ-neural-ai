@@ -30,6 +30,15 @@ for _p in (str(REPO_ROOT / "scripts"), str(REPO_ROOT / "src")):
 from civ_ai.civ5.models.pure_civformer import export_cvfc_binary, load_cvfc_binary  # noqa: E402
 
 
+def _is_inference_param(name: str) -> bool:
+    """Only `.cvfc`-serialized inference parameters affect C++/Python policy logits.
+
+    `training_heads.*` are randomly initialized on every `load_cvfc_binary()` call
+    and would otherwise dominate delta L2 norms and bias pairwise cosines toward +0.5.
+    """
+    return not name.startswith("training_heads.")
+
+
 def _param_group(name: str) -> str:
     if name.startswith("world_blocks.") or name.startswith("mem_") or name.startswith("world_"):
         return "trunk"
@@ -42,8 +51,9 @@ def merge_state_dicts_task_arithmetic(
 ) -> Tuple[Dict[str, torch.Tensor], Dict[str, Any]]:
     """Compute theta_base + sum_i alpha_i * (theta_i - theta_base) in float64.
 
-    Returns (merged_state_dict, diagnostics) including L2 delta norms and
-    pairwise delta cosines (overall, bridge_head, trunk).
+    Restricts deltas and orthogonality diagnostics strictly to inference parameters
+    (excluding unserialized `training_heads.*`). Returns (merged_state_dict, diagnostics)
+    including L2 delta norms and pairwise delta cosines (overall, bridge_head, trunk).
     """
     if not components:
         raise ValueError("components must be non-empty")
@@ -67,7 +77,7 @@ def merge_state_dicts_task_arithmetic(
             t = sd[k]
             if b.shape != t.shape:
                 raise ValueError(f"Component {cname} shape mismatch on {k}: {t.shape} vs {b.shape}")
-            if not torch.is_floating_point(b):
+            if not torch.is_floating_point(b) or not _is_inference_param(k):
                 continue
             diff = (t.detach().to(torch.float64) - b.detach().to(torch.float64)) * float(alpha)
             dmap[k] = diff
@@ -125,12 +135,12 @@ def merge_state_dicts_task_arithmetic(
                 "trunk": _cos(dot_tr, ni_tr, nj_tr),
             }
 
-    # Exact float64 sum back to base dtype
+    # Exact float64 sum back to base dtype (inference params only; keep base training_heads)
     merged: Dict[str, torch.Tensor] = {}
     tot_sq_all = 0.0
     for k in keys:
         b = base_sd[k]
-        if not torch.is_floating_point(b):
+        if not torch.is_floating_point(b) or not _is_inference_param(k):
             merged[k] = b.detach().clone()
             continue
         acc = torch.zeros_like(b, dtype=torch.float64)

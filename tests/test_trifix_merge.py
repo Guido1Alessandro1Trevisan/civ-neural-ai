@@ -82,3 +82,42 @@ def test_arb1110_seed_panel_disjoint_from_protected_and_recent():
         end = start + n - 1
         for f0, f1 in forbidden:
             assert end < f0 or start > f1, f"arb1110 panel {start}..{end} overlaps {f0}..{f1}"
+
+
+def test_bug275_trifix_excludes_unserialized_training_heads():
+    """Bug #275 regression: randomly re-initialized `training_heads.*` must not pollute merge norms or cosines."""
+    base = {
+        "act_fc1.weight": torch.tensor([1.0, 2.0, 3.0, 4.0]),
+        "training_heads.critic_fc1.weight": torch.tensor([10.0, -10.0, 5.0, -5.0]),
+    }
+    c1 = {
+        "act_fc1.weight": base["act_fc1.weight"] + torch.tensor([1.0, 0.0, 0.0, 0.0]),
+        "training_heads.critic_fc1.weight": torch.tensor([-99.0, 88.0, -77.0, 66.0]),
+    }
+    c2 = {
+        "act_fc1.weight": base["act_fc1.weight"] + torch.tensor([0.0, 1.0, 0.0, 0.0]),
+        "training_heads.critic_fc1.weight": torch.tensor([50.0, 50.0, 50.0, 50.0]),
+    }
+    merged, diag = tm.merge_state_dicts_task_arithmetic(base, [("c1", c1, 1.0), ("c2", c2, 1.0)])
+    assert torch.allclose(merged["act_fc1.weight"], torch.tensor([2.0, 3.0, 3.0, 4.0]))
+    assert torch.equal(merged["training_heads.critic_fc1.weight"], base["training_heads.critic_fc1.weight"])
+    assert abs(diag["components"]["c1"]["l2_all"] - 1.0) < 1e-6
+    assert abs(diag["components"]["c2"]["l2_all"] - 1.0) < 1e-6
+    assert abs(diag["pairwise_cos"]["c1__vs__c2"]["all"]) < 1e-6
+
+
+def test_bug274_arb1110_cert_matches_engine_sha_and_uses_certify_arm():
+    """Bug #274 regression: arb1110 must use engine_sha256 + frontier_water_passed and fc_local_fow_cert.certify_arm."""
+    mod_path = ROOT / "runs/arb1110_bm2_ased_and_trifix_eval/run_eval.py"
+    if not mod_path.is_file():
+        pytest.skip("arb1110 not created yet")
+    src = mod_path.read_text(encoding="utf-8")
+    assert "certify_checkpoint_local" not in src, "Non-existent fc_local_fow_cert.certify_checkpoint_local reference!"
+    assert "fow_cert.certify_arm(" in src
+    spec = importlib.util.spec_from_file_location("arb1110_eval_b274", mod_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    if mod.CERT_TIGHT.is_file() and mod.C_TIGHT.is_file() and mod.BIN.is_file():
+        matched = mod.cert_matches(mod.CERT_TIGHT, mod.C_TIGHT)
+        assert matched is not None, "cert_matches failed to match verified tight_awr_perm cert (engine_sha256)"
