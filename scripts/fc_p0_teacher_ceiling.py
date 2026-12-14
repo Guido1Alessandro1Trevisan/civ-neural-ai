@@ -696,8 +696,15 @@ def run_receding_horizon_game(
     lua_flags: Sequence[str],
     checkpoint: str,
     inner_workers: int = 6,
+    opp_handicap: str = "HANDICAP_KING",
+    use_v26_env: bool = False,
+    reseed_verify: bool = False,
 ) -> Dict[str, Any]:
     t0 = time.monotonic()
+    v26_env: Dict[str, str] = {}
+    if use_v26_env:
+        v26_env = fleet.build_canonical_v26_engine_env({})
+        fleet.validate_engine_env_contract(v26_env, temp=0.0)
     shm_root = Path("/dev/shm") if Path("/dev/shm").is_dir() else Path(tempfile.gettempdir())
     sdir = shm_root / f"fc_p0rh_{os.getpid()}_{arm}_s{seed}_{uuid.uuid4().hex[:8]}"
     sdir.mkdir(parents=True, exist_ok=True)
@@ -716,6 +723,11 @@ def run_receding_horizon_game(
     t100_sci = None
     t150_sci = None
     t200_sci = None
+    t100_cities = None
+    t200_cities = None
+    t200_wonders = None
+    t100_techs = None
+    t200_techs = None
     cp_leak_sum = 0
     official_win = False
     dead = False
@@ -723,6 +735,9 @@ def run_receding_horizon_game(
     victory_type = ""
     seg_trace: List[Dict[str, Any]] = []
     non_greedy_picks = 0
+    reseed_checked = 0
+    reseed_retained = 0
+    reseed_margin_sum = 0.0
 
     try:
         seg_idx = 0
@@ -744,8 +759,10 @@ def run_receding_horizon_game(
                     seed=int(seed) + seg_idx * 97 + ci * 13,
                     temp=temp,
                     rep=ci,
-                    opp_handicap="HANDICAP_KING",
+                    opp_handicap=opp_handicap,
                 )
+                if v26_env:
+                    env.update(v26_env)
                 so = seg_dir / f"cand_{ci:02d}.Civ5Save"
                 res = run_segment_rollout(
                     env=env,
@@ -797,12 +814,91 @@ def run_receding_horizon_game(
                 t150_sci = best_r["t150_sci"]
             if best_r.get("t200_sci") is not None and t200_sci is None:
                 t200_sci = best_r["t200_sci"]
+            if best_r.get("t100_cities") is not None and t100_cities is None:
+                t100_cities = best_r["t100_cities"]
+            if best_r.get("t200_cities") is not None and t200_cities is None:
+                t200_cities = best_r["t200_cities"]
+            if best_r.get("t200_wonders") is not None and t200_wonders is None:
+                t200_wonders = best_r["t200_wonders"]
+            if best_r.get("t100_techs") is not None and t100_techs is None:
+                t100_techs = best_r["t100_techs"]
+            if best_r.get("t200_techs") is not None and t200_techs is None:
+                t200_techs = best_r["t200_techs"]
+
+            seg_reseed_margin: Optional[float] = None
+            if (
+                reseed_verify
+                and best_ci != 0
+                and best_save.is_file()
+                and cand_results[0][2].is_file()
+                and not best_r.get("game_over")
+                and target_turn < max_turns
+            ):
+                rs_seed = int(seed) + 50000 + seg_idx * 131
+                rs_step = min(horizon, max_turns - target_turn)
+                rs_env = h10.build_arm_env(
+                    "w7_greedy",
+                    engine_profile=ei.DEFAULT_ENGINE_PROFILE,
+                    db_path=db_path,
+                    lua_path=lua_root,
+                    checkpoint=checkpoint,
+                    audit_path="/dev/null",
+                    seed=rs_seed,
+                    temp=0.0,
+                    rep=0,
+                    opp_handicap=opp_handicap,
+                )
+                if v26_env:
+                    rs_env.update(v26_env)
+                rs_best = run_segment_rollout(
+                    env=rs_env,
+                    seed=rs_seed,
+                    map_name=map_name,
+                    binary=binary,
+                    db_path=db_path,
+                    lua_flags=lua_flags,
+                    turns=rs_step,
+                    load_save=best_save,
+                    save_turn=-1,
+                    save_out=None,
+                    reseed=True,
+                    timeout_sec=180.0,
+                )
+                rs_greedy = run_segment_rollout(
+                    env=rs_env,
+                    seed=rs_seed,
+                    map_name=map_name,
+                    binary=binary,
+                    db_path=db_path,
+                    lua_flags=lua_flags,
+                    turns=rs_step,
+                    load_save=cand_results[0][2],
+                    save_turn=-1,
+                    save_out=None,
+                    reseed=True,
+                    timeout_sec=180.0,
+                )
+                if (
+                    rs_best.get("ok")
+                    and rs_greedy.get("ok")
+                    and int(rs_best.get("cp_leak", 1)) == 0
+                    and int(rs_greedy.get("cp_leak", 1)) == 0
+                ):
+                    reseed_checked += 1
+                    seg_reseed_margin = round(
+                        float(rs_best["fow_score"]) - float(rs_greedy["fow_score"]), 3
+                    )
+                    reseed_margin_sum += seg_reseed_margin
+                    if float(rs_best["fow_score"]) > float(rs_greedy["fow_score"]):
+                        reseed_retained += 1
+
             seg_trace.append({
                 "seg": seg_idx,
                 "t_end": int(best_r.get("end_turn", target_turn)),
                 "best_ci": best_ci,
                 "best_score": float(best_r["fow_score"]),
                 "greedy_score": float(cand_results[0][1]["fow_score"]),
+                "reseed_margin": seg_reseed_margin,
                 "term_sci": best_r.get("term_sci"),
                 "term_cities": best_r.get("term_cities"),
             })
@@ -858,6 +954,9 @@ def run_receding_horizon_game(
             "cp_leak": int(cp_leak_sum),
             "n_segments": len(seg_trace),
             "non_greedy_picks": int(non_greedy_picks),
+            "reseed_checked": int(reseed_checked),
+            "reseed_retained": int(reseed_retained),
+            "reseed_margin_sum": round(float(reseed_margin_sum), 3),
             "seg_trace": seg_trace,
             "wall_s": round(time.monotonic() - t0, 2),
         }
@@ -1017,14 +1116,25 @@ def run_worker(args: argparse.Namespace) -> None:
             with concurrent.futures.ThreadPoolExecutor(max_workers=outer_w) as ex:
                 rows = list(ex.map(_run_mp, my_jobs_mp))
     elif args.exp == "receding-search":
-        seeds18 = make_matched_king_seeds(int(args.seeds_per_map))
+        seed_base = int(getattr(args, "seed_base", 8600001))
+        opp_handicap = str(getattr(args, "opp_handicap", "HANDICAP_KING") or "HANDICAP_KING")
+        use_v26_env = bool(getattr(args, "use_v26_env", False))
+        reseed_verify = bool(getattr(args, "reseed_verify", False))
+        seeds18 = make_matched_king_seeds(int(args.seeds_per_map), seed_base=seed_base)
+        protected = set(range(900001, 900037)) | set(range(970001, 970073))
+        if {s for s, _ in seeds18} & protected:
+            raise ValueError(f"Refusing to run receding-search on protected seeds (seed_base={seed_base})")
         jobs_s: List[Tuple[str, int, str, Tuple[float, ...]]] = []
-        for s, m in make_matched_king_seeds(max(1, int(getattr(args, "ctrl_seeds_per_map", 1)))):
+        for s, m in make_matched_king_seeds(max(1, int(getattr(args, "ctrl_seeds_per_map", 1))), seed_base=seed_base):
             jobs_s.append(("receding_greedy_k1_ctrl", s, m, (0.0,)))
         for s, m in seeds18:
             jobs_s.append(("receding_fow_k6", s, m, DEFAULT_SEARCH_TEMPS))
         my_jobs_s = [j for i, j in enumerate(jobs_s) if (i % n_sh) == si]
-        print(f"[p0-ceiling shard {si}/{n_sh}] receding-search jobs={len(my_jobs_s)}", flush=True)
+        print(
+            f"[p0-ceiling shard {si}/{n_sh}] receding-search jobs={len(my_jobs_s)} "
+            f"(base={seed_base}, handicap={opp_handicap}, v26={use_v26_env}, reseed_verify={reseed_verify})",
+            flush=True,
+        )
         outer_w = max(1, min(len(my_jobs_s), max(1, int(args.workers) // 6)))
 
         def _run_s(job: Tuple[str, int, str, Tuple[float, ...]]) -> Dict[str, Any]:
@@ -1042,6 +1152,9 @@ def run_worker(args: argparse.Namespace) -> None:
                 lua_flags=lua_flags,
                 checkpoint=args.checkpoint,
                 inner_workers=min(6, max(1, int(args.workers) // max(1, outer_w))),
+                opp_handicap=opp_handicap,
+                use_v26_env=use_v26_env,
+                reseed_verify=reseed_verify and (len(temps) > 1),
             )
 
         if my_jobs_s:
@@ -1118,6 +1231,20 @@ def summarize_p0(out_dir: Path, *, baseline_h10_dir: Optional[Path] = None) -> D
             a: h10.summarize_paired_vs_base(by_arm["receding_greedy_k1_ctrl"], rs)
             for a, rs in by_arm.items() if a != "receding_greedy_k1_ctrl"
         }
+    reseed_summary: Dict[str, Any] = {}
+    for a, rs in by_arm.items():
+        chk = sum(int(r.get("reseed_checked", 0) or 0) for r in rs if r.get("ok"))
+        ret = sum(int(r.get("reseed_retained", 0) or 0) for r in rs if r.get("ok"))
+        msum = sum(float(r.get("reseed_margin_sum", 0.0) or 0.0) for r in rs if r.get("ok"))
+        if chk > 0:
+            reseed_summary[a] = {
+                "reseed_checked": chk,
+                "reseed_retained": ret,
+                "reseed_retention_frac": round(ret / float(chk), 4),
+                "reseed_mean_margin": round(msum / float(chk), 3),
+            }
+    if reseed_summary:
+        summary["reseed_verification"] = reseed_summary
     return summary
 
 
@@ -1207,6 +1334,9 @@ def launch_fleet(args: argparse.Namespace) -> int:
                     f"--seeds-per-map {int(args.seeds_per_map)} --ctrl-seeds-per-map {int(args.ctrl_seeds_per_map)} --horizon {int(args.horizon)} "
                     f"--seed-base {int(args.seed_base)} --record-train-base {int(args.record_train_base)} --record-train-per-map {int(args.record_train_per_map)} "
                     f"--plan-strength {float(args.plan_strength):.2f} "
+                    f"--opp-handicap {str(getattr(args, 'opp_handicap', 'HANDICAP_KING'))} "
+                    f"{'--use-v26-env ' if getattr(args, 'use_v26_env', False) else ''}"
+                    f"{'--reseed-verify ' if getattr(args, 'reseed_verify', False) else ''}"
                     f"--workers {int(args.workers)}"
                 )
                 r = subprocess.run([*fleet._ssh_base(ip), remote_cmd], capture_output=True, text=True, timeout=3000)
@@ -1278,6 +1408,9 @@ def main() -> int:
     ap.add_argument("--num-shards", type=int, default=1)
     ap.add_argument("--only-shards", default="", help="Comma-separated shard indices to rerun")
     ap.add_argument("--total-shards", type=int, default=0, help="Total shard count when using --only-shards")
+    ap.add_argument("--opp-handicap", default="HANDICAP_KING", help="Opponent handicap (e.g. HANDICAP_KING, HANDICAP_EMPEROR)")
+    ap.add_argument("--use-v26-env", action="store_true", help="Enforce canonical v26 pure-neural engine env (Bug #312 guard)")
+    ap.add_argument("--reseed-verify", action="store_true", help="Verify non-greedy receding segments under independent --reseed RNG")
     args = ap.parse_args()
 
     if args.mode == "worker":
