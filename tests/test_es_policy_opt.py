@@ -1349,6 +1349,31 @@ def test_run_es_generation_end_to_end_mixed_difficulty_and_ges_telemetry(tmp_pat
         es.run_es_generation(args)
 
 
+def test_bug245_248_canonical_v26_engine_env_guardrail() -> None:
+    """Bugs #245/#248: reject missing v23..v26 flags or closed TACTICS=6; accept canonical builder."""
+    import fc_eval_fleet as fleet
+
+    # Broken arb1078 env (missing V23..V26 + TACTICS=6) MUST fail closed
+    broken_1078 = {"CIV5_FC_VARLEN_WORLD": "1", "CIV5_FC_PATH2_TACTICS": "6"}
+    with pytest.raises(ValueError, match="Missing canonical v26 engine env flags"):
+        fleet.assert_canonical_v26_engine_env(broken_1078)
+
+    # Canonical env with closed TACTICS=6 MUST fail closed unless explicitly opted in
+    tactics6 = fleet.build_canonical_v26_engine_env(overrides={"CIV5_FC_PATH2_TACTICS": "6"})
+    with pytest.raises(ValueError, match="CIV5_FC_PATH2_TACTICS"):
+        fleet.assert_canonical_v26_engine_env(tactics6)
+    fleet.assert_canonical_v26_engine_env(tactics6, allow_path2_tactics=True)
+
+    # Clean canonical pure-neural env passes and strips stale CIV5_* vars
+    clean = fleet.build_canonical_v26_engine_env({"PATH": "/usr/bin", "CIV5_FC_ENSEMBLE_MODE": "stale"})
+    assert "CIV5_FC_ENSEMBLE_MODE" not in clean
+    forwarded = fleet.assert_canonical_v26_engine_env(clean)
+    assert forwarded["CIV5_FC_V24_PLAN_PERSIST"] == "1"
+    assert forwarded["CIV5_FC_V26_SPACE_CONV"] == "1"
+    assert forwarded["CIV5_FC_PATH2_TACTICS"] == "0"
+
+
+
 
 
 

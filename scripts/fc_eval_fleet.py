@@ -539,6 +539,72 @@ def assert_no_stop_on_seat0_dead(environ: Optional[Mapping[str, str]] = None) ->
         )
 
 
+# Bug #245/#248 permanent guardrail: canonical v23..v26 pure-neural engine env flags.
+# Omitting V24_PLAN_PERSIST/V24_RIVAL_OBS/V25_NAVAL_ECON/V26_SPACE_CONV or enabling closed
+# TACTICS=6 silently collapses Emperor win rate from ~28-31% down to ~2.4%.
+CANONICAL_V26_PURE_NEURAL_ENV: Dict[str, str] = {
+    "CIV5_FC_V23_INTERFACE": "1",
+    "CIV5_FC_V24_PLAN_PERSIST": "1",
+    "CIV5_FC_V24_PLAN_EMA": "0.15",
+    "CIV5_FC_V24_RIVAL_OBS": "1",
+    "CIV5_FC_V25_NAVAL_ECON": "1",
+    "CIV5_FC_V25_SAFE_EMERG_SS": "0",
+    "CIV5_FC_VARLEN_WORLD": "1",
+    "CIV5_FC_V26_SPACE_CONV": "1",
+    "CIV5_FC_PATH2_SPACE": "0",
+    "CIV5_FC_PATH2_MACRO": "0",
+    "CIV5_FC_PATH2_WORKERS": "0",
+    "CIV5_FC_PATH2_TACTICS": "0",
+    "CIV5_FC_PATH2_DIPLO": "0",
+    "CIV5_FC_PATH2_WAR_PORTFOLIO": "off",
+}
+
+
+def build_canonical_v26_engine_env(
+    base_environ: Optional[Mapping[str, str]] = None,
+    *,
+    overrides: Optional[Mapping[str, str]] = None,
+) -> Dict[str, str]:
+    """Return a clean environment dict with all canonical v23..v26 pure-neural flags set."""
+    src = os.environ if base_environ is None else base_environ
+    out = {k: str(v) for k, v in src.items() if not k.startswith("CIV5_")}
+    out.update(CANONICAL_V26_PURE_NEURAL_ENV)
+    if overrides:
+        for k, v in overrides.items():
+            out[str(k)] = str(v)
+    return out
+
+
+def assert_canonical_v26_engine_env(
+    environ: Optional[Mapping[str, str]] = None,
+    *,
+    allow_path2_tactics: bool = False,
+) -> Dict[str, str]:
+    """Fail-closed check that canonical v23..v26 engine flags are present (prevents Bugs #245/#248)."""
+    src = os.environ if environ is None else environ
+    required_one = (
+        "CIV5_FC_V23_INTERFACE",
+        "CIV5_FC_V24_PLAN_PERSIST",
+        "CIV5_FC_V24_RIVAL_OBS",
+        "CIV5_FC_V25_NAVAL_ECON",
+        "CIV5_FC_VARLEN_WORLD",
+        "CIV5_FC_V26_SPACE_CONV",
+    )
+    missing = [k for k in required_one if str(src.get(k, "")).strip() != "1"]
+    if missing:
+        raise ValueError(
+            f"Missing canonical v26 engine env flags (=1): {missing}. "
+            "Use fc_eval_fleet.build_canonical_v26_engine_env() to prevent ~30%->2% macro collapse (Bug #245/#248)."
+        )
+    tactics = str(src.get("CIV5_FC_PATH2_TACTICS", "0")).strip()
+    if not allow_path2_tactics and tactics not in ("", "0"):
+        raise ValueError(
+            f"Refusing non-zero CIV5_FC_PATH2_TACTICS={tactics!r} on pure-neural v26 run "
+            "(TACTICS=6 is closed; pass allow_path2_tactics=True only for explicit Path-2 ablations)."
+        )
+    return collect_forwarded_engine_env(src)
+
+
 class ShardExecutionError(RuntimeError):
     """Raised when a remote shard fails, preserving its exact exit/SSH returncode."""
 
