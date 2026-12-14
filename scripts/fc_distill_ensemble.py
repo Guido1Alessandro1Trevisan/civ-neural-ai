@@ -99,19 +99,36 @@ def _autocast_ctx(device: torch.device, enabled: bool):
 def compute_ensemble_prob_targets(
     teacher_logits: Sequence[torch.Tensor],
     cand_mask: torch.Tensor,
+    *,
+    teacher_mode: str = "prob",
 ) -> torch.Tensor:
-    """Exact C++ `CIV5_FC_ENSEMBLE_MODE=prob` target distribution `(1/M) * sum_m softmax(logits_m)`."""
+    """Exact C++ `CIV5_FC_ENSEMBLE_MODE` (`prob` or `logit`) target distribution over legal `cand_mask`."""
     if not teacher_logits:
         raise ValueError("Need at least one teacher logit tensor")
+    mode = str(teacher_mode or "prob").strip().lower()
+    if mode not in ("prob", "logit"):
+        raise ValueError(f"Unsupported teacher_mode={teacher_mode!r}; expected 'prob' or 'logit'")
     mask = cand_mask.to(dtype=torch.bool)
+    mask_f = mask.float()
+    if mode == "logit":
+        denom = mask_f.sum(dim=-1, keepdim=True).clamp(min=1.0)
+        logit_sum: Optional[torch.Tensor] = None
+        for logits in teacher_logits:
+            z = logits.float() * mask_f
+            mean_v = z.sum(dim=-1, keepdim=True) / denom
+            centered = (z - mean_v) * mask_f
+            logit_sum = centered if logit_sum is None else (logit_sum + centered)
+        z_ens = (logit_sum / float(len(teacher_logits))).masked_fill(~mask, -1e9)
+        p_ens = F.softmax(z_ens, dim=-1) * mask_f
+        return p_ens / p_ens.sum(dim=-1, keepdim=True).clamp(min=1e-12)
     probs_sum: Optional[torch.Tensor] = None
     for logits in teacher_logits:
         masked = logits.float().masked_fill(~mask, -1e9)
-        p = F.softmax(masked, dim=-1) * mask.float()
+        p = F.softmax(masked, dim=-1) * mask_f
         p = p / p.sum(dim=-1, keepdim=True).clamp(min=1e-12)
         probs_sum = p if probs_sum is None else (probs_sum + p)
     p_ens = probs_sum / float(len(teacher_logits))
-    p_ens = p_ens * mask.float()
+    p_ens = p_ens * mask_f
     return p_ens / p_ens.sum(dim=-1, keepdim=True).clamp(min=1e-12)
 
 
@@ -300,6 +317,7 @@ def evaluate_student_against_ensemble(
     batch_size: int = 512,
     max_val_rows_per_shard: int = 12000,
     use_bf16: bool = True,
+    teacher_mode: str = "prob",
 ) -> Dict[str, Any]:
     """Evaluate student KL and top-1 agreement against `P_ens` on disjoint holdout shards."""
     student.eval()
@@ -330,7 +348,7 @@ def evaluate_student_against_ensemble(
                     _forward_logits_batch(t, data, idx, device=device, use_bf16=use_bf16)[0]
                     for t in teachers
                 ]
-                p_ens = compute_ensemble_prob_targets(t_logits_list, cm)
+                p_ens = compute_ensemble_prob_targets(t_logits_list, cm, teacher_mode=teacher_mode)
                 kl = compute_forward_kl_per_row(s_logits, p_ens, cm).cpu().numpy()
 
                 s_top = s_logits.float().masked_fill(~cm, -1e9).argmax(dim=-1).cpu().numpy()
@@ -426,6 +444,7 @@ def train_distill_ensemble(
     trunk_lr: float = 3e-5,
     weight_decay: float = 1e-4,
     sub_weight_power: float = 0.5,
+    teacher_mode: str = "prob",
     seed: int = 42,
     device_str: str = "auto",
 ) -> Dict[str, Any]:
@@ -461,7 +480,7 @@ def train_distill_ensemble(
     opt = torch.optim.AdamW(param_groups, weight_decay=float(weight_decay))
 
     print(
-        f"[distill] scope={scope} trainable={n_train:,}/{n_total:,} ({100.0*n_train/max(1,n_total):.1f}%) "
+        f"[distill] scope={scope} teacher_mode={teacher_mode} trainable={n_train:,}/{n_total:,} ({100.0*n_train/max(1,n_total):.1f}%) "
         f"teachers={len(teachers)} train_shards={len(train_shards)} val_shards={len(val_shards)} "
         f"openings={split_info}",
         flush=True,
@@ -469,7 +488,8 @@ def train_distill_ensemble(
 
     baseline_eval = evaluate_student_against_ensemble(
         student, teachers, val_shards,
-        device=device, batch_size=batch_size, max_val_rows_per_shard=max_val_rows_per_shard, use_bf16=use_bf16,
+        device=device, batch_size=batch_size, max_val_rows_per_shard=max_val_rows_per_shard,
+        use_bf16=use_bf16, teacher_mode=teacher_mode,
     )
     print(
         f"[distill] BASELINE (init): kl={baseline_eval['mean_kl']:.5f} macro_kl={baseline_eval['macro_sub_mean_kl']} "
@@ -523,7 +543,7 @@ def train_distill_ensemble(
                     ]
                 opt.zero_grad(set_to_none=True)
                 s_logits, cm = _forward_logits_batch(student, data, idx, device=device, use_bf16=use_bf16)
-                p_ens = compute_ensemble_prob_targets(t_logits_list, cm)
+                p_ens = compute_ensemble_prob_targets(t_logits_list, cm, teacher_mode=teacher_mode)
                 kl_row = compute_forward_kl_per_row(s_logits, p_ens, cm)
                 subs = torch.from_numpy(data["sub_id"][idx]).to(device=device, dtype=torch.long).clamp(0, 15)
                 w_row = w_table_t[subs]
@@ -541,7 +561,8 @@ def train_distill_ensemble(
 
         val_ev = evaluate_student_against_ensemble(
             student, teachers, val_shards,
-            device=device, batch_size=batch_size, max_val_rows_per_shard=max_val_rows_per_shard, use_bf16=use_bf16,
+            device=device, batch_size=batch_size, max_val_rows_per_shard=max_val_rows_per_shard,
+            use_bf16=use_bf16, teacher_mode=teacher_mode,
         )
         kl_red = (
             100.0 * (1.0 - val_ev["mean_kl"] / max(1e-9, baseline_eval["mean_kl"]))
@@ -602,6 +623,7 @@ def train_distill_ensemble(
     }
     report = {
         "scope": scope,
+        "teacher_mode": str(teacher_mode),
         "trainable_params": n_train,
         "total_params": n_total,
         "teachers": [str(p) for p in teacher_paths],
@@ -634,6 +656,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--trunk-lr", type=float, default=3e-5)
     ap.add_argument("--weight-decay", type=float, default=1e-4)
     ap.add_argument("--sub-weight-power", type=float, default=0.5)
+    ap.add_argument("--teacher-mode", default="prob", choices=("prob", "logit"), help="Ensemble target mode matching C++ CIV5_FC_ENSEMBLE_MODE")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--device", default="auto", choices=("auto", "cuda", "cpu"))
     args = ap.parse_args(argv)
@@ -654,6 +677,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         trunk_lr=float(args.trunk_lr),
         weight_decay=float(args.weight_decay),
         sub_weight_power=float(args.sub_weight_power),
+        teacher_mode=str(args.teacher_mode),
         seed=int(args.seed),
         device_str=str(args.device),
     )

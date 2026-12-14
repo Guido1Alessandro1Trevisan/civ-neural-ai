@@ -366,5 +366,34 @@ def test_bug249_permute_adv_seed_destroys_win_loss_gap_preserving_distribution()
     assert perm_gap < 0.03, f"Expected near-zero permuted gap, got {perm_gap}"
 
 
+def test_distill_ensemble_logit_mode_matches_cpp_poe():
+    """Verify fc_distill_ensemble teacher_mode='logit' matches C++ CIV5_FC_ENSEMBLE_MODE=logit PoE exactly."""
+    import fc_distill_ensemble as de
+
+    z1 = torch.tensor([[4.0, 0.0, 0.0, 99.0], [1.0, 3.0, -2.0, -50.0]], dtype=torch.float32)
+    z2 = torch.tensor([[0.0, 4.0, 0.0, -99.0], [2.0, 1.0, 0.0, 50.0]], dtype=torch.float32)
+    mask = torch.tensor([[True, True, True, False], [True, True, True, False]])
+
+    p_prob = de.compute_ensemble_prob_targets([z1, z2], mask, teacher_mode="prob")
+    p_logit = de.compute_ensemble_prob_targets([z1, z2], mask, teacher_mode="logit")
+
+    # Masked-out slot must have exact zero probability in both modes
+    assert torch.all(p_prob[:, 3] == 0.0)
+    assert torch.all(p_logit[:, 3] == 0.0)
+    assert torch.allclose(p_prob.sum(dim=-1), torch.ones(2), atol=1e-6)
+    assert torch.allclose(p_logit.sum(dim=-1), torch.ones(2), atol=1e-6)
+
+    # Exact C++ PoE formula: softmax(0.5 * ((z1 - mean_legal(z1)) + (z2 - mean_legal(z2))))
+    for row in range(2):
+        l1 = z1[row, :3] - z1[row, :3].mean()
+        l2 = z2[row, :3] - z2[row, :3].mean()
+        expected = torch.softmax(0.5 * (l1 + l2), dim=-1)
+        assert torch.allclose(p_logit[row, :3], expected, atol=1e-6)
+
+    # On row 0 ([4,0,0] vs [0,4,0]), PoE differs cleanly from mixture-of-experts prob averaging
+    assert not torch.allclose(p_logit[0, :3], p_prob[0, :3], atol=1e-2)
+
+
+
 
 
