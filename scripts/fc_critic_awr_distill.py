@@ -94,6 +94,7 @@ def compute_episode_critic_advantages(
     terminal_alpha: float = 0.35,
     awr_beta: float = 1.5,
     awr_w_max: float = 4.0,
+    adv_mode: str = "awr",
     use_terminal_bootstrap: bool = True,
     permute_outcomes_seed: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
@@ -182,10 +183,19 @@ def compute_episode_critic_advantages(
             raw_adv[idx[i]] = dv - float(risk_lambda) * dr + (float(terminal_alpha) * y_res if terminal_alpha != 0.0 else 0.0)
 
     mean_a = float(np.mean(raw_adv))
-    std_a = max(1e-4, float(np.std(raw_adv)))
-    z_adv = (raw_adv - mean_a) / std_a
-    pos_z = np.maximum(0.0, z_adv)
-    w_awr = np.clip(np.exp(float(awr_beta) * pos_z) - 1.0, 0.0, float(awr_w_max))
+    raw_std = float(np.std(raw_adv))
+    if raw_std < 1e-6:
+        z_adv = np.zeros_like(raw_adv)
+    else:
+        z_adv = (raw_adv - mean_a) / raw_std
+    if adv_mode == "contrastive_ppo":
+        a_raw = np.tanh(float(awr_beta) * z_adv)
+        w_awr = a_raw - float(np.mean(a_raw))
+    elif adv_mode == "awr":
+        pos_z = np.maximum(0.0, z_adv)
+        w_awr = np.clip(np.exp(float(awr_beta) * pos_z) - 1.0, 0.0, float(awr_w_max))
+    else:
+        raise ValueError(f"Unsupported adv_mode: {adv_mode!r}")
 
     # Diagnostic: does raw_adv separate true winning vs losing episodes?
     win_mask = yo_true > 0.5
@@ -193,16 +203,18 @@ def compute_episode_critic_advantages(
     stats = {
         "n_snapshots": n,
         "n_episodes": len(ep_to_win),
+        "adv_mode": str(adv_mode),
         "use_terminal_bootstrap": bool(use_terminal_bootstrap),
         "outcomes_permuted": permute_outcomes_seed is not None,
         "raw_adv_mean": round(mean_a, 5),
-        "raw_adv_std": round(std_a, 5),
+        "raw_adv_std": round(raw_std, 5),
         "raw_adv_win_mean": round(float(np.mean(raw_adv[win_mask])), 5) if np.any(win_mask) else None,
         "raw_adv_loss_mean": round(float(np.mean(raw_adv[loss_mask])), 5) if np.any(loss_mask) else None,
         "critic_only_win_mean": round(float(np.mean(critic_only_adv[win_mask])), 5) if np.any(win_mask) else None,
         "critic_only_loss_mean": round(float(np.mean(critic_only_adv[loss_mask])), 5) if np.any(loss_mask) else None,
         "awr_weight_mean": round(float(np.mean(w_awr)), 5),
         "awr_weight_pos_frac": round(float(np.mean(w_awr > 0.0)), 4),
+        "awr_weight_neg_frac": round(float(np.mean(w_awr < 0.0)), 4),
         "awr_weight_p95": round(float(np.percentile(w_awr, 95)), 4),
     }
     return raw_adv.astype(np.float32), w_awr.astype(np.float32), stats
@@ -220,6 +232,7 @@ def load_shard_with_critic_weights(
     terminal_alpha: float = 0.35,
     awr_beta: float = 1.5,
     awr_w_max: float = 4.0,
+    adv_mode: str = "awr",
     use_terminal_bootstrap: bool = True,
     permute_outcomes_seed: Optional[int] = None,
     critic_batch_size: int = 512,
@@ -245,6 +258,7 @@ def load_shard_with_critic_weights(
         terminal_alpha=terminal_alpha,
         awr_beta=awr_beta,
         awr_w_max=awr_w_max,
+        adv_mode=adv_mode,
         use_terminal_bootstrap=use_terminal_bootstrap,
         permute_outcomes_seed=permute_outcomes_seed,
     )
@@ -309,6 +323,37 @@ def compute_awr_nll_per_row(
     return nll, a_legal
 
 
+def compute_contrastive_ppo_loss_per_row(
+    student_logits: torch.Tensor,
+    init_logits: torch.Tensor,
+    chosen_idx: torch.Tensor,
+    cand_mask: torch.Tensor,
+    adv: torch.Tensor,
+    *,
+    clip_eps: float = 0.15,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Zero-mean signed clipped-ratio PPO surrogate (`-min(A*r, A*clip(r, 1-eps, 1+eps))`).
+
+    Solves the pred_0175 positive-mean AWR distillation confounder (`cos(real, perm)=+0.80`):
+      - Positive advantages reinforce good decisions up to ratio `1 + clip_eps`,
+      - Negative advantages actively suppress blunders (embarked bleed / siege greed) down to
+        ratio `1 - clip_eps` without `-log pi -> +inf` instability,
+      - Zero-mean advantages ensure `E[grad] == 0` under a permuted/null critic.
+    """
+    s_nll, a_ok = compute_awr_nll_per_row(student_logits, chosen_idx, cand_mask)
+    with torch.no_grad():
+        i_nll, _ = compute_awr_nll_per_row(init_logits.detach(), chosen_idx, cand_mask)
+    log_ratio = (i_nll - s_nll).clamp(min=-5.0, max=5.0)
+    ratio = torch.exp(log_ratio)
+    eps = max(1e-3, float(clip_eps))
+    adv_f = adv.float()
+    surr1 = adv_f * ratio
+    surr2 = adv_f * torch.clamp(ratio, 1.0 - eps, 1.0 + eps)
+    pg_loss = -torch.minimum(surr1, surr2)
+    pg_loss = torch.where(a_ok, pg_loss, torch.zeros_like(pg_loss))
+    return pg_loss, a_ok
+
+
 def evaluate_critic_awr_holdout(
     student: PureCivFormer,
     init_model: PureCivFormer,
@@ -328,6 +373,7 @@ def evaluate_critic_awr_holdout(
         t.eval()
 
     total_kl = 0.0
+    total_kl_init = 0.0
     total_agree = 0
     total_n = 0
     # Per (source_seed, episode_id) accumulate mean dlogp = logp_student - logp_init
@@ -356,9 +402,12 @@ def evaluate_critic_awr_holdout(
                 t_logits = [de._forward_logits_batch(t, batch, idx, device=device, use_bf16=use_bf16)[0] for t in teachers]
                 p_ens = de.compute_ensemble_prob_targets(t_logits, cm)
                 kl_row = de.compute_forward_kl_per_row(s_logits, p_ens, cm)
+                p_init = F.softmax(i_logits.float().masked_fill(~cm, -1e9), dim=-1)
+                kl_init_row = de.compute_forward_kl_per_row(s_logits, p_init, cm)
                 s_top1 = s_logits.float().masked_fill(~cm, -1e9).argmax(dim=-1)
                 e_top1 = p_ens.argmax(dim=-1)
                 total_kl += float(kl_row.sum().item())
+                total_kl_init += float(kl_init_row.sum().item())
                 total_agree += int((s_top1 == e_top1).sum().item())
                 total_n += int(len(idx))
 
@@ -407,6 +456,7 @@ def evaluate_critic_awr_holdout(
     return {
         "n_rows": total_n,
         "mean_kl_vs_ens": round(total_kl / max(1, total_n), 6),
+        "mean_kl_vs_init": round(total_kl_init / max(1, total_n), 6),
         "top1_vs_ens": round(total_agree / max(1, total_n), 5),
         "holdout_causal_all": _agg_mixed(ep_dlogp_sum, ep_dlogp_cnt),
         "holdout_causal_t60_260": _agg_mixed(ep_mid_sum, ep_mid_cnt),
@@ -437,6 +487,10 @@ def train_critic_awr_distill(
     awr_coef: float = 0.35,
     awr_beta: float = 1.5,
     awr_w_max: float = 4.0,
+    adv_mode: str = "awr",
+    kl_anchor: str = "teachers",
+    kl_coef: float = 1.0,
+    clip_eps: float = 0.15,
     use_terminal_bootstrap: bool = True,
     permute_outcomes_seed: Optional[int] = None,
     seed: int = 42,
@@ -476,8 +530,9 @@ def train_critic_awr_distill(
     opt = torch.optim.AdamW(param_groups, weight_decay=float(weight_decay))
 
     print(
-        f"[critic-awr] scope={scope} trainable={n_train:,}/{n_total:,} critic={critic_checkpoint.name} "
-        f"awr_coef={awr_coef} h={horizon_turns} risk_lam={risk_lambda} term_a={terminal_alpha} "
+        f"[critic-awr] scope={scope} adv_mode={adv_mode} kl_anchor={kl_anchor} kl_coef={kl_coef} "
+        f"trainable={n_train:,}/{n_total:,} critic={critic_checkpoint.name} "
+        f"awr_coef={awr_coef} clip_eps={clip_eps} h={horizon_turns} risk_lam={risk_lambda} term_a={terminal_alpha} "
         f"train_shards={len(train_shards)} val_shards={len(val_shards)} openings={split_info}",
         flush=True,
     )
@@ -497,6 +552,7 @@ def train_critic_awr_distill(
             terminal_alpha=terminal_alpha,
             awr_beta=awr_beta,
             awr_w_max=awr_w_max,
+            adv_mode=adv_mode,
             use_terminal_bootstrap=use_terminal_bootstrap,
             permute_outcomes_seed=(int(permute_outcomes_seed) + s_i if permute_outcomes_seed is not None else None),
             use_bf16=use_bf16,
@@ -543,18 +599,43 @@ def train_critic_awr_distill(
                 for pg, base_lr in zip(opt.param_groups, ([lr] if bridge_params else []) + ([trunk_lr] if trunk_params else [])):
                     pg["lr"] = float(base_lr) * lr_scale
 
+                need_init_logits = (kl_anchor == "init") or (adv_mode == "contrastive_ppo")
                 with torch.no_grad():
-                    t_logits = [de._forward_logits_batch(t, batch, idx, device=device, use_bf16=use_bf16)[0] for t in teachers]
+                    i_logits = (
+                        de._forward_logits_batch(init_model, batch, idx, device=device, use_bf16=use_bf16)[0]
+                        if need_init_logits
+                        else None
+                    )
+                    t_logits = (
+                        [de._forward_logits_batch(t, batch, idx, device=device, use_bf16=use_bf16)[0] for t in teachers]
+                        if kl_anchor == "teachers"
+                        else None
+                    )
                 s_logits, cm = de._forward_logits_batch(student, batch, idx, device=device, use_bf16=use_bf16)
-                p_ens = de.compute_ensemble_prob_targets(t_logits, cm)
-                kl_row = de.compute_forward_kl_per_row(s_logits, p_ens, cm)
+                if kl_anchor == "init":
+                    assert i_logits is not None
+                    p_anchor = F.softmax(i_logits.float().masked_fill(~cm, -1e9), dim=-1)
+                elif kl_anchor == "teachers":
+                    assert t_logits is not None
+                    p_anchor = de.compute_ensemble_prob_targets(t_logits, cm)
+                else:
+                    raise ValueError(f"Unsupported kl_anchor: {kl_anchor!r}")
+                kl_row = de.compute_forward_kl_per_row(s_logits, p_anchor, cm)
                 a_t = torch.from_numpy(batch["chosen_idx"][idx]).to(device=device, dtype=torch.long)
-                nll_row, _ = compute_awr_nll_per_row(s_logits, a_t, cm)
                 w_awr = torch.from_numpy(batch["awr_weight"][idx]).to(device=device, dtype=torch.float32)
                 sid = torch.from_numpy(batch["sub_id"][idx]).to(device=device, dtype=torch.long).clamp(0, 15)
                 sw = sub_w_table[sid]
-                awr_term = float(awr_coef) * w_awr * nll_row
-                loss = ((kl_row + awr_term) * sw).sum() / sw.sum().clamp(min=1e-6)
+                if adv_mode == "contrastive_ppo":
+                    assert i_logits is not None
+                    w_centered = w_awr - w_awr.mean()
+                    pg_row, _ = compute_contrastive_ppo_loss_per_row(
+                        s_logits, i_logits, a_t, cm, w_centered, clip_eps=clip_eps
+                    )
+                    awr_term = float(awr_coef) * pg_row
+                else:
+                    nll_row, _ = compute_awr_nll_per_row(s_logits, a_t, cm)
+                    awr_term = float(awr_coef) * w_awr * nll_row
+                loss = ((float(kl_coef) * kl_row + awr_term) * sw).sum() / sw.sum().clamp(min=1e-6)
 
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
@@ -594,18 +675,31 @@ def train_critic_awr_distill(
 
     out_dir.mkdir(parents=True, exist_ok=True)
     out_cvfc = out_dir / f"student_critic_awr_{scope}.cvfc"
+    with torch.no_grad():
+        sq_delta = 0.0
+        for (n_s, p_s), (_, p_i) in zip(student.named_parameters(), init_model.named_parameters()):
+            if n_s.startswith("training_heads."):
+                continue
+            d = (p_s.detach().float() - p_i.detach().float())
+            sq_delta += float((d * d).sum().item())
+        delta_l2_vs_init = round(math.sqrt(sq_delta), 6)
     export_cvfc_binary(student.eval().cpu(), str(out_cvfc))
     final_val = history[-1]["val"] if history else baseline_ev
     report = {
         "scope": scope,
         "trainable_params": n_train,
         "total_params": n_total,
+        "delta_l2_vs_init": delta_l2_vs_init,
         "teachers": [str(p) for p in teacher_paths],
         "init_checkpoint": str(init_checkpoint),
         "critic_checkpoint": str(critic_checkpoint),
         "out_cvfc": str(out_cvfc),
         "split_info": split_info,
         "hyperparams": {
+            "adv_mode": adv_mode,
+            "kl_anchor": kl_anchor,
+            "kl_coef": kl_coef,
+            "clip_eps": clip_eps,
             "horizon_turns": horizon_turns,
             "risk_lambda": risk_lambda,
             "terminal_alpha": terminal_alpha,
@@ -651,6 +745,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--awr-coef", type=float, default=0.35)
     ap.add_argument("--awr-beta", type=float, default=1.5)
     ap.add_argument("--awr-w-max", type=float, default=4.0)
+    ap.add_argument("--adv-mode", default="awr", choices=("awr", "contrastive_ppo"), help="Advantage mode: positive-only AWR or zero-mean clipped-ratio contrastive PPO")
+    ap.add_argument("--kl-anchor", default="teachers", choices=("teachers", "init"), help="Forward-KL trust-region anchor: teachers ensemble or init_checkpoint")
+    ap.add_argument("--kl-coef", type=float, default=1.0, help="Forward-KL trust-region coefficient")
+    ap.add_argument("--clip-eps", type=float, default=0.15, help="Probability-ratio clip epsilon for contrastive_ppo mode")
     ap.add_argument("--no-terminal-bootstrap", action="store_true", help="Disable terminal y_win bootstrap on final <h turns (100%% pure-critic TD when terminal_alpha=0)")
     ap.add_argument("--permute-outcomes-seed", type=int, default=None, help="Permute episode-level official_outcome within source_seed for airtight null controls")
     ap.add_argument("--seed", type=int, default=42)
@@ -681,6 +779,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         awr_coef=float(args.awr_coef),
         awr_beta=float(args.awr_beta),
         awr_w_max=float(args.awr_w_max),
+        adv_mode=str(args.adv_mode),
+        kl_anchor=str(args.kl_anchor),
+        kl_coef=float(args.kl_coef),
+        clip_eps=float(args.clip_eps),
         use_terminal_bootstrap=not bool(args.no_terminal_bootstrap),
         permute_outcomes_seed=args.permute_outcomes_seed,
         seed=int(args.seed),

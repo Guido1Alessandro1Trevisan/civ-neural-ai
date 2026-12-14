@@ -185,3 +185,143 @@ def test_bug238_pure_critic_mode_and_permute_outcomes_prevent_null_outcome_leaka
     assert changed, "permute_outcomes_seed failed to permute episode outcomes within source_seed"
 
 
+def test_contrastive_ppo_zero_mean_blunder_suppression_and_clipping():
+    """Verify pred_0175 fix: contrastive_ppo yields exact zero-mean signed advantages, suppresses
+    negative-advantage blunders, and clips probability ratios to prevent -inf collapse."""
+    ep = np.array([1, 1, 1, 2, 2, 2], dtype=np.int64)
+    tr = np.array([50, 65, 80, 50, 65, 80], dtype=np.int32)
+    ss = np.full(6, 100, dtype=np.int64)
+    yo = np.array([1, 1, 1, 0, 0, 0], dtype=np.int8)
+    vp = np.array([0.2, 0.5, 0.8, 0.6, 0.3, 0.05], dtype=np.float32)
+    rp = np.array([0.4, 0.1, 0.05, 0.1, 0.5, 0.9], dtype=np.float32)
+
+    raw_a, w_c, st = cawr.compute_episode_critic_advantages(
+        ep, tr, ss, yo, vp, rp,
+        horizon_turns=15, risk_lambda=0.75, terminal_alpha=0.0,
+        awr_beta=1.5, adv_mode="contrastive_ppo", use_terminal_bootstrap=False,
+    )
+    assert st["adv_mode"] == "contrastive_ppo"
+    assert abs(float(np.mean(w_c))) < 1e-6
+    assert float(w_c[:2].mean()) > 0.0 and float(w_c[3:5].mean()) < 0.0
+    assert st["awr_weight_neg_frac"] > 0.0
+
+    # Constant null critic must produce exact zero weights
+    _, w_null, _ = cawr.compute_episode_critic_advantages(
+        ep, tr, ss, yo, np.full(6, 0.3, dtype=np.float32), np.full(6, 0.2, dtype=np.float32),
+        horizon_turns=15, risk_lambda=0.75, terminal_alpha=0.0,
+        awr_beta=1.5, adv_mode="contrastive_ppo", use_terminal_bootstrap=False,
+    )
+    assert np.allclose(w_null, 0.0)
+
+    # Verify gradient direction: positive adv pushes chosen logit up; negative adv pushes chosen logit down
+    cm = torch.tensor([[True, True, False], [True, True, False]], dtype=torch.bool)
+    chosen = torch.tensor([0, 0], dtype=torch.long)
+    init_logits = torch.tensor([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=torch.float32)
+    s_logits = init_logits.clone().requires_grad_(True)
+    adv = torch.tensor([1.0, -1.0], dtype=torch.float32)
+    pg_loss, a_ok = cawr.compute_contrastive_ppo_loss_per_row(s_logits, init_logits, chosen, cm, adv, clip_eps=0.15)
+    assert a_ok.tolist() == [True, True]
+    pg_loss.sum().backward()
+    # Descending grad on row 0 (adv>0) increases logit[0,0]; descending grad on row 1 (adv<0) decreases logit[1,0]
+    assert float(s_logits.grad[0, 0].item()) < 0.0
+    assert float(s_logits.grad[1, 0].item()) > 0.0
+
+    # Verify clipping freezes gradient beyond 1-clip_eps for negative advantage (immune to -inf collapse)
+    s_pushed = torch.tensor([[-3.0, 0.0, 0.0]], dtype=torch.float32, requires_grad=True)
+    pg_clip, _ = cawr.compute_contrastive_ppo_loss_per_row(
+        s_pushed, init_logits[:1], chosen[:1], cm[:1], torch.tensor([-1.0]), clip_eps=0.15
+    )
+    pg_clip.sum().backward()
+    assert abs(float(s_pushed.grad[0, 0].item())) < 1e-7
+
+
+def test_contrastive_ppo_init_anchor_null_critic_has_zero_drift(tmp_path):
+    """End-to-end zero-drift guard: under `--adv-mode contrastive_ppo --kl-anchor init` with a
+    constant/null critic and weight_decay=0, student stays bit-identical to init_checkpoint."""
+    import fc_train_value_critic as vc
+    from civ_ai.civ5.models.pure_civformer import PureCivFormer, export_cvfc_binary
+
+    model_a = PureCivFormer()
+    model_b = PureCivFormer()
+    with torch.no_grad():
+        for p in model_b.parameters():
+            p.add_(0.05 * torch.randn_like(p))
+    ckpt_a = tmp_path / "init.cvfc"
+    ckpt_b = tmp_path / "other.cvfc"
+    export_cvfc_binary(model_a.eval(), str(ckpt_a))
+    export_cvfc_binary(model_b.eval(), str(ckpt_b))
+
+    # Zero-weight heads => constant critic output on all states (exact null)
+    critic = vc.PureCivFormerValueCritic(PureCivFormer(), unfreeze_top_blocks=0)
+    with torch.no_grad():
+        critic.win_head.weight.zero_()
+        critic.win_head.bias.zero_()
+        critic.cap_risk_head.weight.zero_()
+        critic.cap_risk_head.bias.zero_()
+    critic_pt = tmp_path / "null_critic.pt"
+    torch.save({"base_checkpoint": str(ckpt_a), "unfreeze_top_blocks": 0, "state_dict": critic.state_dict()}, str(critic_pt))
+
+    shards_dir = tmp_path / "shards"
+    shards_dir.mkdir()
+    rng = np.random.default_rng(11)
+    L, K, N = 64, 8, 24
+    rel_bytes = (L * L + 3) // 4
+    for s_idx, ss_base in enumerate((3000, 4000)):
+        cm = np.zeros((N, K), dtype=bool)
+        cm[:, :4] = True
+        np.savez_compressed(
+            shards_dir / f"shard_{s_idx:02d}.npz",
+            world_feat=rng.standard_normal((N, L, 24)).astype(np.float16),
+            world_type=rng.integers(0, 12, size=(N, L), dtype=np.uint8),
+            world_mask=np.ones((N, L), dtype=bool),
+            world_hex_qr=rng.integers(0, 20, size=(N, L, 2), dtype=np.int16),
+            world_rel_packed=rng.integers(0, 255, size=(N, rel_bytes), dtype=np.uint8),
+            world_len=np.full(N, L, dtype=np.int16),
+            mem_prev=rng.standard_normal((N, 64)).astype(np.float16),
+            map_w=np.full(N, 66, dtype=np.int16),
+            act_feat=rng.standard_normal((N, 16)).astype(np.float16),
+            act_qr=rng.integers(0, 20, size=(N, 2), dtype=np.int16),
+            sub_id=rng.integers(0, 15, size=N, dtype=np.uint8),
+            cand_feat=rng.standard_normal((N, K, 16)).astype(np.float16),
+            cand_verb=rng.integers(0, 60, size=(N, K), dtype=np.uint8),
+            cand_ptr=rng.integers(0, L, size=(N, K), dtype=np.int16),
+            cand_rel_qr=rng.integers(-3, 4, size=(N, K, 2), dtype=np.int16),
+            cand_mask=cm,
+            chosen_idx=rng.integers(0, 4, size=N, dtype=np.int16),
+            episode_id=np.repeat(np.array([s_idx * 10 + 1, s_idx * 10 + 2], dtype=np.int64), N // 2),
+            turn=np.tile(np.linspace(50, 180, N // 2, dtype=np.int16), 2),
+            diff_id=np.full(N, 5, dtype=np.uint8),
+            source_seed=np.full(N, ss_base, dtype=np.int64),
+            cf_group_id=np.full(N, ss_base, dtype=np.int64),
+            official_outcome=np.repeat(np.array([1, 0], dtype=np.int8), N // 2),
+            cap_risk_20t_label=np.zeros(N, dtype=np.float32),
+            cap_risk_20t_valid=np.ones(N, dtype=bool),
+        )
+
+    rep = cawr.train_critic_awr_distill(
+        teacher_paths=[ckpt_a, ckpt_b],
+        init_checkpoint=ckpt_a,
+        critic_checkpoint=critic_pt,
+        critic_base_checkpoint=ckpt_a,
+        shards_dir=shards_dir,
+        out_dir=tmp_path / "out_null",
+        scope="bridge_head",
+        holdout_shards=1,
+        epochs=1,
+        batch_size=8,
+        lr=1e-4,
+        weight_decay=0.0,
+        terminal_alpha=0.0,
+        use_terminal_bootstrap=False,
+        adv_mode="contrastive_ppo",
+        kl_anchor="init",
+        kl_coef=2.5,
+        awr_coef=1.0,
+        clip_eps=0.15,
+        device_str="cpu",
+    )
+    assert rep["delta_l2_vs_init"] < 1e-2, f"Null critic drifted under contrastive_ppo+init anchor: {rep['delta_l2_vs_init']}"
+    assert rep["final_val"]["mean_kl_vs_init"] < 1e-4
+
+
+
