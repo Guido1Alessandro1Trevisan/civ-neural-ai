@@ -28,11 +28,11 @@ def test_arb1128_slice_and_imm_deity_critic_gate_pass_and_fail() -> None:
         ROOT / "runs/arb1128_imm_deity_50t_critic_e1/eval_imm_deity_critics.py",
     )
     data = {
-        "diff_id": np.array([6, 6, 7, 7], dtype=np.int64),
+        "diff_id": np.array([3, 3, 4, 4], dtype=np.int64),
         "turn": np.array([50, 100, 60, 120], dtype=np.int32),
     }
-    sub = ev.slice_by_mask(data, data["diff_id"] == 7)
-    assert sub["diff_id"].tolist() == [7, 7]
+    sub = ev.slice_by_mask(data, data["diff_id"] == 4)
+    assert sub["diff_id"].tolist() == [4, 4]
     assert sub["turn"].tolist() == [60, 120]
 
     bench_ok = {
@@ -124,3 +124,40 @@ def test_arb1129_fail_closed_gate_and_zero_win_deity_perm_gap(tmp_path: Path) ->
     # Must fail when cosine collapses (>= 0.25)
     cg_cos = m1129.evaluate_causal_gate(fv_r, fv_p, {"cos_all": 0.40, "cos_head": 0.50}, perm_stats)
     assert cg_cos["pass_causal_gate"] is False
+
+
+def test_arb1128_1129_gpu_vm_zones_match_fleet_catalog() -> None:
+    """Bug #290 regression: GPU VM zones must resolve from fc_fleet_catalog.GPU_VMS (never stale us-east1-b)."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import fc_fleet_catalog
+
+    m1128 = _load_mod(
+        "arb1128_launch_mod",
+        ROOT / "runs/arb1128_imm_deity_50t_critic_e1/launch_e1.py",
+    )
+    name, zone = m1128.GPU_VM.split(":", 1)
+    assert name in fc_fleet_catalog.GPU_VMS
+    assert zone == fc_fleet_catalog.GPU_VMS[name].zone
+
+    src1129 = (ROOT / "runs/arb1129_imm_deity_50t_cppo_2xa100/launch_2xa100.py").read_text(encoding="utf-8")
+    assert "us-east1-b" not in src1129
+    assert "fc_fleet_catalog.GPU_VMS['civ5-rl-learner-e1']" in src1129
+
+
+def test_arb1128_bug291_292_canonical_diff_ids_and_zero_seed_overlap() -> None:
+    """Bug #291 & #292 regression: canonical .npz diff_id (3=immortal, 4=deity) + 0 train/val source_seed overlap."""
+    ev_src = (ROOT / "runs/arb1128_imm_deity_50t_critic_e1/eval_imm_deity_critics.py").read_text(encoding="utf-8")
+    assert '("immortal_val", 3), ("deity_val", 4)' in ev_src
+    assert '("immortal_val", 6)' not in ev_src
+
+    comb = ROOT / "runs/arb1127_imm_deity_onpolicy_bank/combined_42_shards"
+    if comb.is_dir() and len(list(comb.glob("shard_*.npz"))) == 42:
+        tr_s, va_s = set(), set()
+        for idx in range(42):
+            z = np.load(comb / f"shard_{idx:02d}.npz")
+            ss = set(int(x) for x in np.unique(z["source_seed"]))
+            if idx < 34:
+                tr_s |= ss
+            else:
+                va_s |= ss
+        assert len(tr_s & va_s) == 0, f"Overlapping train/val source_seeds: {sorted(tr_s & va_s)[:10]}"
