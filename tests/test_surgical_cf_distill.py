@@ -231,3 +231,74 @@ def test_early_defense_gate_and_weight_interpolation():
     assert torch.allclose(m.weight.detach(), torch.full((2, 2), 3.0))
 
 
+def test_early_defense_purch_only_mode_and_min_kl_safe_alpha():
+    """Verify decoupled early_defense_purch skips SUB_CITY_PRODUCTION and min-KL alpha picks 0.75 over 1.0."""
+    n, k = 3, 6
+    sub = np.array([1, 3, 3], dtype=np.int64)
+    turn = np.array([50, 60, 60], dtype=np.int64)
+    cm = np.zeros((n, k), dtype=bool)
+    cm[:, :4] = True
+    cv = np.full((n, k), 5, dtype=np.int64)
+    cf = np.zeros((n, k, 16), dtype=np.float32)
+    ch = np.zeros(n, dtype=np.int64)
+
+    # Row 0: Besieged suicidal wonder prod -> skipped in early_defense_purch!
+    cf[0, :4, 15] = 1.0
+    cf[0, 0, 12] = 1.10
+    cv[0, 1], cf[0, 1, 0], cf[0, 1, 9], cf[0, 1, 10] = 4, 0.16, 1.0, 0.5
+    # Row 1: Besieged affordable gold defender -> TARGET idx=2, kind=5
+    cf[1, 2, 0], cf[1, 2, 1], cf[1, 2, 4], cf[1, 2, 7], cf[1, 2, 8] = 1.65, 0.65, 0.4, 1.0, 1.0
+    # Row 2: Peaceful purchase -> skipped
+    cf[2, 2, 0], cf[2, 2, 1], cf[2, 2, 4], cf[2, 2, 7], cf[2, 2, 8] = 1.65, 0.65, 0.4, 0.0, 1.0
+
+    batch = {"sub_id": sub, "turn": turn, "cand_mask": cm, "cand_verb": cv, "cand_feat": cf, "chosen_idx": ch}
+    is_t, tgt_idx, kind = scf.identify_surgical_targets("early_defense_purch", batch)
+    assert is_t.tolist() == [False, True, False]
+    assert tgt_idx.tolist() == [-1, 2, -1]
+    assert kind.tolist() == [0, 5, 0]
+
+    # Gate checks early_defense_purch_acc + peace_purch_agree + peace_prod_agree
+    ok_ev = {
+        "non_target_kl": 0.0018,
+        "non_target_agree": 0.992,
+        "early_defense_purch_acc": 0.955,
+        "peace_purch_agree": 0.998,
+        "peace_prod_agree": 0.994,
+    }
+    assert scf.check_zero_collision_gate(ok_ev, mode="early_defense_purch")["passed"] is True
+    bad_ev = dict(ok_ev, peace_prod_agree=0.970)
+    assert scf.check_zero_collision_gate(bad_ev, mode="early_defense_purch")["passed"] is False
+
+    # Min-KL safe alpha selector on arb1145 ss_conv table must choose 0.75 (buffered min-KL), NOT 1.0!
+    table = [
+        {"alpha": 1.00, "passed": True, "target_top1_acc": 0.997, "ss_only_top1_acc": 0.996, "non_target_kl": 0.00285, "non_target_agree": 0.98625},
+        {"alpha": 0.85, "passed": True, "target_top1_acc": 0.987, "ss_only_top1_acc": 0.984, "non_target_kl": 0.00216, "non_target_agree": 0.98644},
+        {"alpha": 0.80, "passed": True, "target_top1_acc": 0.976, "ss_only_top1_acc": 0.970, "non_target_kl": 0.00200, "non_target_agree": 0.98762},
+        {"alpha": 0.75, "passed": True, "target_top1_acc": 0.964, "ss_only_top1_acc": 0.955, "non_target_kl": 0.00179, "non_target_agree": 0.98819},
+        {"alpha": 0.70, "passed": True, "target_top1_acc": 0.940, "ss_only_top1_acc": 0.925, "non_target_kl": 0.00160, "non_target_agree": 0.98875},
+        {"alpha": 0.65, "passed": False, "target_top1_acc": 0.910, "ss_only_top1_acc": 0.895, "non_target_kl": 0.00141, "non_target_agree": 0.98906},
+    ]
+    assert scf.select_min_kl_safe_alpha(table, mode="ss_conv") == 0.75
+
+
+
+
+
+@pytest.mark.parametrize("bad", [None, float("nan"), float("inf"), -0.01, True])
+def test_missing_or_invalid_defense_evidence_fails_closed(bad):
+    ev = dict(non_target_kl=0.002, non_target_agree=0.99, early_defense_purch_acc=0.94,
+              early_defense_prod_acc=0.95, peace_prod_agree=0.99, peace_purch_agree=0.99)
+    for mode in ("early_defense", "early_defense_purch"):
+        for key in ("non_target_kl", "early_defense_purch_acc", "peace_prod_agree", "peace_purch_agree"):
+            damaged = dict(ev)
+            del damaged[key]
+            assert not scf.check_zero_collision_gate(damaged, mode=mode)["passed"]
+            damaged[key] = bad
+            assert not scf.check_zero_collision_gate(damaged, mode=mode)["passed"]
+
+
+def test_min_kl_alpha_uses_measured_kl_even_if_nonmonotone():
+    base = dict(passed=True, non_target_agree=0.99, ss_only_top1_acc=0.98)
+    table = [dict(base, alpha=0.7, non_target_kl=0.004), dict(base, alpha=0.8, non_target_kl=0.002)]
+    assert scf.select_min_kl_safe_alpha(table, "ss_conv") == 0.8
+    assert scf.select_min_kl_safe_alpha([], "ss_conv") == 1.0

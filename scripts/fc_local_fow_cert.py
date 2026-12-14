@@ -138,6 +138,35 @@ def sha_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def single_policy_frontier_env(binary: Path, checkpoint: Path) -> Dict[str, str]:
+    """Pin the live frontier replay to a single model and the selected engine."""
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("CIV5_FOW_TEST_", "CIV5_FC_ENSEMBLE_"))}
+    env.update(CIV5_FOW_TEST_BINARY=str(binary.resolve()),
+               CIV5_FOW_TEST_ELITE=str(checkpoint.resolve()),
+               CIV5_FOW_TEST_CHECKPOINT_SHA256=sha_file(checkpoint))
+    return env
+
+
+def verify_single_policy_certificate(cert: Dict[str, Any], binary: Path, checkpoint: Path) -> Tuple[bool, str]:
+    """Bind a strict, completed single-policy certificate to both evaluated files."""
+    if cert.get("passed") is not True:
+        return False, "cert_json_passed_not_true"
+    if cert.get("frontier_water_passed") is not True:
+        return False, "cert_json_frontier_water_not_true"
+    if cert.get("ensemble_sha256"):
+        return False, "unexpected_ensemble"
+    parity = cert.get("parity") or {}
+    error = parity.get("max_abs_diff")
+    if (parity.get("feat_dtype") != "fp32" or parity.get("n_checked") != 200
+            or type(error) not in (float, int) or not 0 <= error < 5e-5):
+        return False, "invalid_parity"
+    for field, path in (("checkpoint", checkpoint), ("engine", binary)):
+        if not path.is_file() or cert.get(f"{field}_sha256") != sha_file(path):
+            return False, f"{field}_sha_mismatch"
+    return True, "ok"
+
+
 def _equal_objs(xs: Sequence[Any], ys: Sequence[Any]) -> bool:
     if len(xs) != len(ys) or not xs:
         return False

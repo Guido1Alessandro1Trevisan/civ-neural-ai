@@ -6,7 +6,7 @@ import importlib.util
 import json
 from pathlib import Path
 
-ROOT = Path("/home/guido/civ-main")
+ROOT = Path(__file__).resolve().parents[1]
 MOD_PATH = ROOT / "runs/arb1143_bm2_surgical_and_fulltrunk_closed_loop_eval/run_eval.py"
 
 
@@ -38,6 +38,9 @@ def test_seed_safety_disjoint_from_all_protected_and_prior_panels():
 def test_fail_closed_discovery_verifies_sha_frontier_and_gates(tmp_path: Path):
     mod = _load_mod()
 
+    mod.BIN = tmp_path / "engine"
+    mod.BIN.write_bytes(b"engine")
+
     def _make_ckpt_and_cert(name: str, *, passed=True, frontier=True, parity=1e-6, tamper_sha=False):
         ck = tmp_path / f"{name}.cvfc"
         ck.write_bytes(f"weights-{name}".encode())
@@ -46,7 +49,8 @@ def test_fail_closed_discovery_verifies_sha_frontier_and_gates(tmp_path: Path):
         cert_p.write_text(json.dumps({
             "passed": passed,
             "frontier_water_passed": frontier,
-            "parity": {"max_abs_diff": parity},
+            "parity": {"max_abs_diff": parity, "feat_dtype": "fp32", "n_checked": 200},
+            "engine_sha256": hashlib.sha256(mod.BIN.read_bytes()).hexdigest(),
             "checkpoint_sha256": ("0" * 64) if tamper_sha else sha,
         }))
         return ck, cert_p
@@ -89,6 +93,7 @@ def test_fail_closed_discovery_verifies_sha_frontier_and_gates(tmp_path: Path):
 
     arms, diag = mod.discover_certified_arms(
         s1142, s1140, s1139, inc,
+        arb1146_summary_path=tmp_path / "missing_1146.json",
         arb1144_summary_path=tmp_path / "missing_1144.json",
         arb1145_summary_path=tmp_path / "missing_1145.json",
     )
@@ -98,6 +103,14 @@ def test_fail_closed_discovery_verifies_sha_frontier_and_gates(tmp_path: Path):
     assert "sha_mismatch" in diag["surgical_early_growth"]["reason"]
     assert diag["ens4_kickstart_real"]["cert_verified"] is False
     assert diag["ens4_kickstart_real"]["reason"] == "cert_json_frontier_water_not_true"
+
+    original = json.loads(cp_ss.read_text())
+    for key in ("checkpoint_sha256", "engine_sha256"):
+        broken = dict(original)
+        del broken[key]
+        cp_ss.write_text(json.dumps(broken))
+        assert not mod.verify_cert_artifact(ck_ss, {"ok": True, "frontier": True, "cert_path": cp_ss})[0]
+    cp_ss.write_text(json.dumps(original))
 
     # Verify arb1145 preference + surgical_early_defense discovery
     ck_ed, cp_ed = _make_ckpt_and_cert("early_defense")
@@ -111,6 +124,7 @@ def test_fail_closed_discovery_verifies_sha_frontier_and_gates(tmp_path: Path):
     }))
     arms2, diag2 = mod.discover_certified_arms(
         s1142, s1140, s1139, inc,
+        arb1146_summary_path=tmp_path / "missing_1146.json",
         arb1144_summary_path=tmp_path / "missing_1144.json",
         arb1145_summary_path=s1145,
     )

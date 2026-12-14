@@ -2278,6 +2278,55 @@ def check_es_receipts() -> Dict[str, Any]:
     return {"ok": not errors, "reasons": errors}
 
 
+def check_shard_metadata_pairing() -> Dict[str, Any]:
+    """Disjoint seeds alone cannot detect stale metadata after a bank reorder."""
+    import fc_distill_ensemble as distill
+
+    reasons = []
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        for i in range(2):
+            np.savez(root / f"src{i}.npz", source_seed=[i], cf_group_id=[10 + i])
+            (root / f"src{i}.json").write_text("{}")
+        shard = root / "shard_00.npz"
+        shard.symlink_to(root / "src1.npz")
+        meta = shard.with_suffix(".json")
+        meta.symlink_to(root / "src0.json")
+        try:
+            distill.verify_disjoint_shard_splits([shard], [root / "src0.npz"])
+        except ValueError as exc:
+            if "Shard metadata mismatch" not in str(exc):
+                raise
+        else:
+            reasons.append("accepted stale shard metadata")
+        meta.unlink()
+        meta.symlink_to(root / "src1.json")
+        distill.verify_disjoint_shard_splits([shard], [root / "src0.npz"])
+    return {"ok": not reasons, "reasons": reasons, "skipped": False, "warnings": [], "metrics": {}}
+
+
+def check_surgical_holdout() -> Dict[str, Any]:
+    """Exercise the same conversion and retention gate used on learner exports."""
+    import fc_surgical_cf_distill as surgical
+
+    valid = dict(non_target_kl=0.002, non_target_agree=0.99, early_defense_purch_acc=0.93,
+                 peace_prod_agree=0.99, peace_purch_agree=0.99)
+    reasons = []
+    for mode in ("early_defense_purch", "early_defense"):
+        row = dict(valid)
+        if mode == "early_defense":
+            row["early_defense_prod_acc"] = 0.91
+        if not surgical.check_zero_collision_gate(row, mode=mode)["passed"]:
+            reasons.append(f"{mode} rejected complete metrics")
+        for key in row:
+            missing = dict(row)
+            del missing[key]
+            for bad in (missing, {**row, key: float("nan")}):
+                if surgical.check_zero_collision_gate(bad, mode=mode)["passed"]:
+                    reasons.append(f"{mode} accepted missing or nonfinite {key}")
+    return {"ok": not reasons, "reasons": reasons, "skipped": False, "warnings": [], "metrics": {}}
+
+
 def run_gate(
     *,
     engine_profile: str = "v26_space_conv_r6",
@@ -2287,6 +2336,8 @@ def run_gate(
     """Execute all Learning Integrity & Mutation Gate checks and return structured report."""
     t0 = time.monotonic()
     checks: Dict[str, Dict[str, Any]] = {
+        "surgical_holdout": check_surgical_holdout(),
+        "shard_metadata_pairing": check_shard_metadata_pairing(),
         "es_receipts": check_es_receipts(),
         "credit_boundaries": check_credit_boundaries(),
         "online_partitions": check_online_partitions(),

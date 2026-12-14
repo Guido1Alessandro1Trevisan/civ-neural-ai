@@ -1369,3 +1369,15 @@ def test_bug271_gpu_acquire_autostarts_lease_heartbeat_and_renew_claims_alias(tm
 
 
 
+
+
+def test_single_policy_frontier_env_pins_live_replay(tmp_path, monkeypatch):
+    binary = tmp_path / "engine"
+    candidate = tmp_path / "student.cvfc"
+    candidate.write_bytes(b"candidate")
+    monkeypatch.setenv("CIV5_FC_ENSEMBLE_WEIGHTS", "stale")
+    monkeypatch.setenv("CIV5_FOW_TEST_ENSEMBLE_SHA256", "stale")
+    env = cert.single_policy_frontier_env(binary, candidate)
+    assert env["CIV5_FOW_TEST_BINARY"] == str(binary)
+    assert _frontier_checkpoint(env) == candidate
+    assert not _frontier_ensemble(env)

@@ -425,6 +425,12 @@ def evaluate_student_against_ensemble(
 
 def verify_disjoint_shard_splits(train_shards: Sequence[Path], val_shards: Sequence[Path]) -> Dict[str, int]:
     """Fail closed if any `source_seed` or `cf_group_id` overlaps between train and holdout shards."""
+    # A combined bank can reorder symlinks to keep openings together. Its
+    # optional telemetry must follow the same permutation as the arrays.
+    for shard in (*train_shards, *val_shards):
+        meta = shard.with_suffix(".json")
+        if meta.is_symlink() and meta.resolve() != shard.resolve().with_suffix(".json"):
+            raise ValueError(f"Shard metadata mismatch: {shard.name}")
     tr_seeds, tr_grps = set(), set()
     va_seeds, va_grps = set(), set()
     for sp in train_shards:

@@ -2325,3 +2325,26 @@ def test_es_crash_exclusion_must_preserve_leak_evidence(monkeypatch):
     import fc_es_policy_opt as es
     monkeypatch.setattr(es, "drop_crashed_seed_pairs", lambda rows, seeds, limit: ([], [], list(seeds)))
     assert "es_receipts" in gate.run_gate()["failed_checks"]
+
+
+def test_surgical_mutation_accepts_missing_defense_evidence(monkeypatch):
+    import fc_surgical_cf_distill as surgical
+
+    original = surgical.check_zero_collision_gate
+
+    def mutated(ev, *, mode):
+        return original({"early_defense_purch_acc": 1.0, **ev}, mode=mode)
+
+    monkeypatch.setattr(surgical, "check_zero_collision_gate", mutated)
+    report = gate.run_gate()
+    assert not report["all_ok"]
+    assert "surgical_holdout" in report["failed_checks"]
+
+
+def test_mutation_ignoring_stale_metadata(monkeypatch):
+    import fc_distill_ensemble as distill
+
+    original = distill.verify_disjoint_shard_splits
+    monkeypatch.setattr(distill, "verify_disjoint_shard_splits",
+                        lambda train, val: original([p.resolve() for p in train], val))
+    assert not gate.check_shard_metadata_pairing()["ok"]

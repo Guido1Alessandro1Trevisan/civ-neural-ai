@@ -31,7 +31,10 @@ defense:
        (`idx 1`), while strictly KL-anchoring `buildingSettler || underThreat` (`cand_feat[6,0] > 0.80`),
        `turn >= 80`, and all other 13 subsystems to `init_checkpoint`.
 
-  3. `both`: Combines `ss_conv` + `early_growth` (use ONLY after single-variable ablations).
+  3. `early_defense` targets siege production and purchases. `early_defense_purch`
+     isolates gold purchases while retaining production anchors.
+
+  4. `both`: Combines `ss_conv` + `early_growth` (use ONLY after single-variable ablations).
 
 100% pure-neural search-free `.cvfc v1` output, strictly FoW-legal (uses only existing
 on-policy FoW candidate features), zero C++ changes required.
@@ -185,6 +188,8 @@ def identify_early_defense_targets(
     prod_max_turn: int = 120,
     purch_max_turn: int = 140,
     purch_max_cost_ratio: float = 0.85,
+    include_prod: bool = True,
+    include_purch: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Identify unambiguously suicidal early-siege blunders (kind=4 prod, kind=5 purch).
 
@@ -212,11 +217,15 @@ def identify_early_defense_targets(
     ch = np.asarray(chosen_idx, dtype=np.int64)
 
     # 1. Besieged production suicidal blunders -> fastest ranged combat (or fastest combat)
-    prod_rows = np.flatnonzero(
-        (sub_id == SUB_CITY_PRODUCTION)
-        & (turn >= 1)
-        & (turn <= int(prod_max_turn))
-        & (cm.sum(axis=-1) >= 2)
+    prod_rows = (
+        np.flatnonzero(
+            (sub_id == SUB_CITY_PRODUCTION)
+            & (turn >= 1)
+            & (turn <= int(prod_max_turn))
+            & (cm.sum(axis=-1) >= 2)
+        )
+        if include_prod
+        else np.empty(0, dtype=np.int64)
     )
     for g_i in prod_rows:
         valid = cm[g_i]
@@ -245,11 +254,15 @@ def identify_early_defense_targets(
         target_kind[g_i] = 4
 
     # 2. Besieged affordable gold combat defender purchases
-    purch_rows = np.flatnonzero(
-        (sub_id == SUB_CITY_PURCHASE)
-        & (turn >= 1)
-        & (turn <= int(purch_max_turn))
-        & (cm.sum(axis=-1) >= 2)
+    purch_rows = (
+        np.flatnonzero(
+            (sub_id == SUB_CITY_PURCHASE)
+            & (turn >= 1)
+            & (turn <= int(purch_max_turn))
+            & (cm.sum(axis=-1) >= 2)
+        )
+        if include_purch
+        else np.empty(0, dtype=np.int64)
     )
     for g_i in purch_rows:
         valid = cm[g_i]
@@ -316,7 +329,7 @@ def identify_surgical_targets(
         t_idx = np.where(add_eg, idx_eg, t_idx)
         t_kind = np.where(add_eg, np.int8(3), t_kind)
 
-    if mode in ("early_defense",):
+    if mode in ("early_defense", "early_defense_purch"):
         m_ed, idx_ed, kind_ed = identify_early_defense_targets(
             batch["sub_id"],
             batch["turn"],
@@ -324,13 +337,15 @@ def identify_surgical_targets(
             batch["cand_verb"],
             batch["cand_feat"],
             batch["chosen_idx"],
+            include_prod=(mode == "early_defense"),
+            include_purch=True,
         )
         add_ed = m_ed & (~is_t)
         is_t |= add_ed
         t_idx = np.where(add_ed, idx_ed, t_idx)
         t_kind = np.where(add_ed, kind_ed, t_kind)
 
-    if mode not in ("ss_conv", "early_growth", "both", "early_defense"):
+    if mode not in ("ss_conv", "early_growth", "both", "early_defense", "early_defense_purch"):
         raise ValueError(f"Unsupported surgical mode: {mode!r}")
 
     return is_t, t_idx, t_kind
@@ -412,7 +427,7 @@ def load_surgical_and_anchor_pools(
                     b_mask |= (sub_a == SUB_CITY_PRODUCTION)
                 if mode in ("early_growth", "both"):
                     b_mask |= (sub_a == SUB_CITY_CITIZENS)
-                if mode in ("early_defense",):
+                if mode in ("early_defense", "early_defense_purch"):
                     b_mask |= (sub_a == SUB_CITY_PURCHASE)
                 b_rows = a_all[b_mask]
                 o_rows = a_all[~b_mask]
@@ -594,37 +609,61 @@ def evaluate_surgical_holdout(
 
 def check_zero_collision_gate(ev: Dict[str, Any], *, mode: str) -> Dict[str, Any]:
     """Fail-closed offline gate verifying high surgical conversion AND near-zero collateral drift."""
-    reasons: List[str] = []
-    if float(ev.get("non_target_kl", 1.0)) > 0.006:
-        reasons.append(f"non_target_kl={ev.get('non_target_kl')}>0.006")
-    if float(ev.get("non_target_agree", 0.0)) < 0.985:
-        reasons.append(f"non_target_agree={ev.get('non_target_agree')}<0.985")
+    if mode not in ("ss_conv", "early_growth", "both", "early_defense", "early_defense_purch"):
+        raise ValueError(f"Unsupported surgical mode: {mode!r}")
+    floors = {"non_target_agree": 0.985}
+    ceilings = {"non_target_kl": 0.006}
     if mode in ("ss_conv", "both"):
-        if float(ev.get("ss_only_top1_acc", 0.0)) < 0.90:
-            reasons.append(f"ss_only_top1_acc={ev.get('ss_only_top1_acc')}<0.90")
-        if "threat_prod_agree" in ev and float(ev["threat_prod_agree"]) < 0.965:
-            reasons.append(f"threat_prod_agree={ev['threat_prod_agree']}<0.965")
-        if "early_prod_agree" in ev and float(ev["early_prod_agree"]) < 0.980:
-            reasons.append(f"early_prod_agree={ev['early_prod_agree']}<0.980")
+        floors.update(ss_only_top1_acc=0.90, threat_prod_agree=0.965, early_prod_agree=0.980)
     if mode in ("early_growth", "both"):
-        if float(ev.get("early_growth_food_acc", 0.0)) < 0.88:
-            reasons.append(f"early_growth_food_acc={ev.get('early_growth_food_acc')}<0.88")
-        if float(ev.get("early_growth_starve_rate", 1.0)) > 0.05:
-            reasons.append(f"early_growth_starve_rate={ev.get('early_growth_starve_rate')}>0.05")
-        if "settler_threat_prod_retention" in ev and float(ev["settler_threat_prod_retention"]) < 0.95:
-            reasons.append(f"settler_threat_prod_retention={ev['settler_threat_prod_retention']}<0.95")
-        if "late_cit_agree" in ev and float(ev["late_cit_agree"]) < 0.95:
-            reasons.append(f"late_cit_agree={ev['late_cit_agree']}<0.95")
+        floors.update(early_growth_food_acc=0.88, settler_threat_prod_retention=0.95, late_cit_agree=0.95)
+        ceilings["early_growth_starve_rate"] = 0.05
     if mode == "early_defense":
-        if "early_defense_prod_acc" in ev and float(ev["early_defense_prod_acc"]) < 0.85:
-            reasons.append(f"early_defense_prod_acc={ev['early_defense_prod_acc']}<0.85")
-        if "early_defense_purch_acc" in ev and float(ev["early_defense_purch_acc"]) < 0.85:
-            reasons.append(f"early_defense_purch_acc={ev['early_defense_purch_acc']}<0.85")
-        if "peace_prod_agree" in ev and float(ev["peace_prod_agree"]) < 0.980:
-            reasons.append(f"peace_prod_agree={ev['peace_prod_agree']}<0.980")
-        if "peace_purch_agree" in ev and float(ev["peace_purch_agree"]) < 0.985:
-            reasons.append(f"peace_purch_agree={ev['peace_purch_agree']}<0.985")
-    return {"passed": len(reasons) == 0, "reasons": reasons}
+        floors.update(early_defense_prod_acc=0.85, early_defense_purch_acc=0.85,
+                      peace_prod_agree=0.980, peace_purch_agree=0.985)
+    if mode == "early_defense_purch":
+        floors.update(early_defense_purch_acc=0.88, peace_prod_agree=0.985, peace_purch_agree=0.985)
+
+    # The evaluator omits a slice when its denominator is zero.
+    reasons: List[str] = []
+    for key in (*floors, *ceilings):
+        value = ev.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            reasons.append(f"{key} missing or invalid: {value}")
+        elif value < floors.get(key, 0.0):
+            reasons.append(f"{key}={value}<{floors.get(key, 0.0)}")
+        elif value > ceilings.get(key, 1.0):
+            reasons.append(f"{key}={value}>{ceilings.get(key, 1.0)}")
+    return {"passed": not reasons, "reasons": reasons}
+
+
+def select_min_kl_safe_alpha(alpha_calib_table: Sequence[Dict[str, Any]], mode: str) -> float:
+    """Minimize measured train-split KL, preferring rows with a safety margin.
+
+    Fall back to the trained weights when no calibration point passes.
+    The final holdout gate still applies in all cases.
+    """
+    passing = [r for r in alpha_calib_table if r["passed"] is True]
+    if not passing:
+        return 1.0
+
+    def buffered(r: Dict[str, Any]) -> bool:
+        if r["non_target_kl"] > 0.0048 or r["non_target_agree"] < 0.9875:
+            return False
+        if mode in ("ss_conv", "both") and r["ss_only_top1_acc"] < 0.935:
+            return False
+        if mode in ("early_growth", "both"):
+            if r["early_growth_food_acc"] < 0.915 or r["early_growth_starve_rate"] > 0.035:
+                return False
+        if mode == "early_defense_purch":
+            return r["early_defense_purch_acc"] >= 0.915
+        if mode == "early_defense":
+            return min(r["early_defense_prod_acc"], r["early_defense_purch_acc"]) >= 0.885
+        return True
+
+    pool = [r for r in passing if buffered(r)] or passing
+    # Weight interpolation need not be monotone in output KL.
+    return float(min(pool, key=lambda r: (r["non_target_kl"], r["alpha"]))["alpha"])
 
 
 def apply_weight_interpolation(
@@ -686,7 +725,7 @@ def train_surgical_cf_distill(
     init_model = load_cvfc_binary(str(init_checkpoint)).to(device=device).eval()
     for p in init_model.parameters():
         p.requires_grad_(False)
-    start_ckpt = resume_checkpoint if (resume_checkpoint is not None and Path(resume_checkpoint).is_file()) else init_checkpoint
+    start_ckpt = resume_checkpoint if resume_checkpoint is not None else init_checkpoint
     student = load_cvfc_binary(str(start_ckpt)).to(device=device)
     bridge_params, trunk_params, n_train, n_total = de.configure_student_trainable_params(student, scope)
 
@@ -825,32 +864,39 @@ def train_surgical_cf_distill(
         init_sd = {k: v.detach().clone() for k, v in init_model.state_dict().items()}
         trained_sd = {k: v.detach().clone() for k, v in student.state_dict().items()}
 
-        best_pass_alpha: Optional[float] = None
         for a in alpha_grid:
             apply_weight_interpolation(student, init_sd, trained_sd, float(a))
             cev = evaluate_surgical_holdout(
                 student, init_model, calib_targets, calib_anchors, mode=mode, device=device, use_bf16=use_bf16
             )
             cgate = check_zero_collision_gate(cev, mode=mode)
-            alpha_calib_table.append({
+            cal_row: Dict[str, Any] = {
                 "alpha": float(a),
                 "passed": bool(cgate["passed"]),
                 "reasons": list(cgate["reasons"]),
                 "target_top1_acc": cev.get("target_top1_acc"),
                 "non_target_kl": cev.get("non_target_kl"),
                 "non_target_agree": cev.get("non_target_agree"),
-            })
+            }
+            for extra_k in (
+                "ss_only_top1_acc",
+                "early_growth_food_acc",
+                "early_growth_starve_rate",
+                "early_defense_prod_acc",
+                "early_defense_purch_acc",
+            ):
+                if extra_k in cev:
+                    cal_row[extra_k] = cev[extra_k]
+            alpha_calib_table.append(cal_row)
             print(
                 f"[surgical-cf:{mode}:alpha-calib] alpha={a:.2f} train_calib_pass={cgate['passed']} "
                 f"tgt={cev.get('target_top1_acc')} kl={cev.get('non_target_kl')} agree={cev.get('non_target_agree')} "
                 f"reasons={cgate['reasons']}",
                 flush=True,
             )
-            if cgate["passed"] and best_pass_alpha is None:
-                best_pass_alpha = float(a)
-        alpha_selected = float(best_pass_alpha) if best_pass_alpha is not None else 1.0
+        alpha_selected = select_min_kl_safe_alpha(alpha_calib_table, mode=mode)
         apply_weight_interpolation(student, init_sd, trained_sd, alpha_selected)
-        print(f"[surgical-cf:{mode}:alpha-calib] SELECTED alpha={alpha_selected:.2f} (from train-calib only)", flush=True)
+        print(f"[surgical-cf:{mode}:alpha-calib] SELECTED min-KL safe alpha={alpha_selected:.2f} (from train-calib only)", flush=True)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     out_cvfc = out_dir / f"student_surgical_{mode}_{scope}.cvfc"
@@ -915,7 +961,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--init-checkpoint", type=Path, required=True)
     ap.add_argument("--shards-dir", type=Path, required=True)
     ap.add_argument("--out-dir", type=Path, required=True)
-    ap.add_argument("--mode", choices=("ss_conv", "early_growth", "both", "early_defense"), default="ss_conv")
+    ap.add_argument(
+        "--mode",
+        choices=("ss_conv", "early_growth", "both", "early_defense", "early_defense_purch"),
+        default="ss_conv",
+    )
     ap.add_argument("--scope", choices=("head", "bridge_head", "bridge_head_u1", "full_trunk"), default="bridge_head")
     ap.add_argument("--holdout-shards", type=int, default=8)
     ap.add_argument("--steps", type=int, default=800)
