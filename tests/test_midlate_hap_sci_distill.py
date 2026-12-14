@@ -139,3 +139,52 @@ def test_arb1115_launcher_dry_run_passes() -> None:
     )
     assert p.returncode == 0, f"dry-run failed: {p.stdout}\n{p.stderr}"
     assert "DRY-RUN OK" in p.stdout
+
+
+def test_bug278_arb1115_teardown_and_defender_schema(tmp_path: Path) -> None:
+    """Bug #278 regression: arb1115 must call stop_and_release_all() and parse arb1113 summary.final."""
+    import importlib.util
+    import json
+
+    mod_path = REPO_ROOT / "runs/arb1115_midlate_hap_sci_2xa100/launch_2xa100.py"
+    src = mod_path.read_text(encoding="utf-8")
+    assert "stop_gpu_vm(" not in src, "Non-existent SpotFleetManager.stop_gpu_vm() leaks A100s!"
+    assert "release_all_leases(" not in src, "Non-existent SpotFleetManager.release_all_leases()!"
+    assert "lineage.fleet.stop_and_release_all()" in src
+
+    spec = importlib.util.spec_from_file_location("arb1115_b278", mod_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    fake_pr = tmp_path / "pr_ndd.cvfc"
+    fake_pr.write_bytes(b"fake")
+    fake_sum = tmp_path / "summary.json"
+    fake_sum.write_text(
+        json.dumps(
+            {
+                "arms": {
+                    "pr_ndd_from_tight": {
+                        "summary": {
+                            "final": {
+                                "combined_buy_prod": {"selectivity_ratio": 3.997},
+                                "proactive_deterrence": {"proactive_selectivity": 4.123},
+                                "kl_nontarget_subs": 0.000399,
+                            }
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    orig_pr, orig_sum = mod.CKPT_PR_NDD, mod.ARB1113_SUMMARY
+    try:
+        mod.CKPT_PR_NDD = fake_pr
+        mod.ARB1113_SUMMARY = fake_sum
+        label, ckpt = mod.resolve_defender_init()
+        assert label == "pr_ndd_from_tight", f"Expected pr_ndd_from_tight, got {label}"
+        assert ckpt == fake_pr
+    finally:
+        mod.CKPT_PR_NDD = orig_pr
+        mod.ARB1113_SUMMARY = orig_sum

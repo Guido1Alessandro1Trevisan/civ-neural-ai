@@ -122,3 +122,75 @@ def test_bug274_arb1110_cert_matches_engine_sha_and_uses_certify_arm():
         assert mod.CERT_TIGHT.is_file(), f"Bug #277: CERT_TIGHT path does not exist: {mod.CERT_TIGHT}"
         matched = mod.cert_matches(mod.CERT_TIGHT, mod.C_TIGHT)
         assert matched is not None, "cert_matches failed to match verified tight_awr_perm cert (engine_sha256)"
+
+
+def test_bug279_arb1114_discovers_nested_pr_ndd_and_excludes_ased(tmp_path: Path):
+    """Bug #279 regression: arb1114 must read nested combined_buy_prod/proactive_deterrence and exclude ASED-v1."""
+    import json
+
+    mod_path = ROOT / "runs/arb1114_bm2_pr_ndd_egcd_v3_trifix_v2_eval/run_eval.py"
+    if not mod_path.is_file():
+        pytest.skip("arb1114 not created yet")
+    spec = importlib.util.spec_from_file_location("arb1114_b279", mod_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+
+    d113 = tmp_path / "arb1113"
+    d113.mkdir()
+    pr_ckpt = d113 / "pr.cvfc"
+    eg_ckpt = d113 / "eg.cvfc"
+    pr_ckpt.write_bytes(b"pr")
+    eg_ckpt.write_bytes(b"eg")
+    (d113 / "summary.json").write_text(
+        json.dumps(
+            {
+                "arms": {
+                    "pr_ndd_from_tight": {
+                        "out_cvfc": str(pr_ckpt),
+                        "summary": {
+                            "final": {
+                                "combined_buy_prod": {"selectivity_ratio": 3.997},
+                                "proactive_deterrence": {"proactive_selectivity": 4.123},
+                                "kl_nontarget_subs": 0.000399,
+                                "top1_agree_nontarget": 0.99157,
+                            }
+                        },
+                    },
+                    "egcd_v3_from_tight": {
+                        "out_cvfc": str(eg_ckpt),
+                        "summary": {
+                            "final": {
+                                "p_food_stu_t0_max": 0.83103,
+                                "p_food_stu_low_hap": 0.19328,
+                                "p_prod_stu_settler_threat": 0.99999,
+                                "kl_nontarget_subs": 0.002459,
+                                "top1_agree_nontarget": 0.98252,
+                                "pass_growth_gate": False,
+                            }
+                        },
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    specs, meta = mod.discover_and_build_candidates(dry_run=True, arb1113_dir=d113)
+    names = [s[0] for s in specs]
+    assert "pr_ndd_from_tight" in names, f"Bug #279: missed pr_ndd_from_tight in {names}"
+    assert "egcd_v3_from_tight" in names, f"Missed egcd_v3_from_tight in {names}"
+    assert "ased" not in meta["trifix_v2_components_found"], "Falsified ASED-v1 must stay excluded from trifix_v2!"
+
+
+def test_bug280_stop_unclaimed_uses_list_active_claims():
+    """Bug #280 regression: run_eval teardown must call list_active_claims(Path('runs/claims')), not list_claims()."""
+    for rel in (
+        "runs/arb1110_bm2_ased_and_trifix_eval/run_eval.py",
+        "runs/arb1114_bm2_pr_ndd_egcd_v3_trifix_v2_eval/run_eval.py",
+    ):
+        p = ROOT / rel
+        if not p.is_file():
+            continue
+        src = p.read_text(encoding="utf-8")
+        assert "lab_coord.list_claims(" not in src, f"Bug #280: {rel} still calls non-existent list_claims()"
+        assert "lab_coord.list_active_claims(" in src, f"{rel} missing list_active_claims()"
