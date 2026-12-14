@@ -4542,6 +4542,7 @@ class SpotFleetManager:
                 "is_burst": True,
                 "started_ts": time.time(),
             }
+            self.start_lease_heartbeat()
             return self.active_gpu_vm
         ok_claim = fc_lab_coord.claim_resource(
             self.claims_dir,
@@ -4607,6 +4608,7 @@ class SpotFleetManager:
                                     "fallback_from": gpu_vm.name,
                                     "started_ts": time.time(),
                                 }
+                                self.start_lease_heartbeat()
                                 return self.active_gpu_vm
                             self._stop_failed_boot_vm_if_needed(v2_node, v2_err)
                             self.stocked_out.append(f"{v2_node.name}:{v2_err or 'stockout'}")
@@ -4648,6 +4650,7 @@ class SpotFleetManager:
                         "fallback_from": gpu_vm.name,
                         "started_ts": time.time(),
                     }
+                    self.start_lease_heartbeat()
                     return self.active_gpu_vm
                 err = f"{err} | burst_fallback_failed: {b_err}"
             fc_lab_coord.release_claim(self.claims_dir, gpu_vm.name, owner=self.owner)
@@ -4663,6 +4666,7 @@ class SpotFleetManager:
             "is_burst": bool(gpu_vm.is_burst),
             "started_ts": time.time(),
         }
+        self.start_lease_heartbeat()
         return self.active_gpu_vm
 
     def recover_preempted_gpu_vm(
@@ -4892,6 +4896,10 @@ class SpotFleetManager:
             if ok:
                 renewed.append(name)
         return renewed
+
+    def renew_claims(self) -> List[str]:
+        """Backwards-compatible alias for renew_all_leases() (Bug #271)."""
+        return self.renew_all_leases()
 
     def hourly_burn_rate_usd(self) -> float:
         with self._lock:

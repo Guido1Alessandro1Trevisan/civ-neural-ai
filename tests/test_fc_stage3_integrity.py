@@ -1317,6 +1317,50 @@ def test_bug269_boot_fleet_with_backfill_records_primary_vms_in_started_vms(monk
     assert len(started_pre) == 2
 
 
+def test_bug271_gpu_acquire_autostarts_lease_heartbeat_and_renew_claims_alias(tmp_path, monkeypatch):
+    """Bug #271 regression: SpotFleetManager.acquire_and_start_gpu() must auto-start lease
+    heartbeat (preventing 30m self-reaping on standalone A100 scripts) and expose renew_claims()
+    alias delegating to renew_all_leases()."""
+    import json
+    import time
+    import fc_online_rl as orl
+
+    claims_dir = tmp_path / "claims"
+    claims_dir.mkdir(parents=True, exist_ok=True)
+    gpu_node = orl.VMNode(
+        name="civ5-rl-test-gpu",
+        zone="us-central1-a",
+        kind="gpu",
+        vcpus=12,
+        hourly_usd=1.1,
+    )
+    mgr = orl.SpotFleetManager(
+        owner="online_rl:test_bug271",
+        claims_dir=claims_dir,
+        lease_ttl_sec=120.0,
+        dry_run=False,
+    )
+    monkeypatch.setattr(mgr, "_start_gpu_vm_with_not_ready_retry", lambda node: (True, "10.0.0.99", ""))
+    monkeypatch.setattr(orl, "_default_vm_stop", lambda node: True)
+    try:
+        info = mgr.acquire_and_start_gpu(gpu_node, note="test_bug271")
+        assert info is not None and info["ip"] == "10.0.0.99"
+        assert mgr._heartbeat_thread is not None and mgr._heartbeat_thread.is_alive(), (
+            "Bug #271: acquire_and_start_gpu() did not auto-start lease heartbeat!"
+        )
+        claim_path = claims_dir / "civ5-rl-test-gpu.json"
+        before_exp = float(json.loads(claim_path.read_text(encoding="utf-8"))["expires_ts"])
+        time.sleep(0.05)
+        renewed = mgr.renew_claims()
+        assert renewed == ["civ5-rl-test-gpu"], f"Expected renew_claims() to renew GPU lease, got {renewed}"
+        after_exp = float(json.loads(claim_path.read_text(encoding="utf-8"))["expires_ts"])
+        assert after_exp > before_exp, f"expires_ts did not advance: {before_exp} -> {after_exp}"
+    finally:
+        mgr.stop_and_release_all()
+        assert mgr._heartbeat_thread is None
+
+
+
 
 
 
