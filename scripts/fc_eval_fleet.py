@@ -3045,7 +3045,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         assert_no_stop_on_seat0_dead()
     validate_engine_env_contract(os.environ)
     engine_env = collect_forwarded_engine_env()
-    assert_binary_supports_plan_bias(binary, engine_env)
+    assert_binary_supports_plan_bias(Path(args.binary), engine_env)
 
     if args.express:
         args.physical_cores = True
