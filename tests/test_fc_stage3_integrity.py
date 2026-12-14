@@ -1274,6 +1274,50 @@ def test_bug268_asymmetric_handicap_requires_variant_mask_0x1():
         assert "(mask=0x1)" in src
 
 
+def test_bug269_boot_fleet_with_backfill_records_primary_vms_in_started_vms(monkeypatch):
+    """Bug #269 regression test: `_boot_fleet_with_backfill` must record every attempted primary VM
+    in `started_vms` even when the caller passes an empty list `started_vms=[]` (matching its
+    docstring) so warm-hit or all-primary runs can NEVER leak running Spot VMs in `finally:`.
+    """
+    import fc_eval_fleet as fleet
+
+    def _fake_start(name, zone, **_kw):
+        return {"name": name, "zone": zone, "ip": "127.0.0.1", "remote_root": "/tmp", "binary": "/bin/true", "usable": True}
+
+    monkeypatch.setattr(fleet, "_start_and_prepare_vm", _fake_start)
+    primary = [("civ5-rl-test-1", "us-central1-a"), ("civ5-rl-test-2", "us-east1-c")]
+    started: list = []
+    claimed: list = list(primary)
+    ready = fleet._boot_fleet_with_backfill(
+        primary,
+        desired_vms=2,
+        fallback_vms=[],
+        binary="/bin/true",
+        checkpoint=Path("/bin/true"),
+        champion=None,
+        run_id="test_bug269",
+        started_vms=started,
+        claimed_vms=claimed,
+    )
+    assert len(ready) == 2
+    assert set(started) == set(primary), f"Bug #269 regression: primary VMs missing from started_vms={started}"
+    # Idempotent if caller pre-seeded started_vms
+    started_pre = list(primary)
+    fleet._boot_fleet_with_backfill(
+        primary,
+        desired_vms=2,
+        fallback_vms=[],
+        binary="/bin/true",
+        checkpoint=Path("/bin/true"),
+        champion=None,
+        run_id="test_bug269_idempotent",
+        started_vms=started_pre,
+        claimed_vms=list(primary),
+    )
+    assert len(started_pre) == 2
+
+
+
 
 
 

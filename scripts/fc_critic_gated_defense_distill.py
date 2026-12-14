@@ -682,6 +682,12 @@ def train_cg_ndd(
             f"kl_peace={ev['kl_peaceful_all']:.5f} t={rec['elapsed_sec']}s",
             flush=True,
         )
+        # Spot-resilient incremental per-epoch checkpointing (never lose finished epoch on preemption)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        ep_cvfc = out_dir / f"student_cg_ndd_{scope}_ep{ep}.cvfc"
+        student.eval().cpu()
+        export_cvfc_binary(student, str(ep_cvfc))
+        student.to(device)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     out_cvfc = out_dir / f"student_cg_ndd_{scope}.cvfc"

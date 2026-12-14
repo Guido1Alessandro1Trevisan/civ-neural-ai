@@ -2358,8 +2358,12 @@ def _boot_fleet_with_backfill(
     """
     ready_vms: List[Dict[str, Any]] = []
     attempted: Set[str] = attempted_vms if attempted_vms is not None else set()
-    for n, _z in primary_vms:
+    started_seen: Set[str] = {n for n, _z in started_vms}
+    for n, z in primary_vms:
         attempted.add(n)
+        if n not in started_seen:
+            started_vms.append((n, z))
+            started_seen.add(n)
     fallback_queue: List[Tuple[str, str]] = [
         (n, z) for n, z in fallback_vms if n not in attempted
     ]
