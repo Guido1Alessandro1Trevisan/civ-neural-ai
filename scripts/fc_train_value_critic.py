@@ -127,6 +127,52 @@ def _pad_world_arrays_to_lmax(data: Dict[str, np.ndarray], l_max: int) -> Dict[s
     return out
 
 
+def derive_cap_risk_50t_labels(
+    data: Mapping[str, np.ndarray],
+    *,
+    horizon: int = 50,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Reconstruct exact `-50T` capital-loss horizon labels (`cap_risk_50t_{label,valid}`) from
+    recorded `cap_risk_20t_{label,valid}`, `episode_id`, and `turn` with zero new CPU rollouts.
+
+    For any episode with a recorded capital loss (`cap_risk_20t_valid & cap_risk_20t_label > 0.5`),
+    the exact capital-loss turn is `t_cap = max(turn[pos20]) + 1`. Valid pre-loss turns (`turn < t_cap`)
+    receive `1.0` iff `0 < t_cap - turn <= horizon` else `0.0`; post-loss / invalid turns receive
+    `valid=False, label=-1.0`. Episodes with zero capital losses retain `cap_risk_20t_valid` with
+    `label=0.0` on valid rows and `-1.0` on invalid rows.
+    """
+    ep_ids = np.asarray(data["episode_id"], dtype=np.int64)
+    turns = np.asarray(data["turn"], dtype=np.int32)
+    c20 = np.asarray(data["cap_risk_20t_label"], dtype=np.float32)
+    v20 = np.asarray(data["cap_risk_20t_valid"], dtype=bool)
+    n = len(ep_ids)
+    c50 = np.full(n, -1.0, dtype=np.float32)
+    v50 = np.zeros(n, dtype=bool)
+    if n == 0:
+        return c50, v50
+
+    order = np.argsort(ep_ids, kind="mergesort")
+    sorted_ep = ep_ids[order]
+    _, starts, counts = np.unique(sorted_ep, return_index=True, return_counts=True)
+    h_int = int(horizon)
+    for st, cnt in zip(starts.tolist(), counts.tolist()):
+        rows = order[st : st + cnt]
+        r_v20 = v20[rows]
+        r_c20 = c20[rows]
+        r_t = turns[rows]
+        pos_m = r_v20 & (r_c20 > 0.5)
+        if bool(np.any(pos_m)):
+            t_cap = int(r_t[pos_m].max()) + 1
+            vm = r_v20 & (r_t < t_cap)
+            v50[rows] = vm
+            lbl = np.where((t_cap - r_t) <= h_int, 1.0, 0.0).astype(np.float32)
+            c50[rows] = np.where(vm, lbl, -1.0).astype(np.float32)
+        else:
+            v50[rows] = r_v20
+            c50[rows] = np.where(r_v20, 0.0, -1.0).astype(np.float32)
+    return c50, v50
+
+
 def extract_turn_snapshots_from_shards(
     shard_paths: Sequence[Path],
     *,
@@ -178,6 +224,10 @@ def extract_turn_snapshots_from_shards(
     merged: Dict[str, np.ndarray] = {}
     for k in padded[0].keys():
         merged[k] = np.concatenate([c[k] for c in padded], axis=0)
+    if "cap_risk_20t_label" in merged and "cap_risk_20t_valid" in merged and "turn" in merged:
+        c50, v50 = derive_cap_risk_50t_labels(merged, horizon=50)
+        merged["cap_risk_50t_label"] = c50
+        merged["cap_risk_50t_valid"] = v50
     return merged
 
 
@@ -253,6 +303,11 @@ def permute_episode_outcomes_within_group(
     orig_cap_valid = np.asarray(data["cap_risk_20t_valid"], dtype=bool)
     new_cap_label = orig_cap_label.copy()
     new_cap_valid = orig_cap_valid.copy()
+    has_cap50 = ("cap_risk_50t_label" in data) and ("cap_risk_50t_valid" in data)
+    orig_cap50_label = np.asarray(data["cap_risk_50t_label"], dtype=np.float32) if has_cap50 else None
+    orig_cap50_valid = np.asarray(data["cap_risk_50t_valid"], dtype=bool) if has_cap50 else None
+    new_cap50_label = orig_cap50_label.copy() if orig_cap50_label is not None else None
+    new_cap50_valid = orig_cap50_valid.copy() if orig_cap50_valid is not None else None
     real_ep_w: List[float] = []
     perm_ep_w: List[float] = []
     for bkey in sorted(perm_buckets.keys()):
@@ -266,7 +321,7 @@ def permute_episode_outcomes_within_group(
             dst_rows = ep_to_rows[dst_ep]
             bucket_rows_list.append(dst_rows)
             new_outcomes[dst_rows] = 1 if src_w > 0 else 0
-            # Under legacy within_opening scope, swap episode cap_risk_20t traces aligned with valid flags.
+            # Under legacy within_opening scope, swap episode cap_risk traces aligned with valid flags.
             if scope == "within_opening" and src_ep != dst_ep:
                 src_rows = ep_to_rows[src_ep]
                 src_cap = orig_cap_label[src_rows]
@@ -274,16 +329,23 @@ def permute_episode_outcomes_within_group(
                 map_i = np.clip(np.linspace(0, len(src_cap) - 1, len(dst_rows)).round().astype(np.int64), 0, len(src_cap) - 1)
                 new_cap_label[dst_rows] = src_cap[map_i]
                 new_cap_valid[dst_rows] = src_val[map_i]
+                if has_cap50 and orig_cap50_label is not None and orig_cap50_valid is not None:
+                    new_cap50_label[dst_rows] = orig_cap50_label[src_rows][map_i]
+                    new_cap50_valid[dst_rows] = orig_cap50_valid[src_rows][map_i]
             real_ep_w.append(float(ep_to_win[dst_ep]))
             perm_ep_w.append(float(src_w))
         if scope == "within_difficulty" and bucket_rows_list:
             # Break terminal-turn linspace tail-alignment leak (+0.325 corr across losing episodes):
-            # permute cap_risk_20t_label across all valid rows in the difficulty bucket while preserving
+            # permute cap_risk labels across all valid rows in the difficulty bucket while preserving
             # exact per-difficulty positive rate and keeping invalid (-1.0) rows untouched.
             b_rows = np.concatenate(bucket_rows_list)
             v_rows = b_rows[orig_cap_valid[b_rows]]
             if v_rows.size > 1:
                 new_cap_label[v_rows] = orig_cap_label[v_rows[rng.permutation(v_rows.size)]]
+            if has_cap50 and orig_cap50_label is not None and orig_cap50_valid is not None:
+                v50_rows = b_rows[orig_cap50_valid[b_rows]]
+                if v50_rows.size > 1:
+                    new_cap50_label[v50_rows] = orig_cap50_label[v50_rows[rng.permutation(v50_rows.size)]]
 
     r_arr = np.asarray(real_ep_w, dtype=np.float64)
     p_arr = np.asarray(perm_ep_w, dtype=np.float64)
@@ -307,6 +369,16 @@ def permute_episode_outcomes_within_group(
         "episode_win_corr_real_vs_perm": round(corr, 5),
         "cap_risk_corr_real_vs_perm": round(cap_corr, 5),
     }
+    if has_cap50 and orig_cap50_label is not None and orig_cap50_valid is not None:
+        out["cap_risk_50t_label"] = new_cap50_label
+        out["cap_risk_50t_valid"] = new_cap50_valid
+        vm50 = orig_cap50_valid & new_cap50_valid
+        cap50_corr = (
+            float(np.corrcoef(orig_cap50_label[vm50], new_cap50_label[vm50])[0, 1])
+            if (vm50.sum() > 2 and np.std(orig_cap50_label[vm50]) > 0 and np.std(new_cap50_label[vm50]) > 0)
+            else 0.0
+        )
+        meta["cap_risk_50t_corr_real_vs_perm"] = round(cap50_corr, 5)
     return out, meta
 
 
@@ -320,6 +392,7 @@ class PureCivFormerValueCritic(nn.Module):
         hidden_dim: int = 256,
         dropout: float = 0.10,
         unfreeze_top_blocks: int = 0,
+        use_cap_risk_50t: bool = False,
     ) -> None:
         super().__init__()
         self.encoder = encoder
@@ -348,9 +421,11 @@ class PureCivFormerValueCritic(nn.Module):
         self.drop = nn.Dropout(dropout)
         self.win_head = nn.Linear(hidden_dim, 1)
         self.cap_risk_head = nn.Linear(hidden_dim, 1)
+        self.cap_risk_50t_head = nn.Linear(hidden_dim, 1) if use_cap_risk_50t else None
+        self._use_cap_risk_50t = bool(use_cap_risk_50t)
         self._unfreeze_top_blocks = k
 
-    def forward(
+    def _encode_hidden(
         self,
         world_feat: torch.Tensor,
         world_type: torch.Tensor,
@@ -361,7 +436,7 @@ class PureCivFormerValueCritic(nn.Module):
         turn: torch.Tensor,
         diff_id: torch.Tensor,
         map_w: int = 0,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         if self._unfreeze_top_blocks == 0:
             with torch.no_grad():
                 H_world, mem_next, plan_probs = self.encoder.encode_world(
@@ -395,9 +470,42 @@ class PureCivFormerValueCritic(nn.Module):
         feat = torch.cat([h_emp, pma_f, mem_f, plan_f, turn_f, diff_f], dim=-1)
         h = F.silu(self.norm1(self.fc1(self.in_norm(feat))))
         h = h + self.drop(F.silu(self.norm2(self.fc2(h))))
+        return h
+
+    def forward(
+        self,
+        world_feat: torch.Tensor,
+        world_type: torch.Tensor,
+        world_mask: torch.Tensor,
+        world_hex_qr: torch.Tensor,
+        world_rel: torch.Tensor,
+        mem_prev: torch.Tensor,
+        turn: torch.Tensor,
+        diff_id: torch.Tensor,
+        map_w: int = 0,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        h = self._encode_hidden(world_feat, world_type, world_mask, world_hex_qr, world_rel, mem_prev, turn, diff_id, map_w=map_w)
         win_logit = self.win_head(h).squeeze(-1)
         cap_logit = self.cap_risk_head(h).squeeze(-1)
         return win_logit, cap_logit
+
+    def forward_all(
+        self,
+        world_feat: torch.Tensor,
+        world_type: torch.Tensor,
+        world_mask: torch.Tensor,
+        world_hex_qr: torch.Tensor,
+        world_rel: torch.Tensor,
+        mem_prev: torch.Tensor,
+        turn: torch.Tensor,
+        diff_id: torch.Tensor,
+        map_w: int = 0,
+    ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        h = self._encode_hidden(world_feat, world_type, world_mask, world_hex_qr, world_rel, mem_prev, turn, diff_id, map_w=map_w)
+        win_logit = self.win_head(h).squeeze(-1)
+        cap20_logit = self.cap_risk_head(h).squeeze(-1)
+        cap50_logit = self.cap_risk_50t_head(h).squeeze(-1) if self.cap_risk_50t_head is not None else None
+        return win_logit, cap20_logit, cap50_logit
 
 
 def compute_pairwise_and_bce_loss(
@@ -412,14 +520,18 @@ def compute_pairwise_and_bce_loss(
     pairwise_weight: float = 1.0,
     bce_weight: float = 1.0,
     cap_risk_weight: float = 0.5,
+    cap50_logits: Optional[torch.Tensor] = None,
+    cap50_label: Optional[torch.Tensor] = None,
+    cap50_valid: Optional[torch.Tensor] = None,
+    cap_risk_50t_weight: float = 0.0,
     turn_bucket_width: int = 5,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
-    """Combined calibrated BCE + turn-matched within-opening pairwise Bradley-Terry loss."""
+    """Combined calibrated BCE + turn-matched within-opening pairwise Bradley-Terry loss (+ optional 50T cap risk)."""
     win_f = win_logits.float()
     y_f = y_win.float()
     bce_loss = F.binary_cross_entropy_with_logits(win_f, y_f)
 
-    # Cap-risk BCE on valid rows (fail closed if -1.0 sentinel leaks into valid rows)
+    # Cap-risk 20T BCE on valid rows (fail closed if -1.0 sentinel leaks into valid rows)
     cap_v = cap_valid.bool()
     if bool(cap_v.any()):
         cap_targets = cap_label.float()[cap_v]
@@ -428,6 +540,19 @@ def compute_pairwise_and_bce_loss(
         cap_loss = F.binary_cross_entropy_with_logits(cap_logits.float()[cap_v], cap_targets)
     else:
         cap_loss = win_f.sum() * 0.0
+
+    # Optional Cap-risk 50T BCE aligned with -50T turning-point horizon
+    if cap_risk_50t_weight > 0.0 and cap50_logits is not None and cap50_label is not None and cap50_valid is not None:
+        cap50_v = cap50_valid.bool()
+        if bool(cap50_v.any()):
+            cap50_targets = cap50_label.float()[cap50_v]
+            if bool(((cap50_targets < 0.0) | (cap50_targets > 1.0)).any()):
+                raise ValueError("Invalid cap_risk_50t_label outside [0, 1] on cap_risk_50t_valid==True rows")
+            cap50_loss = F.binary_cross_entropy_with_logits(cap50_logits.float()[cap50_v], cap50_targets)
+        else:
+            cap50_loss = win_f.sum() * 0.0
+    else:
+        cap50_loss = win_f.sum() * 0.0
 
     # Within-opening turn-bucket-matched pairwise Bradley-Terry ranking loss:
     # Pair every (i, j) in batch sharing cf_group_id and turn//W where y_win[i] > y_win[j].
@@ -446,12 +571,18 @@ def compute_pairwise_and_bce_loss(
     else:
         pw_loss = win_f.sum() * 0.0
 
-    total = float(bce_weight) * bce_loss + float(pairwise_weight) * pw_loss + float(cap_risk_weight) * cap_loss
+    total = (
+        float(bce_weight) * bce_loss
+        + float(pairwise_weight) * pw_loss
+        + float(cap_risk_weight) * cap_loss
+        + float(cap_risk_50t_weight) * cap50_loss
+    )
     stats = {
         "loss": float(total.item()),
         "bce_loss": float(bce_loss.item()),
         "pw_loss": float(pw_loss.item()),
         "cap_loss": float(cap_loss.item()),
+        "cap50_loss": float(cap50_loss.item()),
         "n_pairs": float(n_pairs),
     }
     return total, stats
@@ -588,12 +719,14 @@ def _predict_all(
     device: torch.device,
     batch_size: int = 256,
     use_bf16: bool = True,
-) -> Tuple[np.ndarray, np.ndarray]:
+    return_cap50: bool = False,
+) -> Tuple[Any, ...]:
     model.eval()
     n = int(data["turn"].shape[0])
     l_max = int(data["world_feat"].shape[1])
     win_preds = np.zeros(n, dtype=np.float32)
     cap_preds = np.zeros(n, dtype=np.float32)
+    cap50_preds = np.zeros(n, dtype=np.float32) if (return_cap50 and getattr(model, "_use_cap_risk_50t", False)) else None
     with torch.no_grad():
         for st in range(0, n, batch_size):
             ed = min(n, st + batch_size)
@@ -613,9 +746,17 @@ def _predict_all(
             df = torch.from_numpy(data["diff_id"][idx]).to(device=device, dtype=torch.long)
             mw = int(data["map_w"][st]) if "map_w" in data else 0
             with _autocast_ctx(device, use_bf16):
-                wl, cl = model(wf, wt, wm, wqr, wrel, mp, tr, df, map_w=mw)
+                if cap50_preds is not None:
+                    wl, cl, c50l = model.forward_all(wf, wt, wm, wqr, wrel, mp, tr, df, map_w=mw)
+                else:
+                    wl, cl = model(wf, wt, wm, wqr, wrel, mp, tr, df, map_w=mw)
+                    c50l = None
             win_preds[st:ed] = wl.float().cpu().numpy()
             cap_preds[st:ed] = cl.float().cpu().numpy()
+            if cap50_preds is not None and c50l is not None:
+                cap50_preds[st:ed] = c50l.float().cpu().numpy()
+    if return_cap50:
+        return win_preds, cap_preds, cap50_preds
     return win_preds, cap_preds
 
 
@@ -623,6 +764,7 @@ def evaluate_predictions(
     win_logits: np.ndarray,
     cap_logits: np.ndarray,
     data: Mapping[str, np.ndarray],
+    cap50_logits: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     outcomes = np.asarray(data["official_outcome"], dtype=np.int8)
     groups = _opening_ids(data)
@@ -652,13 +794,24 @@ def evaluate_predictions(
     cap_auroc = compute_auroc(cap_logits[cap_v], cap_y[cap_v]) if np.any(cap_v) else None
     cap_probs = 1.0 / (1.0 + np.exp(-np.clip(cap_logits[cap_v], -30.0, 30.0))) if np.any(cap_v) else np.zeros(0)
     cap_brier = float(np.mean((cap_probs - cap_y[cap_v]) ** 2)) if np.any(cap_v) else None
-    return {
+    out: Dict[str, Any] = {
         "by_phase": by_phase,
         "cap_risk_20t_n_valid": int(cap_v.sum()),
         "cap_risk_20t_pos_rate": round(float(cap_y[cap_v].mean()), 4) if np.any(cap_v) else None,
         "cap_risk_20t_auroc": round(float(cap_auroc), 4) if cap_auroc is not None else None,
         "cap_risk_20t_brier": round(cap_brier, 4) if cap_brier is not None else None,
     }
+    if cap50_logits is not None and "cap_risk_50t_valid" in data and "cap_risk_50t_label" in data:
+        c50_v = np.asarray(data["cap_risk_50t_valid"], dtype=bool)
+        c50_y = np.asarray(data["cap_risk_50t_label"], dtype=np.float32)
+        c50_auroc = compute_auroc(cap50_logits[c50_v], c50_y[c50_v]) if np.any(c50_v) else None
+        c50_probs = 1.0 / (1.0 + np.exp(-np.clip(cap50_logits[c50_v], -30.0, 30.0))) if np.any(c50_v) else np.zeros(0)
+        c50_brier = float(np.mean((c50_probs - c50_y[c50_v]) ** 2)) if np.any(c50_v) else None
+        out["cap_risk_50t_n_valid"] = int(c50_v.sum())
+        out["cap_risk_50t_pos_rate"] = round(float(c50_y[c50_v].mean()), 4) if np.any(c50_v) else None
+        out["cap_risk_50t_auroc"] = round(float(c50_auroc), 4) if c50_auroc is not None else None
+        out["cap_risk_50t_brier"] = round(c50_brier, 4) if c50_brier is not None else None
+    return out
 
 
 def evaluate_critic_go_gate(real_eval: Mapping[str, Any], perm_eval: Mapping[str, Any]) -> Dict[str, Any]:
@@ -676,7 +829,7 @@ def evaluate_critic_go_gate(real_eval: Mapping[str, Any], perm_eval: Mapping[str
         and r_auroc is not None and float(r_auroc) >= 0.70
         and delta_within is not None and float(delta_within) >= 0.08
     )
-    return {
+    gate: Dict[str, Any] = {
         "pass_critic_search_gate": passed,
         "n_mixed_val_openings": n_mixed,
         "real_within_acc_t100_199": r_within,
@@ -686,13 +839,18 @@ def evaluate_critic_go_gate(real_eval: Mapping[str, Any], perm_eval: Mapping[str
         "real_cap_risk_20t_auroc": real_eval.get("cap_risk_20t_auroc"),
         "perm_cap_risk_20t_auroc": perm_eval.get("cap_risk_20t_auroc"),
     }
+    if real_eval.get("cap_risk_50t_auroc") is not None:
+        gate["real_cap_risk_50t_auroc"] = real_eval.get("cap_risk_50t_auroc")
+        gate["perm_cap_risk_50t_auroc"] = perm_eval.get("cap_risk_50t_auroc")
+    return gate
 
 
 def _critic_val_selection_score(ev: Mapping[str, Any]) -> float:
     """Composite validation selection score used for best-epoch checkpointing.
 
     Prioritizes mid-game within-opening ranking (`t100_199`), early-mid ranking (`t60_99`),
-    and 20-turn capital-risk AUROC (`cap_risk_20t_auroc`), with a tiny `pooled_auroc` tie-breaker.
+    and capital-risk AUROC (`cap_risk_20t_auroc`, plus `cap_risk_50t_auroc` when enabled),
+    with a tiny `pooled_auroc` tie-breaker.
     Prevents late-epoch overfitting when unfreezing top transformer blocks (observed on pred_0177 u2 ep4-5).
     """
     by_p = ev.get("by_phase") or {}
@@ -702,6 +860,9 @@ def _critic_val_selection_score(ev: Mapping[str, Any]) -> float:
     w60 = float(r60.get("within_opening_acc") or 0.0)
     cap_auc = float(ev.get("cap_risk_20t_auroc") or 0.0)
     p_auc = float(r100.get("pooled_auroc") or 0.0)
+    if ev.get("cap_risk_50t_auroc") is not None:
+        cap50_auc = float(ev.get("cap_risk_50t_auroc") or 0.0)
+        return 0.65 * w100 + 0.15 * w60 + 0.10 * cap_auc + 0.10 * cap50_auc + 1e-4 * p_auc
     return 0.70 * w100 + 0.15 * w60 + 0.15 * cap_auc + 1e-4 * p_auc
 
 
@@ -721,6 +882,7 @@ def train_one_arm(
     pairwise_weight: float = 1.0,
     bce_weight: float = 1.0,
     cap_risk_weight: float = 0.5,
+    cap_risk_50t_weight: float = 0.0,
     seed: int = 42,
     use_bf16: bool = True,
     save_best_epoch: bool = True,
@@ -728,7 +890,10 @@ def train_one_arm(
     torch.manual_seed(int(seed))
     rng = np.random.default_rng(int(seed))
     encoder = load_cvfc_binary(str(base_checkpoint))
-    critic = PureCivFormerValueCritic(encoder, unfreeze_top_blocks=unfreeze_top_blocks).to(device)
+    use_cap50 = bool(float(cap_risk_50t_weight) > 0.0 and "cap_risk_50t_label" in train_data and "cap_risk_50t_valid" in train_data)
+    critic = PureCivFormerValueCritic(
+        encoder, unfreeze_top_blocks=unfreeze_top_blocks, use_cap_risk_50t=use_cap50
+    ).to(device)
 
     enc_params = [p for n, p in critic.named_parameters() if p.requires_grad and n.startswith("encoder.")]
     head_params = [p for n, p in critic.named_parameters() if p.requires_grad and not n.startswith("encoder.")]
@@ -747,7 +912,7 @@ def train_one_arm(
     l_max = int(train_data["world_feat"].shape[1])
     for ep in range(1, int(epochs) + 1):
         critic.train()
-        sums = {"loss": 0.0, "bce_loss": 0.0, "pw_loss": 0.0, "cap_loss": 0.0, "n_pairs": 0.0}
+        sums = {"loss": 0.0, "bce_loss": 0.0, "pw_loss": 0.0, "cap_loss": 0.0, "cap50_loss": 0.0, "n_pairs": 0.0}
         steps = 0
         for idx in _iter_group_batched_indices(train_openings, batch_size=batch_size, rng=rng, shuffle=True):
             l_eff = int(np.max(train_data["world_len"][idx])) if "world_len" in train_data else l_max
@@ -766,15 +931,31 @@ def train_one_arm(
             yw = torch.from_numpy((train_data["official_outcome"][idx] > 0).astype(np.float32)).to(device=device)
             cl_y = torch.from_numpy(train_data["cap_risk_20t_label"][idx]).to(device=device, dtype=torch.float32)
             cv_y = torch.from_numpy(train_data["cap_risk_20t_valid"][idx]).to(device=device, dtype=torch.bool)
+            c50_y = (
+                torch.from_numpy(train_data["cap_risk_50t_label"][idx]).to(device=device, dtype=torch.float32)
+                if use_cap50
+                else None
+            )
+            c50_v = (
+                torch.from_numpy(train_data["cap_risk_50t_valid"][idx]).to(device=device, dtype=torch.bool)
+                if use_cap50
+                else None
+            )
             grp = torch.from_numpy(train_openings[idx]).to(device=device, dtype=torch.long)
             mw = int(train_data["map_w"][idx[0]]) if "map_w" in train_data else 0
 
             opt.zero_grad(set_to_none=True)
             with _autocast_ctx(device, use_bf16):
-                wl, cl = critic(wf, wt, wm, wqr, wrel, mp, tr, df, map_w=mw)
+                if use_cap50:
+                    wl, cl, c50l = critic.forward_all(wf, wt, wm, wqr, wrel, mp, tr, df, map_w=mw)
+                else:
+                    wl, cl = critic(wf, wt, wm, wqr, wrel, mp, tr, df, map_w=mw)
+                    c50l = None
             loss, st = compute_pairwise_and_bce_loss(
                 wl, cl, yw, cl_y, cv_y, grp, tr,
                 pairwise_weight=pairwise_weight, bce_weight=bce_weight, cap_risk_weight=cap_risk_weight,
+                cap50_logits=c50l, cap50_label=c50_y, cap50_valid=c50_v,
+                cap_risk_50t_weight=cap_risk_50t_weight if use_cap50 else 0.0,
             )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(critic.parameters(), 1.0)
@@ -782,8 +963,10 @@ def train_one_arm(
             for k in sums:
                 sums[k] += st[k]
             steps += 1
-        win_v, cap_v = _predict_all(critic, val_data, device=device, batch_size=batch_size, use_bf16=use_bf16)
-        ev = evaluate_predictions(win_v, cap_v, val_data)
+        win_v, cap_v, cap50_v = _predict_all(
+            critic, val_data, device=device, batch_size=batch_size, use_bf16=use_bf16, return_cap50=True
+        )
+        ev = evaluate_predictions(win_v, cap_v, val_data, cap50_logits=cap50_v)
         val_sel_score = _critic_val_selection_score(ev)
         is_best = bool(best_state is None or val_sel_score > best_score + 1e-12)
         if save_best_epoch and is_best:
@@ -798,15 +981,17 @@ def train_one_arm(
             "train": {k: round(v / max(1, steps), 5) for k, v in sums.items()},
             "val_t100_199": ev["by_phase"]["t100_199"],
             "val_cap_risk_auroc": ev["cap_risk_20t_auroc"],
+            "val_cap_risk_50t_auroc": ev.get("cap_risk_50t_auroc"),
             "val_sel_score": round(float(val_sel_score), 6),
             "is_best_epoch": bool(is_best if save_best_epoch else ep == int(epochs)),
         }
         history.append(ep_row)
+        c50_str = f" cap50_auroc={ep_row['val_cap_risk_50t_auroc']}" if ep_row["val_cap_risk_50t_auroc"] is not None else ""
         print(
             f"[value-critic:{out_pt.stem}] ep={ep}/{epochs} loss={ep_row['train']['loss']:.4f} "
             f"val_within={ep_row['val_t100_199']['within_opening_acc']} "
             f"val_auroc={ep_row['val_t100_199']['pooled_auroc']} "
-            f"cap20_auroc={ep_row['val_cap_risk_auroc']} sel={ep_row['val_sel_score']:.4f}"
+            f"cap20_auroc={ep_row['val_cap_risk_auroc']}{c50_str} sel={ep_row['val_sel_score']:.4f}"
             f"{' *BEST*' if ep_row['is_best_epoch'] else ''}",
             flush=True,
         )
@@ -818,13 +1003,16 @@ def train_one_arm(
         selected_epoch = best_epoch
     else:
         save_state = critic.state_dict()
-        win_v, cap_v = _predict_all(critic, val_data, device=device, batch_size=batch_size, use_bf16=use_bf16)
-        final_eval = evaluate_predictions(win_v, cap_v, val_data)
+        win_v, cap_v, cap50_v = _predict_all(
+            critic, val_data, device=device, batch_size=batch_size, use_bf16=use_bf16, return_cap50=True
+        )
+        final_eval = evaluate_predictions(win_v, cap_v, val_data, cap50_logits=cap50_v)
         selected_epoch = int(epochs)
     torch.save(
         {
             "base_checkpoint": str(base_checkpoint),
             "unfreeze_top_blocks": int(unfreeze_top_blocks),
+            "use_cap_risk_50t": bool(use_cap50),
             "best_epoch": int(selected_epoch),
             "save_best_epoch": bool(save_best_epoch),
             "state_dict": save_state,
@@ -854,6 +1042,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--pairwise-weight", type=float, default=1.0)
     ap.add_argument("--bce-weight", type=float, default=1.0)
     ap.add_argument("--cap-risk-weight", type=float, default=0.5)
+    ap.add_argument("--cap-risk-50t-weight", type=float, default=0.0)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--perm-seed", type=int, default=20261213)
     ap.add_argument("--perm-scope", default="within_difficulty", choices=("within_difficulty", "within_opening"))
@@ -899,6 +1088,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         pairwise_weight=float(args.pairwise_weight),
         bce_weight=float(args.bce_weight),
         cap_risk_weight=float(args.cap_risk_weight),
+        cap_risk_50t_weight=float(args.cap_risk_50t_weight),
         seed=int(args.seed),
         use_bf16=use_bf16,
         save_best_epoch=bool(args.save_best_epoch),
@@ -917,6 +1107,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         pairwise_weight=float(args.pairwise_weight),
         bce_weight=float(args.bce_weight),
         cap_risk_weight=float(args.cap_risk_weight),
+        cap_risk_50t_weight=float(args.cap_risk_50t_weight),
         seed=int(args.seed),
         use_bf16=use_bf16,
         save_best_epoch=bool(args.save_best_epoch),

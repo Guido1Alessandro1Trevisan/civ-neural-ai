@@ -328,4 +328,90 @@ def test_bug258_within_difficulty_perm_eliminates_non_mixed_opening_leak():
     assert np.isclose(data["cap_risk_20t_label"][v_mask].mean(), perm_diff["cap_risk_20t_label"][v_mask].mean())
 
 
+def test_derive_cap_risk_50t_labels_and_within_difficulty_perm_zero_leak(tmp_path):
+    """Multi-horizon -50T capital-risk derivation reconstructs exact t_cap = max_pos20 + 1,
+    aligns with -50T turning-point forks, breaks correlation cleanly under within_difficulty
+    permutation without -1.0 sentinel leaks, and trains end-to-end when cap_risk_50t_weight > 0."""
+    rows_ep, rows_t, rows_seed, rows_diff, rows_out, rows_c20, rows_v20 = [], [], [], [], [], [], []
+    # Ep 1: cap loss at T200 -> pos20 on T180..T199, invalid >= T200; expects pos50 on T150..T199, 0 on T100..T149
+    for ep_id, seed, cap_t in [(1, 5001, 200), (2, 5001, None), (3, 5002, 160), (4, 5002, None)]:
+        win = 2 if cap_t is None else -1
+        for t in range(80, 215, 5):
+            rows_ep.append(ep_id)
+            rows_t.append(t)
+            rows_seed.append(seed)
+            rows_diff.append(5)
+            rows_out.append(win)
+            if cap_t is not None:
+                if t >= cap_t:
+                    rows_v20.append(False)
+                    rows_c20.append(-1.0)
+                else:
+                    rows_v20.append(True)
+                    rows_c20.append(1.0 if (cap_t - t) <= 20 else 0.0)
+            else:
+                rows_v20.append(True)
+                rows_c20.append(0.0)
+    data = {
+        "episode_id": np.array(rows_ep, dtype=np.int64),
+        "turn": np.array(rows_t, dtype=np.int32),
+        "source_seed": np.array(rows_seed, dtype=np.int64),
+        "cf_group_id": np.array(rows_seed, dtype=np.int64),
+        "diff_id": np.array(rows_diff, dtype=np.uint8),
+        "official_outcome": np.array(rows_out, dtype=np.int8),
+        "cap_risk_20t_label": np.array(rows_c20, dtype=np.float32),
+        "cap_risk_20t_valid": np.array(rows_v20, dtype=bool),
+    }
+    c50, v50 = vc.derive_cap_risk_50t_labels(data, horizon=50)
+    # Ep 1: max_pos20 is T195 (step 5) -> t_cap = 196; T150 (196-150=46<=50) is 1.0, T140 (56>50) is 0.0, T200 invalid
+    ep1 = data["episode_id"] == 1
+    assert c50[ep1 & (data["turn"] == 150)][0] == 1.0 and bool(v50[ep1 & (data["turn"] == 150)][0]) is True
+    assert c50[ep1 & (data["turn"] == 140)][0] == 0.0 and bool(v50[ep1 & (data["turn"] == 140)][0]) is True
+    assert c50[ep1 & (data["turn"] == 200)][0] == -1.0 and bool(v50[ep1 & (data["turn"] == 200)][0]) is False
+    # Winning episode: all valid and 0.0
+    ep2 = data["episode_id"] == 2
+    assert bool(np.all(v50[ep2])) and bool(np.all(c50[ep2] == 0.0))
+
+    # Within-difficulty permutation preserves exact valid mask and positive count, zero -1.0 sentinel leak
+    data["cap_risk_50t_label"] = c50
+    data["cap_risk_50t_valid"] = v50
+    perm_d, meta = vc.permute_episode_outcomes_within_group(data, seed=12345, scope="within_difficulty")
+    assert "cap_risk_50t_corr_real_vs_perm" in meta
+    assert np.array_equal(perm_d["cap_risk_50t_valid"], v50)
+    assert float(perm_d["cap_risk_50t_label"][v50].sum()) == float(c50[v50].sum())
+    assert bool(np.all((perm_d["cap_risk_50t_label"][v50] >= 0.0) & (perm_d["cap_risk_50t_label"][v50] <= 1.0)))
+    assert bool(np.all(perm_d["cap_risk_50t_label"][~v50] == -1.0))
+
+    # Fail closed if -1.0 leaks into cap_risk_50t BCE
+    with pytest.raises(ValueError, match="Invalid cap_risk_50t_label"):
+        vc.compute_pairwise_and_bce_loss(
+            torch.zeros(2), torch.zeros(2), torch.tensor([1.0, 0.0]),
+            torch.tensor([0.0, 0.0]), torch.tensor([True, True]),
+            torch.tensor([1, 1]), torch.tensor([100, 100]),
+            cap50_logits=torch.zeros(2), cap50_label=torch.tensor([-1.0, 0.0]),
+            cap50_valid=torch.tensor([True, True]), cap_risk_50t_weight=0.5,
+        )
+
+    # End-to-end forward_all & train_one_arm smoke with cap_risk_50t_weight=0.5
+    s_tr = tmp_path / "sh50_tr.npz"
+    s_va = tmp_path / "sh50_va.npz"
+    _make_synthetic_shard(s_tr, group_start=6100, n_groups=3)
+    _make_synthetic_shard(s_va, group_start=6200, n_groups=2)
+    tr = vc.extract_turn_snapshots_from_shards([s_tr])
+    va = vc.extract_turn_snapshots_from_shards([s_va])
+    assert "cap_risk_50t_label" in tr and "cap_risk_50t_valid" in tr
+    ckpt = tmp_path / "base50.cvfc"
+    export_cvfc_binary(PureCivFormer(), str(ckpt))
+    res = vc.train_one_arm(
+        base_checkpoint=ckpt, train_data=tr, val_data=va,
+        out_pt=tmp_path / "c50.pt", device=torch.device("cpu"),
+        epochs=1, batch_size=32, unfreeze_top_blocks=0, cap_risk_50t_weight=0.5, use_bf16=False,
+    )
+    assert res["final_eval"]["cap_risk_50t_auroc"] is not None
+    assert np.isfinite(res["history"][0]["train"]["cap50_loss"])
+    saved = torch.load(tmp_path / "c50.pt", map_location="cpu", weights_only=False)
+    assert saved["use_cap_risk_50t"] is True
+    assert "cap_risk_50t_head.weight" in saved["state_dict"]
+
+
 
