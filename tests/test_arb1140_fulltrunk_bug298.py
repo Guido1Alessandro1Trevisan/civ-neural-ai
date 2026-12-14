@@ -52,4 +52,31 @@ def test_arb1140_probe_order_and_scope():
     mod = _load_mod()
     assert mod.SCOPE == "full_trunk"
     labels = [lbl for lbl, _ in mod.CERT_PROBE_SETS]
-    assert labels[:2] == ["war_t65", "alt_3map"]
+    assert labels[:4] == ["war_t65", "alt_3map", "war_t115", "war_late"]
+
+
+def test_arb1139_and_arb1140_cli_flags_match_fc_critic_awr_distill():
+    """Prevent Bug #299 (--kl-anchor ens invalid argparse choice) from ever recurring."""
+    import re
+
+    scripts_root = Path("/home/guido/civ-main/scripts/fc_critic_awr_distill.py").read_text(encoding="utf-8")
+    m_ch = re.search(r"--kl-anchor.*?choices=\(([^)]+)\)|--kl-anchor.*?choices=\[([^\]]+)\]", scripts_root, re.S)
+    assert m_ch, "Expected --kl-anchor choices in fc_critic_awr_distill.py"
+    raw = m_ch.group(1) or m_ch.group(2)
+    valid_choices = set(re.findall(r"['\"]([^'\"]+)['\"]", raw))
+    assert valid_choices == {"teachers", "init"}, f"Unexpected choices: {valid_choices}"
+
+    for p in (
+        Path("/home/guido/civ-main/runs/arb1139_ortho_ens4_kickstart_bug298_2xa100/launch_2xa100.py"),
+        Path("/home/guido/civ-main/runs/arb1140_fulltrunk_bug298_clampend_imm_deity_2xa100/launch_2xa100.py"),
+    ):
+        txt = p.read_text(encoding="utf-8")
+        matches = re.findall(r"--kl-anchor\s+([a-zA-Z0-9_]+)", txt)
+        assert matches, f"No --kl-anchor found in {p}"
+        for choice in matches:
+            assert choice in valid_choices, f"Invalid --kl-anchor {choice!r} in {p} (valid={valid_choices})"
+        assert "--tail-mode clamp_end" in txt
+        assert "--min-tail-turns 10" in txt
+        assert "--adv-mode contrastive_ppo" in txt
+        assert "--no-terminal-bootstrap" in txt
+
