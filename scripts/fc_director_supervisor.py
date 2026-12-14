@@ -583,6 +583,25 @@ def summarize_progress_self_awareness(registry_db: Path) -> Dict[str, Any]:
     return out
 
 
+def _is_online_optimization_prediction(tag: str, hypothesis: str = "") -> bool:
+    """Return True iff a prediction represents true online trajectory-generating optimization
+    (ES, Guided ES, Curriculum ES, Online RL, or Search/Expert Iteration) rather than offline
+    KL-leashed shard recycling or static ensemble/MoE re-routing."""
+    fam = classify_method_family(tag, hypothesis)
+    t = str(tag or "").strip().lower()
+    h = str(hypothesis or "").strip().lower()
+    blob = f"{t} {h}"
+    if fam in ("es", "guided_es", "deity_curriculum"):
+        return True
+    if fam == "critic_search" and any(
+        tok in blob for tok in ("ismcts", "mcts", "tactsearch", "receding_fow", "expert_iter", "search", "lookahead", "counterfactual_branch")
+    ) and "surgical" not in t and "offline" not in t:
+        return True
+    if "online_rl" in blob or "online_ppo" in blob:
+        return True
+    return False
+
+
 def _classify_prediction_paradigm(tag: str) -> str:
     """Bucket a prediction tag into its coarse research paradigm family for plateau diversity telemetry."""
     t = str(tag or "").strip().lower()
@@ -803,6 +822,7 @@ def summarize_plateau_telemetry(
 
     paradigm_counts: Counter[str] = Counter()
     exp_arms = 0
+    online_opt_count = 0
     window_items: List[Tuple[str, Optional[Mapping[str, Any]]]] = [
         (str(r.get("tag") or ""), predicts.get(str(r.get("pred_id") or ""))) for r in win_res
     ]
@@ -810,6 +830,9 @@ def summarize_plateau_telemetry(
         window_items.append((str(p.get("tag") or ""), p))
     for tag, pred_rec in window_items:
         paradigm_counts[_classify_prediction_paradigm(tag)] += 1
+        hyp = str((pred_rec or {}).get("hypothesis") or "")
+        if _is_online_optimization_prediction(tag, hyp):
+            online_opt_count += 1
         if pred_rec and pred_rec.get("exploration_arm") is True:
             exp_arms += 1
 
@@ -819,9 +842,16 @@ def summarize_plateau_telemetry(
     if paradigm_counts:
         dom_paradigm, dom_cnt = paradigm_counts.most_common(1)[0]
         dom_share = round(dom_cnt / max(1, total_p), 3)
+    online_opt_share = round(online_opt_count / max(1, len(window_items)), 3) if window_items else 0.0
+    offline_or_ens_share = round(1.0 - online_opt_share, 3) if window_items else 0.0
 
     db_no_promote = int(pa.get("consecutive_no_promote") or 0)
     runs_since_last_promotion = max(db_no_promote, preds_since_success)
+    online_starvation_alarm = bool(
+        len(window_items) >= 6
+        and online_opt_share < 0.20
+        and runs_since_last_promotion >= 4
+    )
 
     handoff_headline = ""
     hp = handoff_path or (runs_dir / "HANDOFF.md")
@@ -846,6 +876,7 @@ def summarize_plateau_telemetry(
         runs_since_last_promotion >= 5
         or preds_since_success >= 4
         or confounded_streak >= 2
+        or online_starvation_alarm
         or (dom_share >= 0.45 and preds_since_success >= 3)
         or bool(pa.get("stagnation_alarm"))
     )
@@ -866,6 +897,9 @@ def summarize_plateau_telemetry(
         "active_paradigm_counts": dict(sorted(paradigm_counts.items())),
         "dominant_paradigm": dom_paradigm,
         "dominant_paradigm_share": dom_share,
+        "recent_online_opt_share": online_opt_share,
+        "recent_offline_or_ensemble_share": offline_or_ens_share,
+        "online_starvation_alarm": online_starvation_alarm,
         "exploration_share_recent": round(exp_arms / max(1, len(window_items)), 3) if window_items else 0.0,
         "handoff_headline": handoff_headline,
         "high_signal_near_misses": near_misses,
@@ -927,6 +961,30 @@ def build_director_prompt(
             "For multi-gen ES / LM-MA-ES climbs, ALWAYS pass `--keep-warm-sec 240` on gens 1..N-1 (`0` on final gen), rely on auto sub-pair work-stealing (`--pair-chunks 0`), and pass `--max-invalid-seeds-per-pair 1..2` so a single crash never wastes a generation. "
             "Actively use the new diagnostic headroom above the locked $282 floor by running 2-4 INDEPENDENT high-IG breakthrough tracks concurrently via `runs/claims/` + `setsid nohup` "
             "(or enqueue multi-step preregistered follow-ups in `runs/exp_queue.jsonl` with `id`, `pred_id`, `cmd`, `depends_on`, `status: queued` — auto-dispatched every minute without waiting on LLM turns!)! !!!",
+            "",
+        ])
+    if pt.get("online_starvation_alarm"):
+        lines.extend([
+            f"!!! HARD ONLINE-EXPLORATION STARVATION ALARM (Self-Healing Guard): "
+            f"recent_online_opt_share={int(round(100 * float(pt.get('recent_online_opt_share') or 0.0)))}% (<20%), "
+            f"recent_offline_or_ensemble_share={int(round(100 * float(pt.get('recent_offline_or_ensemble_share') or 0.0)))}%, "
+            f"runs_since_last_promotion={pt.get('runs_since_last_promotion', 0)}. "
+            "An agent trained offline on its own 11%-WR Immortal / 1%-WR Deity replays CANNOT invent strategies it never plays! "
+            "DO NOT launch another frozen-head offline KL/alpha sweep or static ensemble reshuffle until an ONLINE trajectory-generating arm "
+            "(Guided ES / Mixed-Difficulty Curriculum ES on unlocked trunk, Online RL, or FoW-pure Search-to-Student Expert Iteration) is actively running! !!!",
+            "",
+        ])
+    degraded_councils = [
+        d for d in council_dossiers
+        if isinstance(d, Mapping) and (
+            d.get("error") or (isinstance(d.get("council_health"), Mapping) and d["council_health"].get("degraded"))
+        )
+    ]
+    if degraded_councils:
+        lines.extend([
+            f"!!! P0 COUNCIL SELF-HEAL ALERT ({len(degraded_councils)} degraded council(s)): "
+            f"{json.dumps([{'kind': d.get('kind'), 'health': d.get('council_health'), 'error': d.get('error')} for d in degraded_councils], sort_keys=True)}. "
+            "Diagnose & fix provider quota/CLI/timeout failures in `scripts/fc_council_runner.py` instead of running blind with missing Council seats! !!!",
             "",
         ])
     if pt.get("plateau_pivot_required"):
@@ -1002,7 +1060,7 @@ def build_director_prompt(
         "4. Level-2 Autonomous Methodological Improvement (improve the research process, not just the Civ AI): critically weigh the Independent Research Critic (Council Seat 2)'s paradigm challenges — explicitly answer why the current direction should continue vs be replaced, distinguish parameter tuning from paradigm innovation, and treat clean falsifications as discoveries. For every significant run or micro-run batch (>=$0.50 total), append an IMMUTABLE pre-registered prediction via `python3 scripts/fc_lab_memory.py --predict ...`, then append its resolution + any contradictory evidence via `--resolve-prediction ...`. Periodically consolidate non-dogmatic principles into docs/RESEARCH_TASTE.md, protect unseen/sealed eval sets from overfitting, keep ~10% budget for alternative/anti-dogma methodologies, and do NOT add new harness infrastructure unless an empirically proven bottleneck requires it.",
         "5. Targeted External Strategy & AI Research (depth & applicability over volume): research expert vanilla-BNW Civ V Deity strategy (CivFanatics, Zigzagzigal, PC J Law, FilthyRobot — strictly separating unmodified BNW Quick speed from mods/Standard) plus external AI/RL/search/planning/evolution literature (Expert Iteration, DAgger, ISMCTS, portfolio/league teachers, counterfactual training) for empirically observed weaknesses. Log hypotheses + contradictory evidence in docs/STRATEGY_REGISTRY.jsonl, and validate whether short-horizon improvements translate into full-game unseen victories.",
         "6. Hard limits (Owner-Owned): maintain $1,550 cap / $20 reserve floor (+$300 + +$200 diagnostic tranches authorized 2026-12-13 with $262 scaling reserve + $20 floor = $282 STILL LOCKED until reproducible compounding unseen-game playing-strength lift is proven; short Spot A100 bursts + parallel GPUs and `--keep-warm-sec 180..300` warm CPU VM reuse for back-to-back steps ARE authorized), never reduce CPU/GPU capacity or weaken verification, enforce strict vanilla BNW rules + zero cheating + zero artificial bonuses + verified hidden-state FoW invariance (`passed: true` local FoW cert before any cloud arm launch) + practical turn latency + untouched promotion (`970001..970072`) & sealed Deity (`900001..900036`) panels, track both strongest unrestricted legitimate agent and strongest search-free neural agent separately, append concise empirical learnings to docs/LAB_BOOK.md (committed & pushed to main), and update runs/HANDOFF.md before exiting cleanly.",
-        "7. ES Anti-Waste & Early-Stop Standard (MANDATORY for every new ES scope or driver): wire `fc_es_policy_opt.decide_es_step_action()` (or `--prev-gen-summary`) so every climb enforces (a) a **2-gen smoke gate** (abort immediately if Gen 2 drops >= 2.0pp below Gen 1), (b) **2-consecutive-declining-gen rollback & damping** (never accept 3+ straight declining gens: after 2 consecutive declining gens, roll back to best base and halve `step_scale` / damp `sigma`; early-stop if the next gen still declines or after 4 gens without a new peak), and (c) **skip `final_eval.sh`** when `recommend_skip_final_eval` is True (only pay for cloud eval on peak/improving checkpoints). Also triage any flagged `HIGH-SIGNAL NEAR-MISSES` (cert-blocked record-pop checkpoints, positive causal signals with KL/cert miss, or critic sample-count misses) before letting them go stale.",
+        "7. ES Anti-Waste & Early-Stop Standard (MANDATORY for every new ES scope or driver): wire `fc_es_policy_opt.decide_es_step_action()` (or `--prev-gen-summary`) so every climb enforces (a) a **2-gen smoke gate ONLY on unproven/experimental scopes** (never abort a proven ES scope on a single noisy Gen-2 dip within 1 std; require >=2.5pp drop or anytime-valid sequential futility), (b) **2-consecutive-declining-gen rollback & damping** (never accept 3+ straight declining gens: after 2 consecutive declining gens, roll back to best base and halve `step_scale` / damp `sigma`; early-stop if the next gen still declines or after 4 gens without a new peak), and (c) **skip `final_eval.sh`** when `recommend_skip_final_eval` is True (only pay for cloud eval on peak/improving checkpoints). Also triage any flagged `HIGH-SIGNAL NEAR-MISSES` (cert-blocked record-pop checkpoints, positive causal signals with KL/cert miss, or critic sample-count misses) before letting them go stale.",
     ])
     return "\n".join(lines)
 
@@ -1271,6 +1329,14 @@ def run_cycle(
                 state["last_council_reports"] = [
                     str(d.get("report_path") or d.get("error") or "") for d in council_dossiers
                 ]
+                any_degraded = any(
+                    bool(d.get("error")) or bool((d.get("council_health") or {}).get("degraded"))
+                    for d in council_dossiers
+                    if isinstance(d, Mapping)
+                )
+                state["consecutive_council_degraded"] = (
+                    int(state.get("consecutive_council_degraded") or 0) + 1 if any_degraded else 0
+                )
             if cfg.enable_specialists:
                 state["last_specialist_ran"] = list(specialist_result.get("ran") or [])
                 state["last_specialist_digest_path"] = str(specialist_result.get("digest_path") or "")

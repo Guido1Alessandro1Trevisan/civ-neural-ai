@@ -1267,3 +1267,79 @@ def test_scientific_council_injects_v17_engine_reality_and_meta_audit_into_both_
     assert "SEAT-2 CRITIC ENFORCEMENT" not in seat1_prompt
 
 
+def test_online_starvation_alarm_and_council_self_heal(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path)
+    assert cfg.runs_dir is not None and cfg.registry_db is not None
+    mem.init_db(cfg.registry_db)
+    pred_path = cfg.runs_dir / "research_predictions.jsonl"
+
+    # 8 offline/ensemble failed predictions -> online_opt_share == 0.0 -> MUST trigger online_starvation_alarm!
+    rows = []
+    offline_tags = [
+        "arb1142_surgical_cf_distill",
+        "arb1143_static_ensemble_moe",
+        "arb1144_surgical_ss_conv",
+        "arb1145_surgical_early_def",
+        "arb1146_surgical_purch_calib",
+        "arb1147_kickstart_king_screen",
+        "arb1148_t80_specialist_select",
+        "arb1150_offline_pref_diag",
+    ]
+    for i, tag in enumerate(offline_tags, start=1):
+        pid = f"pred_{i:04d}"
+        rows.append(json.dumps({"event": "PREDICT", "pred_id": pid, "tag": tag, "hypothesis": "offline kl sweep"}))
+        rows.append(json.dumps({"event": "RESOLVE", "pred_id": pid, "tag": tag, "succeeded": False, "confounded": False, "actual_cost_usd": 1.0}))
+    pred_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    pt = sup.summarize_plateau_telemetry(cfg.runs_dir, progress_awareness={"consecutive_no_promote": 6})
+    assert pt["recent_online_opt_share"] == 0.0
+    assert pt["recent_offline_or_ensemble_share"] == 1.0
+    assert pt["online_starvation_alarm"] is True
+    assert pt["plateau_pivot_required"] is True
+
+    # Council quota marker catches rc=0 quota text and surfaces P0 COUNCIL SELF-HEAL ALERT in prompt
+    assert council._text_looks_like_provider_error("You've hit your Fable limit · resets 8pm (UTC).") is not None
+    assert council._text_looks_like_provider_error("Concrete Stage-1 scientific report with findings.") is None
+
+    def failing_council_runner(provider: str, _prompt: str, _cwd: Path, _to: int) -> Tuple[bool, str, str]:
+        if provider == "claude":
+            return False, "claude", "COUNCIL_AGENT_FAILED: provider_error:claude:hit your"
+        return True, provider, "OK_REPORT"
+
+    dossier = council.run_two_stage_council(
+        kind="scientific_research",
+        repo_dir=tmp_path,
+        runs_dir=cfg.runs_dir,
+        registry_db=cfg.registry_db,
+        cycle_idx=0,
+        context_summary="test degraded council",
+        agent_runner=failing_council_runner,
+    )
+    assert dossier["council_health"]["degraded"] is True
+    assert dossier["council_health"]["seats_ok"] == 1
+
+    prompt = sup.build_director_prompt(
+        cfg,
+        reasons=["fleet_idle_no_active_wave"],
+        active_waves=[],
+        newly_finished=[],
+        new_bugs=[],
+        audit_surface=None,
+        budget_state={"remaining_budget_usd": 463.92},
+        council_dossiers=[dossier],
+        plateau_telemetry=pt,
+    )
+    assert "HARD ONLINE-EXPLORATION STARVATION ALARM" in prompt
+    assert "P0 COUNCIL SELF-HEAL ALERT" in prompt
+
+    # Adding 2 online ES/search predictions lifts online_opt_share >= 0.20 and clears alarm
+    rows.append(json.dumps({"event": "PREDICT", "pred_id": "pred_0009", "tag": "arb1152_guided_es_trunk_lora", "hypothesis": "online guided es"}))
+    rows.append(json.dumps({"event": "PREDICT", "pred_id": "pred_0010", "tag": "arb1153_receding_fow_tactsearch", "hypothesis": "online search ei"}))
+    pred_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+    pt2 = sup.summarize_plateau_telemetry(cfg.runs_dir, progress_awareness={"consecutive_no_promote": 6})
+    assert pt2["recent_online_opt_share"] == 0.2
+    assert pt2["online_starvation_alarm"] is False
+
+
+
+

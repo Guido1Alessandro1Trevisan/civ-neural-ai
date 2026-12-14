@@ -442,11 +442,40 @@ def select_rotated_pair(
     return (a, b) if (int(cycle_idx) % 2 == 0) else (b, a)
 
 
+COUNCIL_QUOTA_OR_ERROR_MARKERS: Tuple[str, ...] = (
+    "you've hit your",
+    "hit your fable limit",
+    "quota reached",
+    "quota exceeded",
+    "rate limit",
+    "too many requests",
+    "credit balance is too low",
+    "authentication required",
+    "not logged in",
+    "please log in",
+    "invalid api key",
+    "overloaded_error",
+)
+
+
+def _text_looks_like_provider_error(text: str) -> Optional[str]:
+    low = str(text or "").strip().lower()
+    if not low:
+        return "empty_output"
+    for marker in COUNCIL_QUOTA_OR_ERROR_MARKERS:
+        if marker in low and len(low) < 600:
+            return marker
+    return None
+
+
 def _resolve_readonly_cmd(provider: str, prompt: str, *, timeout_sec: int) -> Optional[List[str]]:
     p = provider.strip().lower()
     if p == "claude":
         exe = shutil.which("claude")
         return [exe, "-p", prompt, "--max-turns", "12", "--permission-mode", "plan", "--allowedTools", "Read,Grep,Glob"] if exe else None
+    if p == "claude:sonnet":
+        exe = shutil.which("claude")
+        return [exe, "-p", prompt, "--model", "sonnet", "--max-turns", "12", "--permission-mode", "plan", "--allowedTools", "Read,Grep,Glob"] if exe else None
     if p == "codex":
         exe = shutil.which("codex")
         return [exe, "exec", "--sandbox", "read-only", "--skip-git-repo-check", prompt] if exe else None
@@ -464,7 +493,10 @@ def default_council_agent_runner(
 ) -> Tuple[bool, str, str]:
     """Execute one bounded read-only advisory council agent with a single shared wall-clock deadline
     across provider fallbacks (prevents 360s+360s+360s timeout multiplication before Director launch)."""
-    fallbacks = [provider] + [p for p in ("codex", "claude", "agy") if p != provider]
+    base_order = [provider]
+    if provider == "claude":
+        base_order.append("claude:sonnet")
+    fallbacks = base_order + [p for p in ("codex", "agy", "claude", "claude:sonnet") if p not in base_order]
     last_err = ""
     env = dict(os.environ)
     local_bin = str(Path.home() / ".local" / "bin")
@@ -477,7 +509,7 @@ def default_council_agent_runner(
         if rem_total < 10.0:
             break
         # Cap first attempt so a hung primary leaves time for a healthy fallback within the single deadline
-        per_try = int(rem_total) if idx == len(fallbacks) - 1 else max(20, int(min(rem_total, max(60.0, float(timeout_sec) * 0.65))))
+        per_try = int(rem_total) if idx == len(fallbacks) - 1 else max(25, int(min(rem_total, max(90.0, float(timeout_sec) * 0.60))))
         cmd = _resolve_readonly_cmd(cand, prompt, timeout_sec=per_try)
         if not cmd:
             last_err = f"missing:{cand}"
@@ -512,9 +544,13 @@ def default_council_agent_runner(
             last_err = f"os_error:{cand}:{exc}"
             continue
         text = (out or "").strip()
-        if rc == 0 and text:
+        err_marker = _text_looks_like_provider_error(text)
+        if rc == 0 and text and err_marker is None:
             return True, cand, text[:12000]
-        last_err = f"rc={rc}:{cand}:{(err or out or '').strip()[:200]}"
+        if err_marker is not None:
+            last_err = f"provider_error:{cand}:{err_marker}:{text[:160]}"
+        else:
+            last_err = f"rc={rc}:{cand}:{(err or out or '').strip()[:200]}"
     return False, provider, f"COUNCIL_AGENT_FAILED: {last_err}"
 
 
@@ -708,8 +744,8 @@ def run_two_stage_council(
     cycle_idx: int,
     context_summary: str,
     surface: Optional[str] = None,
-    stage1_timeout_sec: int = 180,
-    stage2_timeout_sec: int = 120,
+    stage1_timeout_sec: int = 240,
+    stage2_timeout_sec: int = 150,
     agent_runner: Optional[Callable[[str, str, Path, int], Tuple[bool, str, str]]] = None,
     method_roi_ledger: Optional[Mapping[str, Any]] = None,
     plateau_pivot_required: Optional[bool] = None,
@@ -780,6 +816,17 @@ def run_two_stage_council(
     out_dir.mkdir(parents=True, exist_ok=True)
     ts = int(time.time())
     report_path = out_dir / f"{ts}_{kind}.json"
+    seats_ok = int(bool(ok1)) + int(bool(ok2))
+    failed_providers = []
+    if not ok1:
+        failed_providers.append(f"seat1:{prov1}:{str(rep1)[:120]}")
+    if not ok2:
+        failed_providers.append(f"seat2:{prov2}:{str(rep2)[:120]}")
+    council_health = {
+        "seats_ok": seats_ok,
+        "degraded": seats_ok < 2,
+        "failed_providers": failed_providers,
+    }
     dossier = {
         "ts": ts,
         "kind": kind,
@@ -788,6 +835,7 @@ def run_two_stage_council(
         "coverage_before": coverage_snapshot,
         "batch_distribution_audit": batch_audit,
         "method_roi_ledger": eff_roi,
+        "council_health": council_health,
         "wall_s": round(time.time() - t0, 1),
         "seats": [
             {"seat": 1, "role": role1, "requested_provider": prov1, "used_provider": used1, "stage1_ok": ok1, "stage2_ok": x_ok1},

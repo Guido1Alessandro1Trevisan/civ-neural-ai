@@ -148,6 +148,18 @@ def single_policy_frontier_env(binary: Path, checkpoint: Path) -> Dict[str, str]
     return env
 
 
+def diagnose_cert_failure_mode(reasons: Sequence[str]) -> str:
+    """Classify a failed FoW cert into passed | harness_coverage_miss | parity_error | trace_divergence."""
+    rs = [str(r or "") for r in reasons if str(r or "").strip()]
+    if not rs:
+        return "passed"
+    if any("unexplained failure" in r or "probe_exception" in r or "retry_exception" in r for r in rs):
+        return "trace_divergence"
+    if any("parity" in r for r in rs):
+        return "parity_error"
+    return "harness_coverage_miss"
+
+
 def verify_single_policy_certificate(cert: Dict[str, Any], binary: Path, checkpoint: Path) -> Tuple[bool, str]:
     """Bind a strict, completed single-policy certificate to both evaluated files."""
     if cert.get("passed") is not True:
@@ -469,7 +481,7 @@ def _classify_post_turn_incoming(
     Verb ids are shared with seat-initiated diplomacy, so the recorded candidate tags
     decide. Everything the seat saw and chose before the first request must be identical.
     """
-    reject = {"verdict": "NON_WORLD_DIFF"}
+    reject: Dict[str, Any] = {"verdict": "NON_WORLD_DIFF"}
     full = [[d for d in s.decisions if d.seat == 0] for s in (s0, s1)]
     ds = [[d for d in x if d.turn <= turn] for x in full]
     n = min(len(ds[0]), len(ds[1]))
@@ -481,9 +493,17 @@ def _classify_post_turn_incoming(
         )
         i = min(i, i_ep)
     raw_tail = [d for k in (0, 1) for d in ds[k][i:]]
+    reject.update({
+        "n_dec": [len(ds[0]), len(ds[1])],
+        "first_div_idx": int(i),
+        "tail_turns": sorted({int(d.turn) for d in raw_tail})[:8],
+        "tail_sub_ids": sorted({int(getattr(d, "sub_id", -1)) for d in raw_tail})[:8],
+    })
     if not raw_tail or not any(d.turn == turn for d in ds[0][:i]):
+        reject["detail"] = "empty_tail_or_no_prior_turn_decision"
         return reject
     if any(d.turn != turn or int(getattr(d, "sub_id", -1)) != _SUB_DIPLOMACY_PROACTIVE for d in raw_tail):
+        reject["detail"] = "non_proactive_diplo_in_tail"
         return reject
     tags = [_load_choice_tags(f) for f in (f0, f1)]
     if any(len(tg) > len(decisions) for decisions, tg in zip(full, tags)):
@@ -526,7 +546,17 @@ def _classify_mid_turn_reveal(f0: Path, f1: Path, turn: int) -> Dict[str, Any]:
            for s in (s0, s1)]
     if (not prefix or a.turn != turn or b.turn != turn or b.world_epoch_id != ep
             or not any(d.turn == turn for d in pre[0]) or not _equal_objs(*pre)):
-        return {"verdict": "PREFIX_DIFF"}
+        return {
+            "verdict": "PREFIX_DIFF",
+            "world_idx": int(i),
+            "turn_a": int(a.turn),
+            "turn_b": int(b.turn),
+            "epoch_a": int(ep),
+            "epoch_b": int(b.world_epoch_id),
+            "n_prefix_frames": len(prefix),
+            "pre_decisions_equal": bool(_equal_objs(*pre)),
+            "has_turn_decision_before": bool(any(d.turn == turn for d in pre[0])),
+        }
     # Check whether `ep` is already a post-turn rival-initiated incoming deal frame
     # encoded after rivals moved on `turn` (all worlds/decisions < ep bit-identical,
     # and every decision >= ep on `turn` in both runs is `sub=12 incoming_reject/accept`).
@@ -854,6 +884,7 @@ def certify_arm(
         "key": key,
         "passed": len(reasons) == 0,
         "reasons": reasons,
+        "failure_mode": diagnose_cert_failure_mode(reasons),
         "engine_sha256": sha_file(binary),
         "checkpoint_sha256": sha_file(checkpoint),
         "ensemble_sha256": ens_sha,
