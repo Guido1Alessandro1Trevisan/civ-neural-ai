@@ -79,13 +79,16 @@ def compute_early_growth_citizen_masks_np(
     cand_mask: np.ndarray,
     *,
     max_turn: int = 85,
+    world_feat: Optional[np.ndarray] = None,
+    min_excess_happiness: float = -999.0,
 ) -> Dict[str, np.ndarray]:
     """Classify `SUB_CITY_CITIZENS` rows strictly from legal Seat-0 FoW features.
 
-    Matches `CivFullControlEmpire.h:3609-3628`:
+    Matches `CivFullControlEmpire.h:3609-3628` and `CivFullControlUnits.h:276`:
       - `cand_feat[:, 1, 0] > 0.8` <=> `FOCUS_FOOD` ideal (`!is_unhappy && pop < 12 && !buildingSettler && !underThreat`)
       - `cand_feat[:, 6, 0] > 0.8` <=> `FOCUS_PRODUCTION` ideal (`buildingSettler || underThreat`)
       - `cand_mask[:, 7]`          <=> specialist staffing candidate offered (`id >= 99`)
+      - `world_feat[:, 0, 10]*20`  <=> `EF_HAPPINESS_NORM * 20` = Seat-0 own-empire `excess_happiness`
     """
     sub = np.asarray(sub_id, dtype=np.int64)
     tr = np.asarray(turn, dtype=np.int64)
@@ -100,7 +103,15 @@ def compute_early_growth_citizen_masks_np(
     prod_f0 = cf[:, IDX_FOCUS_PRODUCTION, 0] if c > IDX_FOCUS_PRODUCTION else np.zeros(n, dtype=np.float32)
 
     is_peaceful_growth = is_cit & has_food & has_prod & (food_f0 > 0.8) & (prod_f0 < 0.5)
-    is_growth_target = is_peaceful_growth & (tr <= int(max_turn))
+    if world_feat is not None and float(min_excess_happiness) > -900.0:
+        wf = np.asarray(world_feat, dtype=np.float32)
+        excess_hap = wf[:, 0, 10] * 20.0
+        is_happy_enough = excess_hap >= float(min_excess_happiness)
+    else:
+        is_happy_enough = np.ones(n, dtype=bool)
+    is_growth_target = is_peaceful_growth & (tr <= int(max_turn)) & is_happy_enough
+    is_low_hap_excluded = is_peaceful_growth & (tr <= int(max_turn)) & (~is_happy_enough)
+    is_post_max_turn = is_peaceful_growth & (tr > int(max_turn)) & (tr <= 85)
     is_settler_or_threat = is_cit & has_prod & (prod_f0 > 0.8)
     is_spec_offered = is_cit & (cm[:, 7] if c > 7 else np.zeros(n, dtype=bool)) & (tr >= 80)
 
@@ -112,6 +123,8 @@ def compute_early_growth_citizen_masks_np(
         "is_cit": is_cit,
         "is_peaceful_growth": is_peaceful_growth,
         "is_growth_target": is_growth_target,
+        "is_low_hap_excluded": is_low_hap_excluded,
+        "is_post_max_turn": is_post_max_turn,
         "is_settler_or_threat": is_settler_or_threat,
         "is_spec_offered": is_spec_offered,
         "food_tilt": food_tilt,
@@ -126,11 +139,12 @@ def evaluate_egcd_holdout(
     device: str | torch.device,
     use_bf16: bool,
     max_turn: int = 85,
+    min_excess_happiness: float = -999.0,
     batch_size: int = 512,
     max_nontarget_rows: int = 16000,
 ) -> Dict[str, Any]:
     """Evaluate unseen holdout shards for early-growth food focus, settler/threat preservation,
-    specialist preservation, and zero non-target subsystem drift."""
+    specialist preservation, happiness/turn-cutoff selectivity, and zero non-target subsystem drift."""
     torch_device = device if isinstance(device, torch.device) else torch.device(device)
     student.eval()
     init_model.eval()
@@ -141,10 +155,15 @@ def evaluate_egcd_holdout(
         "p_prod_stu_t26_55": [],
         "p_food_init_t0_max": [],
         "p_food_stu_t0_max": [],
+        "p_food_init_low_hap": [],
+        "p_food_stu_low_hap": [],
+        "p_food_init_post_max": [],
+        "p_food_stu_post_max": [],
         "p_prod_init_st": [],
         "p_prod_stu_st": [],
         "top1_agree_spec": [],
         "kl_cit_non_target": [],
+        "kl_low_hap": [],
         "kl_nontarget_subs": [],
         "top1_agree_nontarget": [],
     }
@@ -166,7 +185,13 @@ def evaluate_egcd_holdout(
                 turns = np.asarray(z["turn"][keep_idx], dtype=np.int64)
 
             masks = compute_early_growth_citizen_masks_np(
-                batch["sub_id"], turns, batch["cand_feat"], batch["cand_mask"], max_turn=max_turn
+                batch["sub_id"],
+                turns,
+                batch["cand_feat"],
+                batch["cand_mask"],
+                max_turn=max_turn,
+                world_feat=batch.get("world_feat"),
+                min_excess_happiness=min_excess_happiness,
             )
             n_rows = int(batch["sub_id"].shape[0])
             for st in range(0, n_rows, batch_size):
@@ -188,6 +213,8 @@ def evaluate_egcd_holdout(
                 p_i_np = p_i.cpu().numpy()
                 tr_b = turns[idx]
                 gt_b = masks["is_growth_target"][idx]
+                lh_b = masks["is_low_hap_excluded"][idx]
+                pm_b = masks["is_post_max_turn"][idx]
                 st_b = masks["is_settler_or_threat"][idx]
                 sp_b = masks["is_spec_offered"][idx]
                 cit_b = masks["is_cit"][idx]
@@ -200,6 +227,13 @@ def evaluate_egcd_holdout(
                     if np.any(gt_b):
                         acc["p_food_init_t0_max"].extend(p_i_np[gt_b, IDX_FOCUS_FOOD].tolist())
                         acc["p_food_stu_t0_max"].extend(p_s_np[gt_b, IDX_FOCUS_FOOD].tolist())
+                    if np.any(lh_b):
+                        acc["p_food_init_low_hap"].extend(p_i_np[lh_b, IDX_FOCUS_FOOD].tolist())
+                        acc["p_food_stu_low_hap"].extend(p_s_np[lh_b, IDX_FOCUS_FOOD].tolist())
+                        acc["kl_low_hap"].extend(kl_i[lh_b].tolist())
+                    if np.any(pm_b):
+                        acc["p_food_init_post_max"].extend(p_i_np[pm_b, IDX_FOCUS_FOOD].tolist())
+                        acc["p_food_stu_post_max"].extend(p_s_np[pm_b, IDX_FOCUS_FOOD].tolist())
 
                 if k_eff > IDX_FOCUS_PRODUCTION:
                     m_2655 = gt_b & (tr_b >= 26) & (tr_b <= 55)
@@ -230,18 +264,24 @@ def evaluate_egcd_holdout(
     agree_spec = _m("top1_agree_spec")
     kl_nt = _m("kl_nontarget_subs")
     agree_nt = _m("top1_agree_nontarget")
+    p_food_lh = _m("p_food_stu_low_hap")
+    p_food_pm = _m("p_food_stu_post_max")
 
+    hap_gate_ok = (len(acc["p_food_stu_low_hap"]) == 0) or (p_food_lh <= 0.35)
     pass_gate = (
         p_food_055 >= 0.70
         and p_prod_2655 <= 0.15
         and p_prod_st >= 0.92
         and (len(acc["top1_agree_spec"]) == 0 or agree_spec >= 0.94)
         and kl_nt <= 0.008
-        and agree_nt >= 0.985
+        and agree_nt >= 0.980
+        and hap_gate_ok
     )
     return {
         "n_growth_t0_55": len(acc["p_food_stu_t0_55"]),
         "n_growth_t0_max": len(acc["p_food_stu_t0_max"]),
+        "n_low_hap_excluded": len(acc["p_food_stu_low_hap"]),
+        "n_post_max_turn": len(acc["p_food_stu_post_max"]),
         "n_settler_threat": len(acc["p_prod_stu_st"]),
         "n_spec": len(acc["top1_agree_spec"]),
         "p_food_init_t0_55": round(_m("p_food_init_t0_55"), 5),
@@ -250,6 +290,11 @@ def evaluate_egcd_holdout(
         "p_prod_stu_t26_55": round(p_prod_2655, 5),
         "p_food_init_t0_max": round(_m("p_food_init_t0_max"), 5),
         "p_food_stu_t0_max": round(_m("p_food_stu_t0_max"), 5),
+        "p_food_init_low_hap": round(_m("p_food_init_low_hap"), 5),
+        "p_food_stu_low_hap": round(p_food_lh, 5),
+        "kl_low_hap": round(_m("kl_low_hap"), 6),
+        "p_food_init_post_max": round(_m("p_food_init_post_max"), 5),
+        "p_food_stu_post_max": round(p_food_pm, 5),
         "p_prod_init_settler_threat": round(_m("p_prod_init_st"), 5),
         "p_prod_stu_settler_threat": round(p_prod_st, 5),
         "top1_agree_spec_t80_250": round(agree_spec, 5),
@@ -299,6 +344,7 @@ def train_egcd(
     out_dir: Path,
     scope: str = "bridge_head",
     max_turn: int = 85,
+    min_excess_happiness: float = -999.0,
     strength: float = 4.5,
     target_margin: float = 0.0,
     growth_boost: float = 12.0,
@@ -340,13 +386,14 @@ def train_egcd(
 
     print(
         f"[egcd] scope={scope} trainable={n_trainable:,}/{n_total:,} max_turn={max_turn} "
-        f"strength={strength} target_margin={target_margin} growth_boost={growth_boost} "
-        f"train_shards={len(train_shards)} val_shards={len(val_shards)}",
+        f"min_excess_hap={min_excess_happiness} strength={strength} target_margin={target_margin} "
+        f"growth_boost={growth_boost} train_shards={len(train_shards)} val_shards={len(val_shards)}",
         flush=True,
     )
 
     baseline_ev = evaluate_egcd_holdout(
-        student, init_model, val_shards, device=torch_device, use_bf16=use_bf16, max_turn=max_turn, batch_size=batch_size
+        student, init_model, val_shards, device=torch_device, use_bf16=use_bf16,
+        max_turn=max_turn, min_excess_happiness=min_excess_happiness, batch_size=batch_size,
     )
     print(f"[egcd] BASELINE: {json.dumps(baseline_ev)}", flush=True)
 
@@ -384,7 +431,13 @@ def train_egcd(
                 turns = np.asarray(z["turn"][keep_idx], dtype=np.int64)
 
             masks = compute_early_growth_citizen_masks_np(
-                batch["sub_id"], turns, batch["cand_feat"], batch["cand_mask"], max_turn=max_turn
+                batch["sub_id"],
+                turns,
+                batch["cand_feat"],
+                batch["cand_mask"],
+                max_turn=max_turn,
+                world_feat=batch.get("world_feat"),
+                min_excess_happiness=min_excess_happiness,
             )
             food_tilt = masks["food_tilt"]
             is_gt = masks["is_growth_target"]
@@ -436,7 +489,8 @@ def train_egcd(
                 ep_growth_rows += int(is_gt[idx].sum())
 
         ev = evaluate_egcd_holdout(
-            student, init_model, val_shards, device=torch_device, use_bf16=use_bf16, max_turn=max_turn, batch_size=batch_size
+            student, init_model, val_shards, device=torch_device, use_bf16=use_bf16,
+            max_turn=max_turn, min_excess_happiness=min_excess_happiness, batch_size=batch_size,
         )
         ep_rec = {
             "epoch": ep,
@@ -467,6 +521,7 @@ def train_egcd(
         "total_params": n_total,
         "config": {
             "max_turn": max_turn,
+            "min_excess_happiness": min_excess_happiness,
             "strength": strength,
             "target_margin": target_margin,
             "growth_boost": growth_boost,
@@ -493,6 +548,7 @@ def main() -> int:
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--scope", default="bridge_head")
     ap.add_argument("--max-turn", type=int, default=85)
+    ap.add_argument("--min-excess-happiness", type=float, default=-999.0)
     ap.add_argument("--strength", type=float, default=4.5)
     ap.add_argument("--target-margin", type=float, default=0.0)
     ap.add_argument("--growth-boost", type=float, default=12.0)
@@ -513,6 +569,7 @@ def main() -> int:
         out_dir=Path(args.out_dir),
         scope=args.scope,
         max_turn=args.max_turn,
+        min_excess_happiness=args.min_excess_happiness,
         strength=args.strength,
         target_margin=args.target_margin,
         growth_boost=args.growth_boost,

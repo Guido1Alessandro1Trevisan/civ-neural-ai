@@ -166,6 +166,51 @@ def compute_risk_gate_np(
     return gate
 
 
+def compute_proactive_deterrence_gate_np(
+    world_feat: np.ndarray,
+    turn: np.ndarray,
+    sub_id: np.ndarray,
+    *,
+    min_turn: int = 20,
+    max_turn: int = 105,
+    min_gpt: float = -2.0,
+) -> np.ndarray:
+    """Strictly Seat-0 own-empire FoW-safe proactive early-mid deterrence gate `[0, 1]`.
+
+    Uses ONLY Seat-0's own empire global features (`CivFullControlUnits.h:266-282`):
+      - `world_feat[:, 0, 2]`  = `log1p(num_cities) / 3.0`
+      - `world_feat[:, 0, 5]`  = `net_gpt / 100.0`
+      - `world_feat[:, 0, 12]` = `log1p(num_combat_units) / 4.0`
+      - `world_feat[:, 0, 15]` = `num_major_wars / 4.0`
+
+    Active ONLY on peaceful (`at_war == 0`), solvent (`gpt >= min_gpt`), under-garrisoned states
+    during the early-mid AI DOW window (`min_turn <= turn <= max_turn`) on `SUB_CITY_PRODUCTION` (1)
+    and `SUB_CITY_PURCHASE` (3) — zero macro tax once `num_combat_units >= target_units` or after `max_turn`.
+    """
+    wf = np.asarray(world_feat, dtype=np.float32)
+    tr = np.asarray(turn, dtype=np.float32)
+    sub = np.asarray(sub_id, dtype=np.int64)
+    if wf.ndim != 3 or wf.shape[2] <= 15:
+        return np.zeros(len(sub), dtype=np.float32)
+
+    num_cities = np.expm1(np.clip(wf[:, 0, 2] * 3.0, 0.0, 10.0))
+    gpt = wf[:, 0, 5] * 100.0
+    num_combat = np.expm1(np.clip(wf[:, 0, 12] * 4.0, 0.0, 10.0))
+    at_war = wf[:, 0, 15] > 0.05
+
+    target_units = np.clip(np.maximum(2.5, 1.0 * num_cities + (tr - 20.0) / 35.0), 2.5, 6.5)
+    deficit = np.clip((target_units - num_combat) / 2.5, 0.0, 1.0)
+    elig = (
+        (tr >= float(min_turn))
+        & (tr <= float(max_turn))
+        & (~at_war)
+        & (gpt >= float(min_gpt))
+        & ((sub == SUB_CITY_PRODUCTION) | (sub == SUB_CITY_PURCHASE))
+    )
+    gate = np.where(elig, deficit, 0.0).astype(np.float32)
+    return gate
+
+
 def configure_cg_ndd_trainable_params(
     student: PureCivFormer,
     scope: str,
@@ -251,6 +296,10 @@ def load_shard_with_critic_risk(
     gate_mode: str = "quantile",
     min_turn: int = 35,
     include_mil_op: bool = True,
+    proactive_weight: float = 0.0,
+    proactive_min_turn: int = 20,
+    proactive_max_turn: int = 105,
+    proactive_min_gpt: float = -2.0,
     critic_batch_size: int = 512,
     use_bf16: bool = True,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
@@ -320,6 +369,16 @@ def load_shard_with_critic_risk(
     raw_gate = compute_risk_gate_np(
         p_risk_row, out["turn"], tau_lo=tau_lo, tau_hi=tau_hi, min_turn=min_turn, gate_mode=gate_mode
     )
+    if float(proactive_weight) > 0.0 and "world_feat" in out:
+        pro_gate = compute_proactive_deterrence_gate_np(
+            out["world_feat"],
+            out["turn"],
+            out["sub_id"],
+            min_turn=proactive_min_turn,
+            max_turn=proactive_max_turn,
+            min_gpt=proactive_min_gpt,
+        )
+        raw_gate = np.maximum(raw_gate, float(proactive_weight) * pro_gate).astype(np.float32)
     eff_gate = np.where(has_def, raw_gate, 0.0).astype(np.float32)
 
     out["p_risk"] = p_risk_row
@@ -372,6 +431,10 @@ def evaluate_cg_ndd_holdout(
         "kl_nontarget": [],
         "top1_agree_peace": [],
         "top1_agree_nontarget": [],
+        "pro_under_init": [],
+        "pro_under_stu": [],
+        "pro_adequate_init": [],
+        "pro_adequate_stu": [],
     }
     target_set = set(TARGET_SUBS if include_mil_op else (SUB_CITY_PRODUCTION, SUB_CITY_PURCHASE))
 
@@ -418,6 +481,11 @@ def evaluate_cg_ndd_holdout(
                 batch["sub_id"], batch["cand_verb"], batch["cand_feat"], batch["cand_mask"], include_mil_op=include_mil_op
             )
             has_def = def_tilt.sum(axis=-1) > 0.0
+            pro_g_all = (
+                compute_proactive_deterrence_gate_np(batch["world_feat"], tr_k, batch["sub_id"])
+                if "world_feat" in batch
+                else np.zeros(len(tr_k), dtype=np.float32)
+            )
             n_rows = int(batch["sub_id"].shape[0])
             for st in range(0, n_rows, batch_size):
                 ed = min(n_rows, st + batch_size)
@@ -454,6 +522,18 @@ def evaluate_cg_ndd_holdout(
                 if np.any(m_p):
                     acc["p_def_init_peace"].extend(p_def_i[m_p].tolist())
                     acc["p_def_stu_peace"].extend(p_def_s[m_p].tolist())
+
+                # Proactive state-conditioned check in peaceful T20..105 (under-garrisoned vs adequate garrison)
+                pg_b = pro_g_all[idx]
+                m_pro_win = has_def[idx] & ((sub_b == SUB_CITY_PRODUCTION) | (sub_b == SUB_CITY_PURCHASE)) & (tr_b >= 20) & (tr_b <= 105) & pce_b
+                m_pro_under = m_pro_win & (pg_b >= 0.40)
+                m_pro_adeq = m_pro_win & (pg_b == 0.0)
+                if np.any(m_pro_under):
+                    acc["pro_under_init"].extend(p_def_i[m_pro_under].tolist())
+                    acc["pro_under_stu"].extend(p_def_s[m_pro_under].tolist())
+                if np.any(m_pro_adeq):
+                    acc["pro_adequate_init"].extend(p_def_i[m_pro_adeq].tolist())
+                    acc["pro_adequate_stu"].extend(p_def_s[m_pro_adeq].tolist())
 
                 for s_code, prefix in ((SUB_CITY_PURCHASE, "sub3"), (SUB_CITY_PRODUCTION, "sub1")):
                     ms_r = hd_b & (sub_b == s_code) & r50_b
@@ -500,10 +580,24 @@ def evaluate_cg_ndd_holdout(
     comb = _block("p_def_init", "p_def_stu")
     sub3 = _block("sub3_init", "sub3_stu")
     sub1 = _block("sub1_init", "sub1_stu")
+    d_under = _mean("pro_under_stu") - _mean("pro_under_init")
+    d_adeq = _mean("pro_adequate_stu") - _mean("pro_adequate_init")
+    pro_block = {
+        "n_under": len(acc["pro_under_init"]),
+        "n_adequate": len(acc["pro_adequate_init"]),
+        "p_def_init_under": round(_mean("pro_under_init"), 5),
+        "p_def_stu_under": round(_mean("pro_under_stu"), 5),
+        "delta_p_def_under": round(d_under, 5),
+        "p_def_init_adequate": round(_mean("pro_adequate_init"), 5),
+        "p_def_stu_adequate": round(_mean("pro_adequate_stu"), 5),
+        "delta_p_def_adequate": round(d_adeq, 5),
+        "proactive_selectivity": round(d_under / max(0.005, abs(d_adeq)), 3),
+    }
     return {
         "combined_buy_prod": comb,
         "sub3_purchase": sub3,
         "sub1_production": sub1,
+        "proactive_deterrence": pro_block,
         "kl_peaceful_all": round(_mean("kl_peace_all"), 6),
         "kl_nontarget_subs": round(_mean("kl_nontarget"), 6),
         "top1_agree_peaceful": round(_mean("top1_agree_peace"), 5),
@@ -534,6 +628,10 @@ def train_cg_ndd(
     active_boost: float = 4.0,
     purchase_boost: float = 2.0,
     include_mil_op: bool = True,
+    proactive_weight: float = 0.0,
+    proactive_min_turn: int = 20,
+    proactive_max_turn: int = 105,
+    proactive_min_gpt: float = -2.0,
     seed: int = 42,
     device_str: str = "auto",
 ) -> Dict[str, Any]:
@@ -569,6 +667,7 @@ def train_cg_ndd(
     print(
         f"[cg-ndd] scope={scope} trainable={n_train:,}/{n_total:,} critic={critic_checkpoint.name} "
         f"tau=[{tau_lo},{tau_hi}] strength={strength} min_turn={min_turn} "
+        f"proactive_weight={proactive_weight} (T{proactive_min_turn}-{proactive_max_turn}, gpt>={proactive_min_gpt}) "
         f"train_shards={len(train_shards)} val_shards={len(val_shards)} openings={split_info}",
         flush=True,
     )
@@ -587,6 +686,10 @@ def train_cg_ndd(
             gate_mode=gate_mode,
             min_turn=min_turn,
             include_mil_op=include_mil_op,
+            proactive_weight=proactive_weight,
+            proactive_min_turn=proactive_min_turn,
+            proactive_max_turn=proactive_max_turn,
+            proactive_min_gpt=proactive_min_gpt,
             use_bf16=use_bf16,
         )
         if b:
@@ -707,6 +810,10 @@ def train_cg_ndd(
         "active_boost": active_boost,
         "purchase_boost": purchase_boost,
         "include_mil_op": include_mil_op,
+        "proactive_weight": proactive_weight,
+        "proactive_min_turn": proactive_min_turn,
+        "proactive_max_turn": proactive_max_turn,
+        "proactive_min_gpt": proactive_min_gpt,
         "split_info": split_info,
         "train_total_rows": total_rows,
         "train_active_gate_rows": total_active,
@@ -742,6 +849,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--active-boost", type=float, default=4.0)
     ap.add_argument("--purchase-boost", type=float, default=2.0)
     ap.add_argument("--no-mil-op", action="store_true")
+    ap.add_argument("--proactive-weight", type=float, default=0.0)
+    ap.add_argument("--proactive-min-turn", type=int, default=20)
+    ap.add_argument("--proactive-max-turn", type=int, default=105)
+    ap.add_argument("--proactive-min-gpt", type=float, default=-2.0)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--device", default="auto")
     args = ap.parse_args(argv)
@@ -768,6 +879,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         active_boost=args.active_boost,
         purchase_boost=args.purchase_boost,
         include_mil_op=not args.no_mil_op,
+        proactive_weight=args.proactive_weight,
+        proactive_min_turn=args.proactive_min_turn,
+        proactive_max_turn=args.proactive_max_turn,
+        proactive_min_gpt=args.proactive_min_gpt,
         seed=args.seed,
         device_str=args.device,
     )

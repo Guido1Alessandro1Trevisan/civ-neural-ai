@@ -96,10 +96,19 @@ ALT_3MAP_PROBES: List[Tuple[int, str, int]] = [
     (991025, "Pangaea", 90),
     (960030, "Pangaea", 80),
 ]
+WAR_T65_PROBES: List[Tuple[int, str, int]] = [
+    (991022, "Pangaea", 65),
+    (960001, "Pangaea", 40),
+    (960003, "Archipelago", 40),
+    (960030, "Pangaea", 90),
+    (960050, "Continents", 95),
+    (991040, "Pangaea", 45),
+]
 PROBE_SETS: Dict[str, List[Tuple[int, str, int]]] = {
     "war_mid": WAR_MID_PROBES,
     "primary": DEFAULT_PROBES,
     "alt_3map": ALT_3MAP_PROBES,
+    "war_t65": WAR_T65_PROBES,
 }
 
 
@@ -663,7 +672,13 @@ def certify_arm(
             e_list: List[Dict[str, Any]] = []
             r_list: List[str] = []
             keep_f = parity_fct1 if idx == len(probes) - 1 else None
-            res = run_probe(td, binary=binary, checkpoint=checkpoint, env_map=env_map, seed=seed, map_name=mp, turn=turn, keep_fct1_out=keep_f)
+            try:
+                res = run_probe(td, binary=binary, checkpoint=checkpoint, env_map=env_map, seed=seed, map_name=mp, turn=turn, keep_fct1_out=keep_f)
+            except Exception as exc:
+                msg = f"probe_exception {seed}@{turn}: {type(exc).__name__}: {exc}"
+                print(f"[fow-cert:{key}] {msg}", flush=True)
+                r_list.append(msg)
+                return p_list, e_list, r_list
             print(f"[fow-cert:{key}] {seed} {mp} T{turn} passed={res['passed']} war={res['active_major_war']} city={res['city']} vis_pos={res['visible_city_positive']} why={res['why']}", flush=True)
             if res["passed"]:
                 p_list.append(res)
@@ -685,7 +700,13 @@ def certify_arm(
                 while idx_r < len(retry_turns):
                     alt_t = retry_turns[idx_r]
                     idx_r += 1
-                    res2 = run_probe(td, binary=binary, checkpoint=checkpoint, env_map=env_map, seed=seed, map_name=mp, turn=alt_t)
+                    try:
+                        res2 = run_probe(td, binary=binary, checkpoint=checkpoint, env_map=env_map, seed=seed, map_name=mp, turn=alt_t)
+                    except Exception as exc:
+                        msg = f"retry_exception {seed}@{alt_t}: {type(exc).__name__}: {exc}"
+                        print(f"[fow-cert:{key}] {msg}", flush=True)
+                        r_list.append(msg)
+                        break
                     print(f"[fow-cert:{key}] retry {seed} {mp} T{alt_t} passed={res2['passed']} war={res2['active_major_war']} city={res2['city']} vis_pos={res2['visible_city_positive']}", flush=True)
                     if res2["passed"]:
                         p_list.append(res2)
@@ -756,10 +777,12 @@ def certify_arm(
                 par = verify_live_fct1_logprob_parity(
                     single_fct1, load_cvfc_binary(str(checkpoint)), temperature=0.0, max_decisions=200
                 )
-        else:
+        elif parity_fct1.is_file():
             par = verify_live_fct1_logprob_parity(
                 parity_fct1, load_cvfc_binary(str(checkpoint)), temperature=0.0, max_decisions=200
             )
+        else:
+            par = {"n_checked": 0, "max_abs_diff": 1.0, "feat_dtype": "missing"}
 
     if len(passing) < 4:
         reasons.append(f"fewer than 4 passing probes ({len(passing)})")
