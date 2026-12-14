@@ -187,18 +187,62 @@ def filter_started_vms_to_stop(
     return out
 
 
+def find_valid_existing_shards(
+    shards_dir: Path,
+    *,
+    n_shards: int,
+    games_per_vm: int,
+    difficulty: str,
+    expect_ensemble: bool = False,
+) -> Dict[int, Path]:
+    """Return `{idx: path}` for already-downloaded shards whose telemetry passes strict validation."""
+    valid: Dict[int, Path] = {}
+    for idx in range(int(n_shards)):
+        npz_path = shards_dir / f"shard_{idx:02d}.npz"
+        meta_path = shards_dir / f"shard_{idx:02d}.json"
+        if not (npz_path.is_file() and meta_path.is_file() and npz_path.stat().st_size > 0):
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            validate_actor_telemetry(meta, int(games_per_vm), difficulty=difficulty, expect_ensemble=expect_ensemble)
+            valid[idx] = npz_path
+        except Exception:
+            continue
+    return valid
+
+
 def collect_shards(args: argparse.Namespace, shards_dir: Path) -> List[Path]:
     fc_eval_fleet.assert_no_stop_on_seat0_dead()
     shards_dir.mkdir(parents=True, exist_ok=True)
     base_ckpt = Path(args.base_checkpoint).resolve()
     n_vms = int(args.n_shards)
+    diff = str(getattr(args, "difficulty", "king") or "king").strip().lower()
+    expect_ens = bool(str(getattr(args, "ensemble_weights", "") or "").strip())
+    out_paths: Dict[int, Path] = {}
+    if bool(getattr(args, "resume_shards", False)):
+        out_paths = find_valid_existing_shards(
+            shards_dir,
+            n_shards=n_vms,
+            games_per_vm=int(args.games_per_vm),
+            difficulty=diff,
+            expect_ensemble=expect_ens,
+        )
+        if out_paths:
+            print(
+                f"[hb-rl] --resume-shards: reusing {len(out_paths)}/{n_vms} verified shards in {shards_dir}",
+                flush=True,
+            )
+    missing_indices = [i for i in range(n_vms) if i not in out_paths]
+    if not missing_indices:
+        return [out_paths[i] for i in range(n_vms)]
+    desired_vms = len(missing_indices)
     run_id = f"hbrl_{args.tag}_{int(time.time())}"
     claim_owner = f"fc_highbatch_rl:{args.tag}:{os.getpid()}"
     claims_dir = fc_eval_fleet.DEFAULT_CLAIMS_DIR
 
     primary_vms, fallback_vms, claim_owner = fc_eval_fleet.select_and_claim_vms(
         fleet=list(fc_eval_fleet.DEFAULT_FLEET),
-        vms=n_vms,
+        vms=desired_vms,
         fleet_offset=int(args.fleet_offset),
         use_claims=True,
         claims_dir=claims_dir,
@@ -210,7 +254,6 @@ def collect_shards(args: argparse.Namespace, shards_dir: Path) -> List[Path]:
     claimed_vms = list(primary_vms)
     started_vms = list(primary_vms)
     ready_vms: List[Dict[str, Any]] = []
-    out_paths: Dict[int, Path] = {}
     run_succeeded = False
     eff_keep_warm_sec = max(0.0, min(float(getattr(args, "keep_warm_sec", 0.0) or 0.0), fc_eval_fleet.MAX_KEEP_WARM_SEC))
     try:
@@ -220,7 +263,7 @@ def collect_shards(args: argparse.Namespace, shards_dir: Path) -> List[Path]:
             ):
                 ready_vms = fc_eval_fleet._boot_fleet_with_backfill(
                     primary_vms,
-                    desired_vms=n_vms,
+                    desired_vms=desired_vms,
                     fallback_vms=fallback_vms,
                     binary=args.binary,
                     checkpoint=base_ckpt,
@@ -237,7 +280,10 @@ def collect_shards(args: argparse.Namespace, shards_dir: Path) -> List[Path]:
                 )
                 if not ready_vms:
                     raise RuntimeError("No Spot CPU VMs booted for high-batch RL collection")
-                queue = list(range(n_vms))
+                queue = list(missing_indices)
+                shard_attempts: Dict[int, int] = {i: 0 for i in missing_indices}
+                shard_errors: List[str] = []
+                max_shard_retries = max(0, int(getattr(args, "max_shard_retries", 2)))
                 qlock = __import__("threading").Lock()
 
                 def _w(vm: Dict[str, Any]) -> None:
@@ -246,7 +292,21 @@ def collect_shards(args: argparse.Namespace, shards_dir: Path) -> List[Path]:
                             if not queue:
                                 return
                             idx = queue.pop(0)
-                        p = _collect_shard_on_vm(vm, vm_idx=idx, args=args, shards_dir=shards_dir)
+                            shard_attempts[idx] = shard_attempts.get(idx, 0) + 1
+                            attempt = shard_attempts[idx]
+                        try:
+                            p = _collect_shard_on_vm(vm, vm_idx=idx, args=args, shards_dir=shards_dir)
+                        except Exception as exc:
+                            with qlock:
+                                shard_errors.append(f"shard {idx:02d} on {vm['name']} (attempt {attempt}): {exc}")
+                                if attempt <= max_shard_retries:
+                                    print(
+                                        f"[hb-rl] WARN shard {idx:02d} failed on {vm['name']} "
+                                        f"(attempt {attempt}/{max_shard_retries + 1}); re-queuing onto healthy VMs: {exc}",
+                                        flush=True,
+                                    )
+                                    queue.append(idx)
+                            return
                         with qlock:
                             out_paths[idx] = p
 
@@ -254,6 +314,12 @@ def collect_shards(args: argparse.Namespace, shards_dir: Path) -> List[Path]:
                     for fut in concurrent.futures.as_completed([ex.submit(_w, vm) for vm in ready_vms]):
                         fut.result()
                 run_succeeded = len(out_paths) == n_vms
+                if not run_succeeded:
+                    still_missing = [i for i in range(n_vms) if i not in out_paths]
+                    raise RuntimeError(
+                        f"Incomplete shard collection ({len(out_paths)}/{n_vms}; missing={still_missing}); "
+                        f"errors={shard_errors[-3:]}"
+                    )
     finally:
         try:
             if ready_vms:
@@ -625,6 +691,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     help="Ensemble combination mode when --ensemble-weights is set (default: prob)")
     ap.add_argument("--keep-warm-sec", type=float, default=0.0,
                     help="Keep healthy Spot CPU VMs warm for back-to-back handoff after successful collection")
+    ap.add_argument("--resume-shards", action="store_true",
+                    help="Reuse already-downloaded valid shard_XX.{npz,json} files in out-dir/shards and collect only missing shards")
+    ap.add_argument("--max-shard-retries", type=int, default=2,
+                    help="Max automatic work-stealing retries onto healthy Spot CPU VMs when a shard VM is preempted")
     ap.add_argument("--collect-only", action="store_true")
     args = ap.parse_args(argv)
 
