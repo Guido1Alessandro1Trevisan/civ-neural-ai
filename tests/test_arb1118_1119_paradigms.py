@@ -91,3 +91,13 @@ def test_arb1118_bug268_variant_mask_and_protected_seeds():
     seeds = {j["seed"] for j in jobs}
     assert len(seeds) == 48
     assert not any(900001 <= s <= 900036 or 970001 <= s <= 970072 for s in seeds)
+
+
+def test_arb1118_bug286_resume_missing_and_retry_contract():
+    """Bug #286 regression: single-VM Spot preemption must not lose completed vm_shards or skip retry."""
+    src = (ROOT / "runs/arb1118_turning_point_cf_search_v2/run_cf_search.py").read_text(encoding="utf-8")
+    assert "--resume-missing" in src
+    assert "for retry_round in range(1, 4):" in src
+    assert "results_by_op" in src
+    assert "seen_meta_keys" in src
+    assert "Incomplete aggregation" in src
