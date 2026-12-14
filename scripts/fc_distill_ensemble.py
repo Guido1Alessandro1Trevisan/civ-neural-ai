@@ -211,12 +211,14 @@ def configure_student_trainable_params(
     student: PureCivFormer,
     scope: str,
 ) -> Tuple[List[nn.Parameter], List[nn.Parameter], int, int]:
-    """Freeze/unfreeze student parameters according to `scope` ('bridge_head' or 'full_trunk').
+    """Freeze/unfreeze student parameters according to `scope` ('bridge_head', 'bridge_head_u1', or 'full_trunk').
 
     Returns `(bridge_params, trunk_params, n_trainable, n_total)`.
     """
     bridge_set = set(es_opt.ES_BRIDGE_NAMES)
     inf_names = {n for n, _ in student.iter_inference_tensors()}
+    n_world_blocks = len(getattr(student, "world_blocks", []))
+    u1_prefixes = (f"world_blocks.{max(0, n_world_blocks - 1)}.", "world_norm.")
     bridge_params: List[nn.Parameter] = []
     trunk_params: List[nn.Parameter] = []
     n_train = 0
@@ -233,6 +235,17 @@ def configure_student_trainable_params(
                 n_train += int(p.numel())
             else:
                 p.requires_grad_(False)
+        elif scope == "bridge_head_u1":
+            if name in bridge_set:
+                p.requires_grad_(True)
+                bridge_params.append(p)
+                n_train += int(p.numel())
+            elif name.startswith(u1_prefixes):
+                p.requires_grad_(True)
+                trunk_params.append(p)
+                n_train += int(p.numel())
+            else:
+                p.requires_grad_(False)
         elif scope == "full_trunk":
             p.requires_grad_(True)
             n_train += int(p.numel())
@@ -241,7 +254,7 @@ def configure_student_trainable_params(
             else:
                 trunk_params.append(p)
         else:
-            raise ValueError(f"Unknown distill scope: {scope!r} (expected 'bridge_head' or 'full_trunk')")
+            raise ValueError(f"Unknown distill scope: {scope!r} (expected 'bridge_head', 'bridge_head_u1', or 'full_trunk')")
     return bridge_params, trunk_params, n_train, n_total
 
 

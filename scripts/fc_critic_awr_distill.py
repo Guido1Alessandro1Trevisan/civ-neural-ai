@@ -91,8 +91,10 @@ def compute_episode_critic_advantages(
     win_prob: np.ndarray,
     cap_risk_prob: np.ndarray,
     *,
+    cap_risk_50t_prob: Optional[np.ndarray] = None,
     horizon_turns: int = 15,
     risk_lambda: float = 0.75,
+    cap50_lambda: float = 0.0,
     terminal_alpha: float = 0.35,
     awr_beta: float = 1.5,
     awr_w_max: float = 4.0,
@@ -120,6 +122,8 @@ def compute_episode_critic_advantages(
     yo_true = (np.asarray(official_outcome, dtype=np.int8) > 0).astype(np.float64)
     vp = np.asarray(win_prob, dtype=np.float64)
     rp = np.asarray(cap_risk_prob, dtype=np.float64)
+    r50p = np.asarray(cap_risk_50t_prob, dtype=np.float64) if cap_risk_50t_prob is not None else None
+    use_c50 = (r50p is not None) and (float(cap50_lambda) != 0.0)
     n = int(ep.shape[0])
     if n == 0:
         return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32), {"n_snapshots": 0}
@@ -164,6 +168,7 @@ def compute_episode_critic_advantages(
         t_sorted = t_ep[t_ord]
         v_ep = vp[idx]
         r_ep = rp[idx]
+        r50_ep = r50p[idx] if use_c50 and r50p is not None else None
         e_id = int(ep[idx[0]])
         y_win = ep_to_win[e_id]
         y_res = y_win - ss_mean_win[ep_to_ss[e_id]]
@@ -174,16 +179,24 @@ def compute_episode_critic_advantages(
             if j < m:
                 dv = v_ep[j] - v_ep[i]
                 dr = r_ep[j] - r_ep[i]
-                critic_only_adv[idx[i]] = dv - float(risk_lambda) * dr
+                dr50 = (r50_ep[j] - r50_ep[i]) if r50_ep is not None else 0.0
+                critic_only_adv[idx[i]] = dv - float(risk_lambda) * dr - float(cap50_lambda) * dr50
             elif use_terminal_bootstrap:
                 dv = y_win - v_ep[i]
                 dr = (1.0 - y_win) - r_ep[i]
+                dr50 = ((1.0 - y_win) - r50_ep[i]) if r50_ep is not None else 0.0
                 critic_only_adv[idx[i]] = 0.0
             else:
                 dv = 0.0
                 dr = 0.0
+                dr50 = 0.0
                 critic_only_adv[idx[i]] = 0.0
-            raw_adv[idx[i]] = dv - float(risk_lambda) * dr + (float(terminal_alpha) * y_res if terminal_alpha != 0.0 else 0.0)
+            raw_adv[idx[i]] = (
+                dv
+                - float(risk_lambda) * dr
+                - float(cap50_lambda) * dr50
+                + (float(terminal_alpha) * y_res if terminal_alpha != 0.0 else 0.0)
+            )
 
     mean_a = float(np.mean(raw_adv))
     raw_std = float(np.std(raw_adv))
@@ -240,6 +253,7 @@ def load_shard_with_critic_weights(
     seed: int = 42,
     horizon_turns: int = 15,
     risk_lambda: float = 0.75,
+    cap50_lambda: float = 0.0,
     terminal_alpha: float = 0.35,
     awr_beta: float = 1.5,
     awr_w_max: float = 4.0,
@@ -253,9 +267,20 @@ def load_shard_with_critic_weights(
     """Score `(episode_id, turn)` snapshots in a shard with the frozen critic, compute k-turn AWR
     weights, and return non-singleton training rows aligned with `awr_weight` and `raw_adv`."""
     snaps = vc.extract_turn_snapshots_from_shards([shard_path], min_turn=0, max_turn=400)
-    win_logits, cap_logits = vc._predict_all(
-        critic, snaps, device=device, batch_size=critic_batch_size, use_bf16=use_bf16
-    )
+    if float(cap50_lambda) != 0.0:
+        win_logits, cap_logits, cap50_logits = vc._predict_all(
+            critic, snaps, device=device, batch_size=critic_batch_size, use_bf16=use_bf16, return_cap50=True
+        )
+        cap50_prob = (
+            1.0 / (1.0 + np.exp(-np.clip(cap50_logits, -30.0, 30.0)))
+            if cap50_logits is not None
+            else None
+        )
+    else:
+        win_logits, cap_logits = vc._predict_all(
+            critic, snaps, device=device, batch_size=critic_batch_size, use_bf16=use_bf16
+        )
+        cap50_prob = None
     win_prob = 1.0 / (1.0 + np.exp(-np.clip(win_logits, -30.0, 30.0)))
     cap_prob = 1.0 / (1.0 + np.exp(-np.clip(cap_logits, -30.0, 30.0)))
     raw_adv_snap, w_awr_snap, adv_stats = compute_episode_critic_advantages(
@@ -265,8 +290,10 @@ def load_shard_with_critic_weights(
         snaps["official_outcome"],
         win_prob,
         cap_prob,
+        cap_risk_50t_prob=cap50_prob,
         horizon_turns=horizon_turns,
         risk_lambda=risk_lambda,
+        cap50_lambda=cap50_lambda,
         terminal_alpha=terminal_alpha,
         awr_beta=awr_beta,
         awr_w_max=awr_w_max,
@@ -496,6 +523,7 @@ def train_critic_awr_distill(
     sub_weight_power: float = 0.5,
     horizon_turns: int = 15,
     risk_lambda: float = 0.75,
+    cap50_lambda: float = 0.0,
     terminal_alpha: float = 0.35,
     awr_coef: float = 0.35,
     awr_beta: float = 1.5,
@@ -546,7 +574,7 @@ def train_critic_awr_distill(
     print(
         f"[critic-awr] scope={scope} adv_mode={adv_mode} kl_anchor={kl_anchor} kl_coef={kl_coef} "
         f"trainable={n_train:,}/{n_total:,} critic={critic_checkpoint.name} "
-        f"awr_coef={awr_coef} clip_eps={clip_eps} h={horizon_turns} risk_lam={risk_lambda} term_a={terminal_alpha} "
+        f"awr_coef={awr_coef} clip_eps={clip_eps} h={horizon_turns} risk_lam={risk_lambda} cap50_lam={cap50_lambda} term_a={terminal_alpha} "
         f"train_shards={len(train_shards)} val_shards={len(val_shards)} openings={split_info}",
         flush=True,
     )
@@ -563,6 +591,7 @@ def train_critic_awr_distill(
             seed=int(seed) + s_i,
             horizon_turns=horizon_turns,
             risk_lambda=risk_lambda,
+            cap50_lambda=cap50_lambda,
             terminal_alpha=terminal_alpha,
             awr_beta=awr_beta,
             awr_w_max=awr_w_max,
@@ -745,7 +774,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--critic-base-checkpoint", required=True)
     ap.add_argument("--shards-dir", required=True)
     ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--scope", default="bridge_head", choices=("bridge_head", "full_trunk"))
+    ap.add_argument("--scope", default="bridge_head", choices=("bridge_head", "bridge_head_u1", "full_trunk"))
     ap.add_argument("--holdout-shards", type=int, default=3)
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--batch-size", type=int, default=512)
@@ -757,6 +786,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--sub-weight-power", type=float, default=0.5)
     ap.add_argument("--horizon-turns", type=int, default=15)
     ap.add_argument("--risk-lambda", type=float, default=0.75)
+    ap.add_argument("--cap50-lambda", type=float, default=0.0)
     ap.add_argument("--terminal-alpha", type=float, default=0.35)
     ap.add_argument("--awr-coef", type=float, default=0.35)
     ap.add_argument("--awr-beta", type=float, default=1.5)
@@ -792,6 +822,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         sub_weight_power=float(args.sub_weight_power),
         horizon_turns=int(args.horizon_turns),
         risk_lambda=float(args.risk_lambda),
+        cap50_lambda=float(args.cap50_lambda),
         terminal_alpha=float(args.terminal_alpha),
         awr_coef=float(args.awr_coef),
         awr_beta=float(args.awr_beta),
