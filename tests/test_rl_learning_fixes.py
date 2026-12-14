@@ -4275,13 +4275,13 @@ def test_bug230_a100_40gb_bptt_large_minibatch_vram_guard() -> None:
     cfg_default = bnw_rl.resolve_vram_checkpoint_config(39.49, bptt_len=8, minibatch_size=1024)
     assert cfg_default["checkpoint_world"] is False and cfg_default["max_score_rows"] == {}
 
-    # Large mb=3072 on 40 GB A100 with bptt_len=8 enables L>=128 checkpointing & bucket scaling
+    # Large mb=3072 on 40 GB A100 with bptt_len=8 enables L>=96 checkpointing & all-bucket score chunking (Bugs #230, #293)
     scales_a100_lg = bnw_rl.resolve_bptt_bucket_target_scales(39.49, bptt_len=8, minibatch_size=3072)
     assert scales_a100_lg == {128: 0.75, 192: 0.50}
     cfg_a100_lg = bnw_rl.resolve_vram_checkpoint_config(39.49, bptt_len=8, minibatch_size=3072)
     assert cfg_a100_lg["checkpoint_world"] is True
-    assert cfg_a100_lg["checkpoint_world_min_l"] == 128
-    assert cfg_a100_lg["max_score_rows"] == {128: 1024, 192: 512}
+    assert cfg_a100_lg["checkpoint_world_min_l"] == 96
+    assert cfg_a100_lg["max_score_rows"] == {64: 1536, 96: 1024, 128: 768, 192: 384}
 
     # bptt_len=1 or 80 GB A100 stays untouched
     assert bnw_rl.resolve_bptt_bucket_target_scales(39.49, bptt_len=1, minibatch_size=3072) is None

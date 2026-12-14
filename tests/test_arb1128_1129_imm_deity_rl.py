@@ -99,6 +99,40 @@ def test_arb1129_fail_closed_gate_and_zero_win_deity_perm_gap(tmp_path: Path) ->
     ok, _ = m1129.check_arb1128_gate(bad_sum)
     assert ok is False
 
+    # 2b) Transparent near-miss override accepts ONLY when all Cap20/Cap50 + arb1100-beating bars pass
+    fake_pt = tmp_path / "critic_real.pt"
+    fake_pt.write_bytes(b"ok")
+    nm_sum = tmp_path / "nm_summary.json"
+    nm_sum.write_text(
+        json.dumps(
+            {
+                "critic_real_pt": str(fake_pt),
+                "imm_deity_critic_gate": {
+                    "passed": False,
+                    "imm_n_mixed_val_openings": 10,
+                    "all_cap50_auroc_real": 0.8412,
+                    "all_cap50_delta": 0.3118,
+                    "all_cap20_auroc_real": 0.9103,
+                    "deity_cap50_auroc_real": 0.8071,
+                    "deity_cap50_delta": 0.2787,
+                    "imm_within_acc_t100_199_real": 0.70,
+                    "imm_within_acc_t100_199_delta": 0.0667,
+                    "vs_arb1100_emp_heavy": {
+                        "deity_cap50_lift": 0.0615,
+                        "imm_pooled_auroc_lift": 0.0562,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok_nm, reason_nm = m1129.check_arb1128_gate(nm_sum)
+    assert ok_nm is True and reason_nm == "ok_near_miss_deity_auroc_breakthrough"
+
+    # Bug #294 regression: arb1120 compute_delta_cosine_and_norms must skip unpersisted training_heads.*
+    src1120 = (ROOT / "runs/arb1120_fulltrunk_bptt8_cispo_winonly_2xa100/launch_2xa100.py").read_text(encoding="utf-8")
+    assert 'k.startswith("training_heads.")' in src1120
+
     # 3) Bug-#285 holdout_causal_t60_260 + 0-win Dev-Deity shard (raw_adv_win_mean=None) safety
     fv_r = {
         "mean_kl_vs_init": 0.015,

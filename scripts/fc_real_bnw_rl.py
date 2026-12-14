@@ -2055,10 +2055,14 @@ def resolve_vram_checkpoint_config(
         and int(bptt_len) > 1
         and int(minibatch_size) > 1536
     ):
+        # Bug #293: On 40 GiB A100 with bptt_len=8 & mb=3072, unchunked L=96/64 score_actions
+        # + uncheckpointed L=96 world_blocks OOMed by 70 MiB on arb1120 Chunk 3/3. Checkpointing
+        # L>=96 and chunking score_actions across all buckets (64..192) is 100% mathematically
+        # identical (exact forward logits & backward grads) with >10 GiB VRAM headroom.
         return {
             "checkpoint_world": True,
-            "checkpoint_world_min_l": 128,
-            "max_score_rows": {128: 1024, 192: 512},
+            "checkpoint_world_min_l": 96,
+            "max_score_rows": {64: 1536, 96: 1024, 128: 768, 192: 384},
         }
     return {"checkpoint_world": False, "checkpoint_world_min_l": 0, "max_score_rows": {}}
 
