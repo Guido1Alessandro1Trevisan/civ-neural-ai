@@ -129,3 +129,21 @@ def test_zero_collision_gate_enforces_all_guards():
     g2 = scf.check_zero_collision_gate(bad_eg, mode="early_growth")
     assert g2["passed"] is False
     assert any("settler_threat_prod_retention" in r for r in g2["reasons"])
+
+
+def test_margin_hinge_loss_zero_grad_above_cap():
+    import torch
+
+    # Row 0: target=1 has margin 5.0 - 2.0 = 3.0 >= 2.2 -> exact 0 loss & 0 grad
+    # Row 1: target=0 has margin 1.0 - 2.0 = -1.0 < 2.2 -> loss = 3.2, positive grad
+    logits = torch.tensor([[2.0, 5.0, -9.0], [1.0, 2.0, 9.0]], dtype=torch.float32, requires_grad=True)
+    mask = torch.tensor([[True, True, False], [True, True, False]], dtype=torch.bool)
+    tgt = torch.tensor([1, 0], dtype=torch.long)
+    loss = scf.compute_margin_hinge_loss(logits, mask, tgt, margin_cap=2.2)
+    assert abs(float(loss.item()) - 1.6) < 1e-5
+    loss.backward()
+    assert torch.allclose(logits.grad[0], torch.zeros(3))
+    assert float(logits.grad[1, 0]) < 0.0
+    assert float(logits.grad[1, 1]) > 0.0
+    assert float(logits.grad[1, 2]) == 0.0
+

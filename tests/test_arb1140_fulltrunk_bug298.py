@@ -80,3 +80,15 @@ def test_arb1139_and_arb1140_cli_flags_match_fc_critic_awr_distill():
         assert "--adv-mode contrastive_ppo" in txt
         assert "--no-terminal-bootstrap" in txt
 
+
+def test_bug301_arb1140_compute_delta_cosine_uses_es_bridge_names():
+    """Prevent Bug #301 (AttributeError: fc_es_policy_opt has no ES_BRIDGE_HEAD_NAMES)."""
+    mod = _load_mod()
+    assert hasattr(mod.es_opt, "ES_BRIDGE_NAMES")
+    assert not hasattr(mod.es_opt, "ES_BRIDGE_HEAD_NAMES")
+    if mod.INIT_CKPT.is_file():
+        res = mod.compute_delta_cosine_and_trunk_norms(mod.INIT_CKPT, mod.INIT_CKPT, mod.INIT_CKPT)
+        assert res["l2_a"] == 0.0
+        assert res["l2_trunk_a"] == 0.0
+
+

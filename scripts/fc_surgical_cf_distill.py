@@ -234,6 +234,24 @@ def _concat_dicts(parts: List[Dict[str, np.ndarray]]) -> Dict[str, np.ndarray]:
     return {k: np.concatenate([p[k] for p in parts], axis=0) for k in keys}
 
 
+def compute_margin_hinge_loss(
+    logits: torch.Tensor,
+    cand_mask: torch.Tensor,
+    target_idx: torch.Tensor,
+    margin_cap: float,
+) -> torch.Tensor:
+    """Margin-capped hinge loss: exact zero loss/grad once z_target - max_{j!=target} z_j >= margin_cap."""
+    masked = logits.float().masked_fill(~cand_mask, -1e9)
+    z_tgt = masked.gather(-1, target_idx.unsqueeze(-1)).squeeze(-1)
+    other_mask = cand_mask.clone()
+    other_mask.scatter_(-1, target_idx.unsqueeze(-1), False)
+    has_other = other_mask.any(dim=-1)
+    z_other = logits.float().masked_fill(~other_mask, -1e9).max(dim=-1).values
+    margin = z_tgt - z_other
+    per_row = F.relu(float(margin_cap) - margin) * has_other.float()
+    return per_row.mean()
+
+
 def load_surgical_and_anchor_pools(
     shard_paths: Sequence[Path],
     *,
@@ -242,6 +260,7 @@ def load_surgical_and_anchor_pools(
     max_target_rows_total: int = 80000,
     min_rel_prod: float = 0.65,
     include_apollo: bool = True,
+    boundary_anchor_frac: float = 0.35,
     seed: int = 42,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
     """Extract ALL surgical target rows + boundary-enriched non-target anchor rows across shards."""
@@ -281,7 +300,7 @@ def load_surgical_and_anchor_pools(
                     b_mask |= (sub_a == SUB_CITY_CITIZENS)
                 b_rows = a_all[b_mask]
                 o_rows = a_all[~b_mask]
-                b_cap = min(len(b_rows), int(0.35 * max_anchor_rows_per_shard))
+                b_cap = min(len(b_rows), int(float(boundary_anchor_frac) * max_anchor_rows_per_shard))
                 o_cap = min(len(o_rows), max_anchor_rows_per_shard - b_cap)
                 chosen_a: List[np.ndarray] = []
                 if b_cap > 0:
@@ -469,6 +488,8 @@ def train_surgical_cf_distill(
     weight_decay: float = 1e-4,
     kl_coef: float = 2.5,
     target_ce_coef: float = 1.0,
+    target_margin_cap: float = 0.0,
+    boundary_anchor_frac: float = 0.35,
     label_smoothing: float = 0.02,
     min_rel_prod: float = 0.65,
     include_apollo: bool = True,
@@ -509,6 +530,7 @@ def train_surgical_cf_distill(
         max_anchor_rows_per_shard=max_anchor_rows_per_shard,
         min_rel_prod=min_rel_prod,
         include_apollo=include_apollo,
+        boundary_anchor_frac=boundary_anchor_frac,
         seed=seed,
     )
     va_targets, va_anchors = load_surgical_and_anchor_pools(
@@ -517,6 +539,7 @@ def train_surgical_cf_distill(
         max_anchor_rows_per_shard=min(4000, max_anchor_rows_per_shard),
         min_rel_prod=min_rel_prod,
         include_apollo=include_apollo,
+        boundary_anchor_frac=boundary_anchor_frac,
         seed=seed + 1000,
     )
 
@@ -558,18 +581,21 @@ def train_surgical_cf_distill(
         t_idx = rng.integers(0, n_tr_t, size=min(int(target_batch_size), n_tr_t))
         a_idx = rng.integers(0, n_tr_a, size=min(int(anchor_batch_size), n_tr_a))
 
-        # Surgical CE on target rows (label-smoothed over valid candidates ONLY)
+        # Surgical target loss: either margin-capped hinge (exact 0 grad once margin >= cap) or label-smoothed CE
         s_t_logits, cm_t = de._forward_logits_batch(student, tr_targets, t_idx, device=device, use_bf16=use_bf16)
-        s_t_masked = s_t_logits.float().masked_fill(~cm_t, -1e9)
-        logp_t = F.log_softmax(s_t_masked, dim=-1)
         tgt_y = torch.from_numpy(tr_targets["surgical_target_idx"][t_idx]).to(device=device, dtype=torch.long)
-        nll_hard = -logp_t.gather(-1, tgt_y.unsqueeze(-1)).squeeze(-1)
-        if label_smoothing > 0.0:
-            n_valid = cm_t.float().sum(dim=-1).clamp(min=1.0)
-            smooth_nll = -(logp_t.masked_fill(~cm_t, 0.0).sum(dim=-1) / n_valid)
-            ce_loss = ((1.0 - float(label_smoothing)) * nll_hard + float(label_smoothing) * smooth_nll).mean()
+        if float(target_margin_cap) > 0.0:
+            ce_loss = compute_margin_hinge_loss(s_t_logits, cm_t, tgt_y, float(target_margin_cap))
         else:
-            ce_loss = nll_hard.mean()
+            s_t_masked = s_t_logits.float().masked_fill(~cm_t, -1e9)
+            logp_t = F.log_softmax(s_t_masked, dim=-1)
+            nll_hard = -logp_t.gather(-1, tgt_y.unsqueeze(-1)).squeeze(-1)
+            if label_smoothing > 0.0:
+                n_valid = cm_t.float().sum(dim=-1).clamp(min=1.0)
+                smooth_nll = -(logp_t.masked_fill(~cm_t, 0.0).sum(dim=-1) / n_valid)
+                ce_loss = ((1.0 - float(label_smoothing)) * nll_hard + float(label_smoothing) * smooth_nll).mean()
+            else:
+                ce_loss = nll_hard.mean()
 
         # Tight Forward KL on anchor rows
         with torch.no_grad():
@@ -641,6 +667,8 @@ def train_surgical_cf_distill(
             "trunk_lr": float(trunk_lr),
             "kl_coef": float(kl_coef),
             "target_ce_coef": float(target_ce_coef),
+            "target_margin_cap": float(target_margin_cap),
+            "boundary_anchor_frac": float(boundary_anchor_frac),
             "label_smoothing": float(label_smoothing),
             "min_rel_prod": float(min_rel_prod),
             "include_apollo": bool(include_apollo),
@@ -672,6 +700,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--weight-decay", type=float, default=1e-4)
     ap.add_argument("--kl-coef", type=float, default=2.5)
     ap.add_argument("--target-ce-coef", type=float, default=1.0)
+    ap.add_argument("--target-margin-cap", type=float, default=0.0)
+    ap.add_argument("--boundary-anchor-frac", type=float, default=0.35)
     ap.add_argument("--label-smoothing", type=float, default=0.02)
     ap.add_argument("--min-rel-prod", type=float, default=0.65)
     ap.add_argument("--no-apollo", action="store_true")
@@ -695,6 +725,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         weight_decay=args.weight_decay,
         kl_coef=args.kl_coef,
         target_ce_coef=args.target_ce_coef,
+        target_margin_cap=args.target_margin_cap,
+        boundary_anchor_frac=args.boundary_anchor_frac,
         label_smoothing=args.label_smoothing,
         min_rel_prod=args.min_rel_prod,
         include_apollo=not args.no_apollo,
