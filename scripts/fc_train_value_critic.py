@@ -202,13 +202,20 @@ def permute_episode_outcomes_within_group(
     data: Mapping[str, np.ndarray],
     *,
     seed: int = 20261213,
-) -> Tuple[Dict[str, np.ndarray], Dict[str, float]]:
-    """Permute episode-level `(official_outcome, cap_risk_20t_label, cap_risk_20t_valid)` within `(source_seed, diff_id)`.
+    scope: str = "within_difficulty",
+) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
+    """Permute episode-level `(official_outcome, cap_risk_20t_label, cap_risk_20t_valid)`.
 
-    Allows fixed points (uniform random permutation per opening) to avoid forced-derangement
-    `-1/(K-1)` anti-correlation. Preserves marginal win rate per opening identically and keeps
-    `cap_risk_20t_valid` aligned with `cap_risk_20t_label` so `-1.0` sentinels never leak onto valid rows.
+    Bug #258 fix: defaults to `scope="within_difficulty"` (cross-opening permutation within each
+    `diff_id`) so non-mixed openings (all-win or all-loss across replicas, 55.3% of the 54-shard
+    corpus) do NOT retain 100% unchanged real win/cap-risk labels (`+0.458` real-win correlation
+    and `0.9025` `cap_risk_20t` AUROC leak observed under `within_opening`). Preserves exact
+    episode-level marginal win rate per difficulty (or per opening if `scope="within_opening"`),
+    allows fixed points to avoid forced-derangement `-1/(K-1)` anti-correlation, and keeps
+    `cap_risk_20t_valid` aligned with `cap_risk_20t_label` so `-1.0` sentinels never leak.
     """
+    if scope not in ("within_difficulty", "within_opening"):
+        raise ValueError(f"Unsupported perm scope={scope!r}; expected 'within_difficulty' or 'within_opening'")
     rng = np.random.default_rng(int(seed))
     ep_ids = np.asarray(data["episode_id"], dtype=np.int64)
     groups = _opening_ids(data)
@@ -229,8 +236,17 @@ def permute_episode_outcomes_within_group(
         ep_to_win[u] = int(outcomes[rows[0]] > 0)
 
     gd_to_eps: Dict[Tuple[int, int], List[int]] = {}
+    perm_buckets: Dict[Any, List[int]] = {}
     for u, gd in ep_to_gd.items():
         gd_to_eps.setdefault(gd, []).append(u)
+        bkey: Any = gd[1] if scope == "within_difficulty" else gd
+        perm_buckets.setdefault(bkey, []).append(u)
+
+    mixed_groups = 0
+    for gd in sorted(gd_to_eps.keys()):
+        wins = [ep_to_win[e] for e in gd_to_eps[gd]]
+        if len(set(wins)) > 1:
+            mixed_groups += 1
 
     new_outcomes = outcomes.copy()
     orig_cap_label = np.asarray(data["cap_risk_20t_label"], dtype=np.float32)
@@ -239,22 +255,20 @@ def permute_episode_outcomes_within_group(
     new_cap_valid = orig_cap_valid.copy()
     real_ep_w: List[float] = []
     perm_ep_w: List[float] = []
-    mixed_groups = 0
-    for gd in sorted(gd_to_eps.keys()):
-        eps = sorted(gd_to_eps[gd])
-        wins = [ep_to_win[e] for e in eps]
-        if len(set(wins)) > 1:
-            mixed_groups += 1
+    for bkey in sorted(perm_buckets.keys()):
+        eps = sorted(perm_buckets[bkey])
         perm_idx = rng.permutation(len(eps))
+        bucket_rows_list: List[np.ndarray] = []
         for dst_i, src_i in enumerate(perm_idx.tolist()):
             dst_ep = eps[dst_i]
             src_ep = eps[src_i]
             src_w = ep_to_win[src_ep]
-            new_outcomes[ep_to_rows[dst_ep]] = 1 if src_w > 0 else 0
-            # Swap cap_risk_20t_label AND cap_risk_20t_valid together so -1.0 sentinels never corrupt BCE!
-            if src_ep != dst_ep:
+            dst_rows = ep_to_rows[dst_ep]
+            bucket_rows_list.append(dst_rows)
+            new_outcomes[dst_rows] = 1 if src_w > 0 else 0
+            # Under legacy within_opening scope, swap episode cap_risk_20t traces aligned with valid flags.
+            if scope == "within_opening" and src_ep != dst_ep:
                 src_rows = ep_to_rows[src_ep]
-                dst_rows = ep_to_rows[dst_ep]
                 src_cap = orig_cap_label[src_rows]
                 src_val = orig_cap_valid[src_rows]
                 map_i = np.clip(np.linspace(0, len(src_cap) - 1, len(dst_rows)).round().astype(np.int64), 0, len(src_cap) - 1)
@@ -262,19 +276,36 @@ def permute_episode_outcomes_within_group(
                 new_cap_valid[dst_rows] = src_val[map_i]
             real_ep_w.append(float(ep_to_win[dst_ep]))
             perm_ep_w.append(float(src_w))
+        if scope == "within_difficulty" and bucket_rows_list:
+            # Break terminal-turn linspace tail-alignment leak (+0.325 corr across losing episodes):
+            # permute cap_risk_20t_label across all valid rows in the difficulty bucket while preserving
+            # exact per-difficulty positive rate and keeping invalid (-1.0) rows untouched.
+            b_rows = np.concatenate(bucket_rows_list)
+            v_rows = b_rows[orig_cap_valid[b_rows]]
+            if v_rows.size > 1:
+                new_cap_label[v_rows] = orig_cap_label[v_rows[rng.permutation(v_rows.size)]]
 
     r_arr = np.asarray(real_ep_w, dtype=np.float64)
     p_arr = np.asarray(perm_ep_w, dtype=np.float64)
     corr = float(np.corrcoef(r_arr, p_arr)[0, 1]) if (np.std(r_arr) > 0 and np.std(p_arr) > 0) else 0.0
+    vm_cap = orig_cap_valid & new_cap_valid
+    cap_corr = (
+        float(np.corrcoef(orig_cap_label[vm_cap], new_cap_label[vm_cap])[0, 1])
+        if (vm_cap.sum() > 2 and np.std(orig_cap_label[vm_cap]) > 0 and np.std(new_cap_label[vm_cap]) > 0)
+        else 0.0
+    )
     out = dict(data)
     out["official_outcome"] = new_outcomes
     out["cap_risk_20t_label"] = new_cap_label
     out["cap_risk_20t_valid"] = new_cap_valid
     meta = {
+        "perm_scope": scope,
         "n_episodes": len(ep_to_rows),
         "n_groups": len(gd_to_eps),
+        "n_perm_buckets": len(perm_buckets),
         "n_mixed_groups": mixed_groups,
         "episode_win_corr_real_vs_perm": round(corr, 5),
+        "cap_risk_corr_real_vs_perm": round(cap_corr, 5),
     }
     return out, meta
 
@@ -825,6 +856,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--cap-risk-weight", type=float, default=0.5)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--perm-seed", type=int, default=20261213)
+    ap.add_argument("--perm-scope", default="within_difficulty", choices=("within_difficulty", "within_opening"))
     ap.add_argument("--no-save-best-epoch", action="store_false", dest="save_best_epoch", default=True)
     ap.add_argument("--device", default="auto", choices=("auto", "cuda", "cpu"))
     args = ap.parse_args(argv)
@@ -839,7 +871,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     train_data = extract_turn_snapshots_from_shards(train_shards)
     val_data = extract_turn_snapshots_from_shards(val_shards)
     assert_disjoint_openings(train_data, val_data)
-    perm_train_data, perm_meta = permute_episode_outcomes_within_group(train_data, seed=int(args.perm_seed))
+    perm_train_data, perm_meta = permute_episode_outcomes_within_group(
+        train_data, seed=int(args.perm_seed), scope=str(args.perm_scope)
+    )
     print(
         f"[value-critic] Snapshots: train={len(train_data['turn'])} val={len(val_data['turn'])} "
         f"perm_meta={perm_meta}",

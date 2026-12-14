@@ -2469,7 +2469,9 @@ def _run_shard(
     remote_out = f"{rr}/out{suffix}"
     remote_work_fallback = f"/tmp/fc_fleet_work_{shard_idx}{suffix}"
     remote_work_shm = f"/dev/shm/fc_fleet_work_{shard_idx}{suffix}_$$"
-    validate_engine_env_contract(os.environ, temp=float(args.temp))
+    raw_temp = getattr(args, "temp", None)
+    eff_temp = float(raw_temp) if isinstance(raw_temp, (int, float, str)) else None
+    validate_engine_env_contract(os.environ, temp=eff_temp)
     engine_env = collect_forwarded_engine_env()
     engine_env.pop("CIV5_FC_ENSEMBLE_SHA256", None)
     if vm.get("ensemble_remote_weights"):
@@ -3067,7 +3069,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         )
     if args.mode == "sealed" or args.sealed:
         assert_no_stop_on_seat0_dead()
-    validate_engine_env_contract(os.environ, temp=float(args.temp))
+    raw_temp = getattr(args, "temp", None)
+    eff_temp = float(raw_temp) if isinstance(raw_temp, (int, float, str)) else None
+    validate_engine_env_contract(os.environ, temp=eff_temp)
     engine_env = collect_forwarded_engine_env()
     assert_binary_supports_plan_bias(Path(args.binary), engine_env)
 

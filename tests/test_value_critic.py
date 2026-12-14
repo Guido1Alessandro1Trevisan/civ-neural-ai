@@ -269,3 +269,63 @@ def test_critic_val_selection_score_prefers_higher_ranking_and_cap_risk():
     assert vc._critic_val_selection_score(ev_peak) > vc._critic_val_selection_score(ev_overfit)
 
 
+def test_bug258_within_difficulty_perm_eliminates_non_mixed_opening_leak():
+    """Bug #258: when >50% of openings are non-mixed (all-win or all-loss across replicas),
+    within-opening permutation leaves those episodes 100% unchanged (+0.458 real-win correlation
+    and ~0.90 cap_risk_20t AUROC leak). Default within_difficulty permutation breaks both leaks
+    while preserving exact per-difficulty win counts and cap_risk_20t_valid alignment."""
+    rows_ep, rows_seed, rows_diff, rows_out, rows_cap, rows_val = [], [], [], [], [], []
+    # 60 openings x 4 replicas = 240 episodes: 20 all-win, 20 all-loss (66.7% non-mixed), 20 mixed (2W/2L)
+    ep_id = 0
+    for g in range(60):
+        for rep in range(4):
+            ep_id += 1
+            if g < 20:
+                win = 1
+            elif g < 40:
+                win = 0
+            else:
+                win = 1 if rep < 2 else 0
+            for ti in range(4):
+                rows_ep.append(ep_id)
+                rows_seed.append(1000 + g)
+                rows_diff.append(5)
+                rows_out.append(win)
+                # Final row is invalid (-1.0 sentinel); earlier rows encode opening-correlated cap_risk
+                valid = ti < 3
+                rows_val.append(valid)
+                rows_cap.append((0.0 if win else 1.0) if valid else -1.0)
+    data = {
+        "episode_id": np.array(rows_ep, dtype=np.int64),
+        "source_seed": np.array(rows_seed, dtype=np.int64),
+        "cf_group_id": np.array(rows_seed, dtype=np.int64),
+        "diff_id": np.array(rows_diff, dtype=np.uint8),
+        "official_outcome": np.array(rows_out, dtype=np.int8),
+        "cap_risk_20t_label": np.array(rows_cap, dtype=np.float32),
+        "cap_risk_20t_valid": np.array(rows_val, dtype=bool),
+    }
+
+    # Reproduce Bug #258 leak under legacy within_opening scope
+    _, meta_open = vc.permute_episode_outcomes_within_group(data, seed=20261213, scope="within_opening")
+    assert meta_open["perm_scope"] == "within_opening"
+    assert meta_open["n_mixed_groups"] == 20
+    assert meta_open["episode_win_corr_real_vs_perm"] > 0.45
+
+    # Default within_difficulty eliminates the real-win & cap_risk correlation leak
+    perm_diff, meta_diff = vc.permute_episode_outcomes_within_group(data, seed=20261213)
+    assert meta_diff["perm_scope"] == "within_difficulty"
+    assert meta_diff["n_perm_buckets"] == 1
+    assert meta_diff["n_mixed_groups"] == 20
+    assert abs(meta_diff["episode_win_corr_real_vs_perm"]) < 0.15
+    assert int(perm_diff["official_outcome"].sum()) == int(data["official_outcome"].sum())
+    v_mask = perm_diff["cap_risk_20t_valid"]
+    assert np.all((perm_diff["cap_risk_20t_label"][v_mask] >= 0.0) & (perm_diff["cap_risk_20t_label"][v_mask] <= 1.0))
+    # Cap-risk correlation against true opening labels is also broken (<0.10 vs >0.60 within-opening),
+    # including on terminal-turn-aligned losing traces
+    assert abs(meta_diff["cap_risk_corr_real_vs_perm"]) < 0.10
+    cap_corr = float(np.corrcoef(data["cap_risk_20t_label"][v_mask], perm_diff["cap_risk_20t_label"][v_mask])[0, 1])
+    assert abs(cap_corr) < 0.10
+    assert np.isclose(data["cap_risk_20t_label"][v_mask].mean(), perm_diff["cap_risk_20t_label"][v_mask].mean())
+
+
+
