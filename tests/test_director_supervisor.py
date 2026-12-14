@@ -1146,7 +1146,7 @@ def test_director_and_council_prompts_inject_method_roi_hyperband_and_causal_tri
         newly_finished=[],
         new_bugs=[],
         audit_surface=None,
-        budget_state={"remaining_budget_usd": 490.0, "total_budget_usd": 1350.0, "reserve_floor_usd": 20.0},
+        budget_state={"remaining_budget_usd": 690.0, "total_budget_usd": 1550.0, "reserve_floor_usd": 20.0},
         plateau_telemetry=pt,
         method_roi_ledger=roi,
     )
@@ -1163,7 +1163,7 @@ def test_director_and_council_prompts_inject_method_roi_hyperband_and_causal_tri
         "MANDATORY PLATEAU CAUSAL TRIAGE GATE",
         "guided_es",
         "rl_ppo_awr",
-        "1350",
+        "1550",
         "$282",
     ):
         assert required_tok in dir_prompt, f"Missing {required_tok!r} in Director prompt"

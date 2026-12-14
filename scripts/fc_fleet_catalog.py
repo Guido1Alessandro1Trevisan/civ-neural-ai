@@ -22,7 +22,7 @@ GCP_PROJECT: str = os.environ.get("CIV5_GCP_PROJECT", "reinforcenow")
 PERSISTENT_BIN_DIR: str = "/home/guido/civ5-work/bin"
 DEFAULT_DB: str = "/home/guido/civ5-work/data/equal.db"
 DEFAULT_LUA: str = "/home/guido/civ5-work/data/lua"
-DEFAULT_TOTAL_BUDGET_USD: float = 1350.0
+DEFAULT_TOTAL_BUDGET_USD: float = 1550.0
 DEFAULT_BUDGET_RESERVE_USD: float = 20.0
 DEFAULT_CPU_VM_HOURLY_USD: float = 0.58
 

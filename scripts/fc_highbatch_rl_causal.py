@@ -405,7 +405,7 @@ def train_arm_on_gpu(
         minibatch_size=int(getattr(args, "minibatch_size", 1024) or 1024),
         min_decisions_per_update=200000,
         gpu_vm=gpu_vm_name,
-        total_budget_usd=1350.0,
+        total_budget_usd=1550.0,
         budget_reserve_usd=300.0,
     )
     lineage = fc_online_rl.OnlineRLLineage(cfg)
