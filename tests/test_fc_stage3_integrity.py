@@ -1242,6 +1242,39 @@ def test_bug264_local_fow_cert_exports_canonical_probe_sets_without_protected_se
             assert int(turn) >= 30, f"Too-early turn {turn} in {name}"
 
 
+def test_bug268_asymmetric_handicap_requires_variant_mask_0x1():
+    """Bug #268: Setting CIV5_NN_OPPONENT_HANDICAP without CIV5_VARIANT_MASK/CIV5_NN_MASK leaves
+    host/main.cpp nn_mask=-1LL (0xffffffffffffffff), giving all 6 seats HANDICAP_PRINCE and
+    stripping all Emperor/Immortal/Deity opponent AI bonuses.
+    """
+    import fc_eval_fleet as fleet
+
+    # Must fail closed when CIV5_NN_OPPONENT_HANDICAP is set without variant/nn mask
+    with pytest.raises(ValueError, match="Bug #268"):
+        fleet.validate_engine_env_contract(
+            {"CIV5_FULL_CONTROL_MASK": "1", "CIV5_NN_OPPONENT_HANDICAP": "HANDICAP_EMPEROR"}
+        )
+
+    # Must pass when CIV5_VARIANT_MASK=1 is explicitly set
+    validated = fleet.validate_engine_env_contract(
+        {
+            "CIV5_FULL_CONTROL_MASK": "1",
+            "CIV5_VARIANT_MASK": "1",
+            "CIV5_NN_OPPONENT_HANDICAP": "HANDICAP_EMPEROR",
+            "CIV5_NN_OPPONENT_HANDICAP_PCT": "100",
+        }
+    )
+    assert validated["CIV5_VARIANT_MASK"] == "1"
+
+    # Also verify arb1105 worker_cf.py sets CIV5_VARIANT_MASK=1 and checks mask=0x1
+    wcf_path = Path(__file__).resolve().parents[1] / "runs" / "arb1105_turning_point_cf_search_v2" / "worker_cf.py"
+    if wcf_path.is_file():
+        src = wcf_path.read_text(encoding="utf-8")
+        assert '"CIV5_VARIANT_MASK": "1"' in src
+        assert "(mask=0x1)" in src
+
+
+
 
 
 

@@ -621,6 +621,16 @@ def validate_engine_env_contract(
             f"CIV5_FC_PLAN_END_TURN={end_turn} (empty/inverted window)."
         )
 
+    raw_opp_h = out.get("CIV5_NN_OPPONENT_HANDICAP", "")
+    if raw_opp_h != "" and raw_opp_h != "HANDICAP_PRINCE":
+        raw_mask = out.get("CIV5_NN_MASK", "") or out.get("CIV5_VARIANT_MASK", "")
+        if raw_mask == "":
+            raise ValueError(
+                f"Invalid asymmetric handicap config: CIV5_NN_OPPONENT_HANDICAP={raw_opp_h!r} "
+                "set without CIV5_VARIANT_MASK or CIV5_NN_MASK (host/main.cpp defaults nn_mask=-1LL "
+                "0xffffffffffffffff, stripping all opponent AI bonuses; Bug #268)."
+            )
+
     return out
 
 
