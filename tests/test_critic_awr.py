@@ -324,4 +324,47 @@ def test_contrastive_ppo_init_anchor_null_critic_has_zero_drift(tmp_path):
     assert rep["final_val"]["mean_kl_vs_init"] < 1e-4
 
 
+def test_bug249_permute_adv_seed_destroys_win_loss_gap_preserving_distribution():
+    """Bug #249 regression guard: --permute-adv-seed must permute computed (raw_adv, w_awr)
+    jointly across snapshots, preserving exact marginal distribution (mean/std/quantiles)
+    while breaking both outcome and cap_risk_20t alignment (clean null even when critic_perm leaks)."""
+    rng = np.random.default_rng(123)
+    n_eps = 40
+    t_per_ep = 10
+    n = n_eps * t_per_ep
+    ep = np.repeat(np.arange(1, n_eps + 1, dtype=np.int64), t_per_ep)
+    tr = np.tile(np.arange(20, 20 + t_per_ep * 15, 15, dtype=np.int32), n_eps)
+    ss = np.repeat(np.arange(1, n_eps // 2 + 1, dtype=np.int64), t_per_ep * 2)
+    yo = np.repeat(np.tile(np.array([1, 0], dtype=np.int8), n_eps // 2), t_per_ep)
+    # Strong real signal: winners have rising V and falling cap_risk; losers have opposite
+    vp = np.where(yo > 0, np.tile(np.linspace(0.2, 0.9, t_per_ep), n_eps), np.tile(np.linspace(0.6, 0.05, t_per_ep), n_eps)).astype(np.float32)
+    rp = np.where(yo > 0, np.tile(np.linspace(0.4, 0.02, t_per_ep), n_eps), np.tile(np.linspace(0.1, 0.9, t_per_ep), n_eps)).astype(np.float32)
+    vp += rng.normal(0.0, 0.01, size=n).astype(np.float32)
+    rp += rng.normal(0.0, 0.01, size=n).astype(np.float32)
+
+    raw_r, w_r, st_r = cawr.compute_episode_critic_advantages(
+        ep, tr, ss, yo, vp, rp,
+        horizon_turns=15, risk_lambda=0.75, terminal_alpha=0.0,
+        awr_beta=1.5, adv_mode="contrastive_ppo", use_terminal_bootstrap=False,
+        permute_adv_seed=None,
+    )
+    raw_p, w_p, st_p = cawr.compute_episode_critic_advantages(
+        ep, tr, ss, yo, vp, rp,
+        horizon_turns=15, risk_lambda=0.75, terminal_alpha=0.0,
+        awr_beta=1.5, adv_mode="contrastive_ppo", use_terminal_bootstrap=False,
+        permute_adv_seed=20261218,
+    )
+    assert st_r["adv_permuted"] is False and st_p["adv_permuted"] is True
+    # Exact same multiset / marginal distribution
+    assert np.allclose(np.sort(raw_r), np.sort(raw_p))
+    assert np.allclose(np.sort(w_r), np.sort(w_p))
+    assert abs(float(np.mean(w_p))) < 1e-6
+    # Strong real win-loss gap destroyed under permute_adv_seed
+    real_gap = abs(st_r["raw_adv_win_mean"] - st_r["raw_adv_loss_mean"])
+    perm_gap = abs(st_p["raw_adv_win_mean"] - st_p["raw_adv_loss_mean"])
+    assert real_gap > 0.15, f"Expected strong synthetic real gap, got {real_gap}"
+    assert perm_gap < 0.03, f"Expected near-zero permuted gap, got {perm_gap}"
+
+
+
 

@@ -97,6 +97,7 @@ def compute_episode_critic_advantages(
     adv_mode: str = "awr",
     use_terminal_bootstrap: bool = True,
     permute_outcomes_seed: Optional[int] = None,
+    permute_adv_seed: Optional[int] = None,
 ) -> Tuple[np.ndarray, np.ndarray, Dict[str, Any]]:
     """Compute dense k-turn critic-bootstrapped advantages and strictly non-negative AWR weights
     over deduplicated `(episode_id, turn)` snapshots.
@@ -197,6 +198,13 @@ def compute_episode_critic_advantages(
     else:
         raise ValueError(f"Unsupported adv_mode: {adv_mode!r}")
 
+    if permute_adv_seed is not None:
+        rng_adv = np.random.default_rng(int(permute_adv_seed))
+        perm_idx = rng_adv.permutation(n)
+        raw_adv = raw_adv[perm_idx]
+        critic_only_adv = critic_only_adv[perm_idx]
+        w_awr = w_awr[perm_idx]
+
     # Diagnostic: does raw_adv separate true winning vs losing episodes?
     win_mask = yo_true > 0.5
     loss_mask = ~win_mask
@@ -206,6 +214,7 @@ def compute_episode_critic_advantages(
         "adv_mode": str(adv_mode),
         "use_terminal_bootstrap": bool(use_terminal_bootstrap),
         "outcomes_permuted": permute_outcomes_seed is not None,
+        "adv_permuted": permute_adv_seed is not None,
         "raw_adv_mean": round(mean_a, 5),
         "raw_adv_std": round(raw_std, 5),
         "raw_adv_win_mean": round(float(np.mean(raw_adv[win_mask])), 5) if np.any(win_mask) else None,
@@ -235,6 +244,7 @@ def load_shard_with_critic_weights(
     adv_mode: str = "awr",
     use_terminal_bootstrap: bool = True,
     permute_outcomes_seed: Optional[int] = None,
+    permute_adv_seed: Optional[int] = None,
     critic_batch_size: int = 512,
     use_bf16: bool = True,
 ) -> Tuple[Dict[str, np.ndarray], Dict[str, Any]]:
@@ -261,6 +271,7 @@ def load_shard_with_critic_weights(
         adv_mode=adv_mode,
         use_terminal_bootstrap=use_terminal_bootstrap,
         permute_outcomes_seed=permute_outcomes_seed,
+        permute_adv_seed=permute_adv_seed,
     )
     key_snap = snaps["episode_id"].astype(np.int64) * 10000 + snaps["turn"].astype(np.int64)
     w_map = {int(k): float(w) for k, w in zip(key_snap.tolist(), w_awr_snap.tolist())}
@@ -493,6 +504,7 @@ def train_critic_awr_distill(
     clip_eps: float = 0.15,
     use_terminal_bootstrap: bool = True,
     permute_outcomes_seed: Optional[int] = None,
+    permute_adv_seed: Optional[int] = None,
     seed: int = 42,
     device_str: str = "auto",
 ) -> Dict[str, Any]:
@@ -555,6 +567,7 @@ def train_critic_awr_distill(
             adv_mode=adv_mode,
             use_terminal_bootstrap=use_terminal_bootstrap,
             permute_outcomes_seed=(int(permute_outcomes_seed) + s_i if permute_outcomes_seed is not None else None),
+            permute_adv_seed=(int(permute_adv_seed) + s_i if permute_adv_seed is not None else None),
             use_bf16=use_bf16,
         )
         if b:
@@ -708,6 +721,7 @@ def train_critic_awr_distill(
             "awr_w_max": awr_w_max,
             "use_terminal_bootstrap": bool(use_terminal_bootstrap),
             "permute_outcomes_seed": permute_outcomes_seed,
+            "permute_adv_seed": permute_adv_seed,
             "lr": lr,
             "trunk_lr": trunk_lr,
             "epochs": epochs,
@@ -751,6 +765,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--clip-eps", type=float, default=0.15, help="Probability-ratio clip epsilon for contrastive_ppo mode")
     ap.add_argument("--no-terminal-bootstrap", action="store_true", help="Disable terminal y_win bootstrap on final <h turns (100%% pure-critic TD when terminal_alpha=0)")
     ap.add_argument("--permute-outcomes-seed", type=int, default=None, help="Permute episode-level official_outcome within source_seed for airtight null controls")
+    ap.add_argument("--permute-adv-seed", type=int, default=None, help="Permute computed critic (raw_adv, w_awr) across snapshots for distribution-matched, zero-leak null controls (Bug #249)")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--device", default="auto", choices=("auto", "cuda", "cpu"))
     args = ap.parse_args(argv)
@@ -785,6 +800,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         clip_eps=float(args.clip_eps),
         use_terminal_bootstrap=not bool(args.no_terminal_bootstrap),
         permute_outcomes_seed=args.permute_outcomes_seed,
+        permute_adv_seed=args.permute_adv_seed,
         seed=int(args.seed),
         device_str=str(args.device),
     )
