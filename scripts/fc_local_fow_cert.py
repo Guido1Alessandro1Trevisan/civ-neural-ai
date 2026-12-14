@@ -70,6 +70,38 @@ BASE_ENV: Dict[str, str] = {
     "MKL_NUM_THREADS": "1",
 }
 
+# Canonical 6-probe strict hidden-state FoW suites spanning all 3 maps + active major war.
+# Zero overlap with protected promotion (970001..970072) or sealed Deity (900001..900036) seeds.
+WAR_MID_PROBES: List[Tuple[int, str, int]] = [
+    (991022, "Pangaea", 60),
+    (960001, "Pangaea", 40),
+    (960003, "Archipelago", 40),
+    (960030, "Pangaea", 90),
+    (960050, "Continents", 95),
+    (991040, "Pangaea", 55),
+]
+DEFAULT_PROBES: List[Tuple[int, str, int]] = [
+    (991022, "Pangaea", 50),
+    (960001, "Pangaea", 40),
+    (960003, "Archipelago", 40),
+    (960030, "Pangaea", 90),
+    (960050, "Continents", 95),
+    (991040, "Pangaea", 45),
+]
+ALT_3MAP_PROBES: List[Tuple[int, str, int]] = [
+    (991022, "Pangaea", 65),
+    (991040, "Pangaea", 60),
+    (960003, "Archipelago", 40),
+    (960050, "Continents", 99),
+    (991025, "Pangaea", 90),
+    (960030, "Pangaea", 80),
+]
+PROBE_SETS: Dict[str, List[Tuple[int, str, int]]] = {
+    "war_mid": WAR_MID_PROBES,
+    "primary": DEFAULT_PROBES,
+    "alt_3map": ALT_3MAP_PROBES,
+}
+
 
 def sha_file(path: Path) -> str:
     h = hashlib.sha256()

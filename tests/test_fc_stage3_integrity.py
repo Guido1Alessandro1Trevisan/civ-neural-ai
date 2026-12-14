@@ -1222,6 +1222,27 @@ def test_bug259_local_fow_cert_preserves_nonzero_temp_and_macro_eps(tmp_path, mo
     assert captured_envs[-1]["CIV5_FC_TEMP"] == "0.000"
 
 
+def test_bug264_local_fow_cert_exports_canonical_probe_sets_without_protected_seeds():
+    """Bug #264: fc_local_fow_cert must export WAR_MID_PROBES, DEFAULT_PROBES, ALT_3MAP_PROBES,
+    and PROBE_SETS spanning all 3 maps with >=6 probes and zero overlap with protected/sealed panels.
+    """
+    for attr in ("WAR_MID_PROBES", "DEFAULT_PROBES", "ALT_3MAP_PROBES", "PROBE_SETS"):
+        assert hasattr(cert, attr), f"Missing canonical probe export {attr} in fc_local_fow_cert"
+    assert set(cert.PROBE_SETS.keys()) >= {"war_mid", "primary", "alt_3map"}
+    assert cert.PROBE_SETS["war_mid"] == cert.WAR_MID_PROBES
+    assert cert.PROBE_SETS["primary"] == cert.DEFAULT_PROBES
+    assert cert.PROBE_SETS["alt_3map"] == cert.ALT_3MAP_PROBES
+    for name, probes in cert.PROBE_SETS.items():
+        assert len(probes) >= 6, f"Probe set {name} has <6 probes"
+        maps = {m for _, m, _ in probes}
+        assert maps == {"Pangaea", "Continents", "Archipelago"}, f"Probe set {name} missing maps: {maps}"
+        for seed, _, turn in probes:
+            assert not (900001 <= int(seed) <= 900036), f"Sealed Deity seed {seed} in {name}"
+            assert not (970001 <= int(seed) <= 970072), f"Protected promo seed {seed} in {name}"
+            assert int(turn) >= 30, f"Too-early turn {turn} in {name}"
+
+
+
 
 
 
