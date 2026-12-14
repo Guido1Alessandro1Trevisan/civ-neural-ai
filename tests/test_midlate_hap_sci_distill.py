@@ -188,3 +188,112 @@ def test_bug278_arb1115_teardown_and_defender_schema(tmp_path: Path) -> None:
     finally:
         mod.CKPT_PR_NDD = orig_pr
         mod.ARB1113_SUMMARY = orig_sum
+
+
+def test_bug281_end_to_end_train_and_export_smoke(tmp_path: Path) -> None:
+    """Bug #281 regression: execute train_midlate_hap_sci_distill end-to-end on real PureCivFormer + .npz shards."""
+    import json
+    from civ_ai.civ5.models.pure_civformer import PureCivFormer, export_cvfc_binary, load_cvfc_binary
+
+    model = PureCivFormer()
+    init_cvfc = tmp_path / "init.cvfc"
+    export_cvfc_binary(model, str(init_cvfc))
+
+    shards_dir = tmp_path / "shards"
+    shards_dir.mkdir()
+    rng = np.random.default_rng(7)
+    n, l_max, k_max = 12, 8, 6
+    rel_bytes = (l_max * l_max + 3) // 4
+    for s_idx in range(2):
+        sub = np.array([1, 1, 1, 1, 3, 3, 2, 5, 1, 1, 3, 10], dtype=np.uint8)
+        turn = np.array([120, 150, 150, 180, 140, 140, 120, 120, 130, 160, 145, 130], dtype=np.int16)
+        wf = np.zeros((n, l_max, 24), dtype=np.float16)
+        wf[0, 0, 10] = 1.0 / 20.0
+        wf[1, 0, 10] = 6.0 / 20.0
+        wf[2, 0, 10] = -2.0 / 20.0
+        wf[2, 0, 15] = 0.25
+        wf[3, 0, 10] = -1.0 / 20.0
+        wf[4, 0, 10] = 0.0
+        wf[4, 0, 5] = 0.20
+        wf[8, 0, 10] = 0.5 / 20.0
+        wf[9, 0, 10] = 5.0 / 20.0
+
+        wt = np.zeros((n, l_max), dtype=np.uint8)
+        wm = np.zeros((n, l_max), dtype=bool)
+        wm[:, :4] = True
+        wqr = np.zeros((n, l_max, 2), dtype=np.int16)
+        wrel = np.zeros((n, rel_bytes), dtype=np.uint8)
+        wlen = np.full((n,), 4, dtype=np.int16)
+        mp = np.zeros((n, int(model.mem_to_tok.in_features)), dtype=np.float16)
+        mw = np.full((n,), 66, dtype=np.int16)
+        af = np.zeros((n, 16), dtype=np.float16)
+        aqr = np.zeros((n, 2), dtype=np.int16)
+
+        cv = np.zeros((n, k_max), dtype=np.int16)
+        cf = np.zeros((n, k_max, 16), dtype=np.float16)
+        cp = np.zeros((n, k_max), dtype=np.int16)
+        cr = np.zeros((n, k_max, 2), dtype=np.int16)
+        cm = np.zeros((n, k_max), dtype=bool)
+        cm[:, :3] = True
+        for r in (0, 1, 2, 8, 9):
+            cv[r, 0] = 5
+            cf[r, 0, 11] = 0.5
+            cv[r, 1] = 5
+            cf[r, 1, 8] = 1.0
+            cv[r, 2] = 5
+            cf[r, 2, 12] = 1.25
+        cv[3, 2] = 6
+        for r in (4, 5, 10):
+            cv[r, 0] = 11
+            cv[r, 1] = 14
+            cf[r, 1, 10] = 1.0
+            cv[r, 2] = 14
+        np.savez(
+            shards_dir / f"shard_{s_idx:02d}.npz",
+            world_feat=wf,
+            world_type=wt,
+            world_mask=wm,
+            world_hex_qr=wqr,
+            world_rel_packed=wrel,
+            world_len=wlen,
+            mem_prev=mp,
+            map_w=mw,
+            act_feat=af,
+            act_qr=aqr,
+            sub_id=sub,
+            turn=turn,
+            cand_feat=cf,
+            cand_verb=cv,
+            cand_ptr=cp,
+            cand_rel_qr=cr,
+            cand_mask=cm,
+            source_seed=rng.integers(1, 100, size=n, dtype=np.int32),
+            cf_group_id=np.zeros(n, dtype=np.int32),
+        )
+
+    out_dir = tmp_path / "out"
+    summary = mlhsd.train_midlate_hap_sci_distill(
+        init_checkpoint=str(init_cvfc),
+        shards_dir=str(shards_dir),
+        out_dir=str(out_dir),
+        scope="bridge_head_u1",
+        holdout_shards=1,
+        epochs=1,
+        batch_size=8,
+        max_nontarget_rows_per_shard=16,
+        lr=1e-3,
+        trunk_lr=1e-4,
+        device_str="cpu",
+    )
+    out_cvfc = out_dir / "student_mlhsd_bridge_head_u1.cvfc"
+    assert out_cvfc.is_file()
+    assert (out_dir / "summary.json").is_file()
+    saved = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    assert "final_val" in saved and "baseline" in saved
+    assert summary["trainable_params"] > 0
+    reloaded = load_cvfc_binary(str(out_cvfc), device="cpu")
+    # Early frozen trunk block must remain bitwise identical
+    orig = load_cvfc_binary(str(init_cvfc), device="cpu")
+    for (n0, p0), (n1, p1) in zip(orig.world_blocks[0].named_parameters(), reloaded.world_blocks[0].named_parameters()):
+        assert torch.equal(p0, p1), f"Frozen block drifted on {n0}"
+

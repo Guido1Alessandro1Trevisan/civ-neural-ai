@@ -266,6 +266,42 @@ def _select_eval_and_train_indices(
     return t_rows, o_rows
 
 
+_MLHSD_KEYS: Tuple[str, ...] = tuple(de.DISTILL_KEYS) + ("turn",)
+
+
+def _load_selected_shard_dict(
+    shard_path: str | Path,
+    max_nontarget_rows_per_shard: int,
+    rng: np.random.Generator,
+    *,
+    sort_indices: bool = False,
+) -> Dict[str, np.ndarray]:
+    """Load non-singleton SUB 1/3 rows + stratified non-target anchor rows from one `.npz` shard."""
+    with np.load(str(shard_path), allow_pickle=False) as z:
+        cand_mask = np.asarray(z["cand_mask"], dtype=bool)
+        valid_idx = np.flatnonzero(cand_mask.sum(axis=-1) >= 2)
+        if len(valid_idx) == 0:
+            return {}
+        t_rows, o_rows = _select_eval_and_train_indices(
+            np.asarray(z["sub_id"], dtype=np.int64),
+            valid_idx,
+            max_nontarget_rows_per_shard,
+            rng,
+        )
+        sel = np.concatenate([t_rows, o_rows])
+        if len(sel) == 0:
+            return {}
+        if sort_indices:
+            sel = np.sort(sel)
+        else:
+            rng.shuffle(sel)
+        out: Dict[str, np.ndarray] = {}
+        for k in _MLHSD_KEYS:
+            if k in z.files:
+                out[k] = np.asarray(z[k][sel])
+        return out
+
+
 @torch.no_grad()
 def evaluate_midlate_hap_sci_on_shards(
     student: PureCivFormer,
@@ -284,10 +320,12 @@ def evaluate_midlate_hap_sci_on_shards(
     buy_sci_min_gpt: float = 10.0,
     batch_size: int = 512,
     max_nontarget_rows_per_shard: int = 12000,
+    use_bf16: bool = True,
 ) -> Dict[str, Any]:
     student.eval()
     init_model.eval()
     rng = np.random.default_rng(20261215)
+    use_bf16 = bool(use_bf16 and device.type == "cuda")
 
     acc: Dict[str, float] = {
         "n_s1_hap": 0.0, "p_s1_hap_init": 0.0, "p_s1_hap_stu": 0.0,
@@ -302,82 +340,82 @@ def evaluate_midlate_hap_sci_on_shards(
     }
 
     for sp in shard_paths:
-        with np.load(sp, allow_pickle=False) as z:
-            n_rows = int(z["sub_id"].shape[0])
-            if n_rows == 0:
-                continue
-            valid_idx = np.where(z["cand_mask"].sum(axis=1) >= 2)[0]
-            if len(valid_idx) == 0:
-                continue
-            t_rows, o_rows = _select_eval_and_train_indices(
-                z["sub_id"], valid_idx, max_nontarget_rows_per_shard, rng
+        shard_data = _load_selected_shard_dict(
+            sp, max_nontarget_rows_per_shard, rng, sort_indices=True
+        )
+        if not shard_data:
+            continue
+        n_sel = int(shard_data["sub_id"].shape[0])
+        for s in range(0, n_sel, batch_size):
+            idx = np.arange(s, min(n_sel, s + batch_size), dtype=np.int64)
+            li, cm_t = de._forward_logits_batch(
+                init_model, shard_data, idx, device=device, use_bf16=use_bf16
             )
-            sel = np.sort(np.concatenate([t_rows, o_rows]))
-            for s in range(0, len(sel), batch_size):
-                idx = sel[s : s + batch_size]
-                batch = cg._load_batch_from_npz(z, idx)
-                m = compute_midlate_hap_sci_masks_np(
-                    batch["sub_id"],
-                    batch["turn"],
-                    batch["world_feat"],
-                    batch["cand_verb"],
-                    batch["cand_feat"],
-                    batch["cand_mask"],
-                    hap_min_turn=hap_min_turn,
-                    hap_max_turn=hap_max_turn,
-                    hap_thresh=hap_thresh,
-                    sci_min_turn=sci_min_turn,
-                    sci_max_turn=sci_max_turn,
-                    sci_min_hap=sci_min_hap,
-                    buy_hap_thresh=buy_hap_thresh,
-                    buy_sci_min_turn=buy_sci_min_turn,
-                    buy_sci_min_gpt=buy_sci_min_gpt,
-                )
-                li = cg._forward_logits(init_model, batch, device)
-                ls = cg._forward_logits(student, batch, device)
-                cm_t = torch.from_numpy(batch["cand_mask"]).to(device=device, dtype=torch.bool)
-                li_m = li.masked_fill(~cm_t, -1e9)
-                ls_m = ls.masked_fill(~cm_t, -1e9)
-                pi = F.softmax(li_m, dim=-1).cpu().numpy()
-                ps = F.softmax(ls_m, dim=-1).cpu().numpy()
-                kl_vec = (
-                    (F.softmax(li_m, dim=-1) * (F.log_softmax(li_m, dim=-1) - F.log_softmax(ls_m, dim=-1)))
-                    .masked_fill(~cm_t, 0.0)
-                    .sum(dim=-1)
-                    .cpu()
-                    .numpy()
-                )
-                agree = (pi.argmax(axis=-1) == ps.argmax(axis=-1)).astype(np.float64)
+            ls, _ = de._forward_logits_batch(
+                student, shard_data, idx, device=device, use_bf16=use_bf16
+            )
+            k_eff = int(cm_t.shape[1])
+            m = compute_midlate_hap_sci_masks_np(
+                shard_data["sub_id"][idx],
+                shard_data["turn"][idx],
+                shard_data["world_feat"][idx],
+                shard_data["cand_verb"][idx, :k_eff],
+                shard_data["cand_feat"][idx, :k_eff],
+                shard_data["cand_mask"][idx, :k_eff],
+                hap_min_turn=hap_min_turn,
+                hap_max_turn=hap_max_turn,
+                hap_thresh=hap_thresh,
+                sci_min_turn=sci_min_turn,
+                sci_max_turn=sci_max_turn,
+                sci_min_hap=sci_min_hap,
+                buy_hap_thresh=buy_hap_thresh,
+                buy_sci_min_turn=buy_sci_min_turn,
+                buy_sci_min_gpt=buy_sci_min_gpt,
+            )
+            li_m = li.float().masked_fill(~cm_t, -1e9)
+            ls_m = ls.float().masked_fill(~cm_t, -1e9)
+            pi_t = F.softmax(li_m, dim=-1)
+            pi = pi_t.cpu().numpy()
+            ps = F.softmax(ls_m, dim=-1).cpu().numpy()
+            kl_vec = (
+                (pi_t * (F.log_softmax(li_m, dim=-1) - F.log_softmax(ls_m, dim=-1)))
+                .masked_fill(~cm_t, 0.0)
+                .sum(dim=-1)
+                .cpu()
+                .numpy()
+            )
+            agree = (pi.argmax(axis=-1) == ps.argmax(axis=-1)).astype(np.float64)
 
-                # Target mass metrics
-                for key, rmask, cmask in (
-                    ("s1_hap", m["is_s1_hap_target"], m["s1_hap_cand"]),
-                    ("s1_sci", m["is_s1_sci_target"], m["s1_sci_cand"]),
-                    ("s3_hap", m["is_s3_hap_target"], m["s3_hap_cand"]),
-                    ("s3_sci", m["is_s3_sci_target"], m["s3_sci_cand"]),
-                    ("s1_highhap", m["is_s1_highhap_ctrl"], m["s1_hap_cand"]),
-                ):
-                    if np.any(rmask):
-                        acc[f"n_{key}"] += float(rmask.sum())
-                        acc[f"p_{key}_init"] += float((pi[rmask] * cmask[rmask]).sum())
-                        acc[f"p_{key}_stu"] += float((ps[rmask] * cmask[rmask]).sum())
+            # Target mass metrics
+            for key, rmask, cmask in (
+                ("s1_hap", m["is_s1_hap_target"], m["s1_hap_cand"]),
+                ("s1_sci", m["is_s1_sci_target"], m["s1_sci_cand"]),
+                ("s3_hap", m["is_s3_hap_target"], m["s3_hap_cand"]),
+                ("s3_sci", m["is_s3_sci_target"], m["s3_sci_cand"]),
+                ("s1_highhap", m["is_s1_highhap_ctrl"], m["s1_hap_cand"]),
+            ):
+                if np.any(rmask):
+                    acc[f"n_{key}"] += float(rmask.sum())
+                    acc[f"p_{key}_init"] += float((pi[rmask] * cmask[rmask]).sum())
+                    acc[f"p_{key}_stu"] += float((ps[rmask] * cmask[rmask]).sum())
 
-                # Control preservation metrics
-                for key, rmask in (
-                    ("s1_war", m["is_s1_war_ctrl"]),
-                    ("s1_vic", m["has_victory_proj"]),
-                    ("s1_early", m["is_s1_early_ctrl"]),
-                ):
-                    if np.any(rmask):
-                        acc[f"n_{key}"] += float(rmask.sum())
-                        acc[f"kl_{key}"] += float(kl_vec[rmask].sum())
-                        acc[f"top1_{key}"] += float(agree[rmask].sum())
+            # Control preservation metrics
+            for key, rmask in (
+                ("s1_war", m["is_s1_war_ctrl"]),
+                ("s1_vic", m["has_victory_proj"]),
+                ("s1_early", m["is_s1_early_ctrl"]),
+            ):
+                if np.any(rmask):
+                    acc[f"n_{key}"] += float(rmask.sum())
+                    acc[f"kl_{key}"] += float(kl_vec[rmask].sum())
+                    acc[f"top1_{key}"] += float(agree[rmask].sum())
 
-                nt = (batch["sub_id"] != SUB_CITY_PRODUCTION) & (batch["sub_id"] != SUB_CITY_PURCHASE)
-                if np.any(nt):
-                    acc["n_nt"] += float(nt.sum())
-                    acc["kl_nt"] += float(kl_vec[nt].sum())
-                    acc["top1_nt"] += float(agree[nt].sum())
+            sub_b = shard_data["sub_id"][idx]
+            nt = (sub_b != SUB_CITY_PRODUCTION) & (sub_b != SUB_CITY_PURCHASE)
+            if np.any(nt):
+                acc["n_nt"] += float(nt.sum())
+                acc["kl_nt"] += float(kl_vec[nt].sum())
+                acc["top1_nt"] += float(agree[nt].sum())
 
     def _mean(num: str, den: str) -> float:
         d = acc[den]
@@ -495,27 +533,16 @@ def train_midlate_hap_sci_distill(
     train_shards = shard_paths[:-holdout_shards]
     val_shards = shard_paths[-holdout_shards:]
 
-    init_model = load_cvfc_binary(init_checkpoint, map_location="cpu").to(device)
+    use_bf16 = bool(device.type == "cuda")
+    init_model = load_cvfc_binary(str(init_checkpoint), device=str(device))
     init_model.eval()
     for p in init_model.parameters():
         p.requires_grad_(False)
 
-    student = load_cvfc_binary(init_checkpoint, map_location="cpu").to(device)
-    head_params: List[torch.nn.Parameter] = []
-    trunk_params: List[torch.nn.Parameter] = []
-    trainable_params = 0
-    total_params = 0
-    for name, p in student.named_parameters():
-        total_params += p.numel()
-        if de._is_param_trainable(name, scope):
-            p.requires_grad_(True)
-            trainable_params += p.numel()
-            if name.startswith("world_blocks.") or name.startswith("action_blocks."):
-                trunk_params.append(p)
-            else:
-                head_params.append(p)
-        else:
-            p.requires_grad_(False)
+    student = load_cvfc_binary(str(init_checkpoint), device=str(device))
+    head_params, trunk_params, trainable_params, total_params = cg.configure_cg_ndd_trainable_params(
+        student, scope
+    )
 
     param_groups = [{"params": head_params, "lr": lr}]
     if trunk_params:
@@ -562,83 +589,82 @@ def train_midlate_hap_sci_distill(
         ep_steps = 0
 
         for sp in order:
-            with np.load(sp, allow_pickle=False) as z:
-                valid_idx = np.where(z["cand_mask"].sum(axis=1) >= 2)[0]
-                if len(valid_idx) == 0:
-                    continue
-                t_rows, o_rows = _select_eval_and_train_indices(
-                    z["sub_id"], valid_idx, max_nontarget_rows_per_shard, rng
+            shard_data = _load_selected_shard_dict(
+                sp, max_nontarget_rows_per_shard, rng, sort_indices=False
+            )
+            if not shard_data:
+                continue
+            n_sel = int(shard_data["sub_id"].shape[0])
+            for s in range(0, n_sel, batch_size):
+                idx = np.arange(s, min(n_sel, s + batch_size), dtype=np.int64)
+                with torch.no_grad():
+                    li, cm_t = de._forward_logits_batch(
+                        init_model, shard_data, idx, device=device, use_bf16=use_bf16
+                    )
+                k_eff = int(cm_t.shape[1])
+                m = compute_midlate_hap_sci_masks_np(
+                    shard_data["sub_id"][idx],
+                    shard_data["turn"][idx],
+                    shard_data["world_feat"][idx],
+                    shard_data["cand_verb"][idx, :k_eff],
+                    shard_data["cand_feat"][idx, :k_eff],
+                    shard_data["cand_mask"][idx, :k_eff],
+                    hap_min_turn=hap_min_turn,
+                    hap_max_turn=hap_max_turn,
+                    hap_thresh=hap_thresh,
+                    sci_min_turn=sci_min_turn,
+                    sci_max_turn=sci_max_turn,
+                    sci_min_hap=sci_min_hap,
+                    buy_hap_thresh=buy_hap_thresh,
+                    buy_sci_min_turn=buy_sci_min_turn,
+                    buy_sci_min_gpt=buy_sci_min_gpt,
                 )
-                sel = np.concatenate([t_rows, o_rows])
-                rng.shuffle(sel)
+                active_np = m["is_any_target"]
+                tcand_t = torch.from_numpy(m["target_cand_mask"]).to(device=device, dtype=torch.bool)
+                active_t = torch.from_numpy(active_np).to(device=device, dtype=torch.bool)
 
-                for s in range(0, len(sel), batch_size):
-                    idx = sel[s : s + batch_size]
-                    batch = cg._load_batch_from_npz(z, idx)
-                    m = compute_midlate_hap_sci_masks_np(
-                        batch["sub_id"],
-                        batch["turn"],
-                        batch["world_feat"],
-                        batch["cand_verb"],
-                        batch["cand_feat"],
-                        batch["cand_mask"],
-                        hap_min_turn=hap_min_turn,
-                        hap_max_turn=hap_max_turn,
-                        hap_thresh=hap_thresh,
-                        sci_min_turn=sci_min_turn,
-                        sci_max_turn=sci_max_turn,
-                        sci_min_hap=sci_min_hap,
-                        buy_hap_thresh=buy_hap_thresh,
-                        buy_sci_min_turn=buy_sci_min_turn,
-                        buy_sci_min_gpt=buy_sci_min_gpt,
+                margin_np = np.zeros(len(idx), dtype=np.float32)
+                margin_np[m["is_s1_hap_target"] | m["is_s1_sci_target"]] = float(s1_margin)
+                margin_np[m["is_s3_hap_target"] | m["is_s3_sci_target"]] = float(s3_margin)
+                margin_t = torch.from_numpy(margin_np).to(device=device, dtype=torch.float32)
+
+                with torch.no_grad():
+                    q_target = build_adaptive_set_target_probs(
+                        li.float(), cm_t, tcand_t, active_t, margin_t
                     )
-                    cm_t = torch.from_numpy(batch["cand_mask"]).to(device=device, dtype=torch.bool)
-                    active_np = m["is_any_target"]
-                    tcand_t = torch.from_numpy(m["target_cand_mask"]).to(device=device, dtype=torch.bool)
-                    active_t = torch.from_numpy(active_np).to(device=device, dtype=torch.bool)
 
-                    margin_np = np.zeros(len(idx), dtype=np.float32)
-                    margin_np[m["is_s1_hap_target"] | m["is_s1_sci_target"]] = float(s1_margin)
-                    margin_np[m["is_s3_hap_target"] | m["is_s3_sci_target"]] = float(s3_margin)
-                    margin_t = torch.from_numpy(margin_np).to(device=device, dtype=torch.float32)
+                w_np = np.ones(len(idx), dtype=np.float32)
+                w_np[active_np] = float(target_boost)
+                w_np[m["is_s1_war_ctrl"]] = float(war_anchor_boost)
+                w_np[m["has_victory_proj"]] = float(vic_anchor_boost)
+                w_np[m["is_s1_highhap_ctrl"]] = float(highhap_anchor_boost)
+                w_t = torch.from_numpy(w_np).to(device=device, dtype=torch.float32)
 
-                    with torch.no_grad():
-                        li = cg._forward_logits(init_model, batch, device)
-                        q_target = build_adaptive_set_target_probs(
-                            li, cm_t, tcand_t, active_t, margin_t
-                        )
+                global_step += 1
+                scale = _cosine_lr_scale(global_step, total_steps, warmup_steps)
+                optimizer.param_groups[0]["lr"] = lr * scale
+                if len(optimizer.param_groups) > 1:
+                    optimizer.param_groups[1]["lr"] = trunk_lr * scale
 
-                    w_np = np.ones(len(idx), dtype=np.float32)
-                    w_np[active_np] = float(target_boost)
-                    w_np[m["is_s1_war_ctrl"]] = float(war_anchor_boost)
-                    w_np[m["has_victory_proj"]] = float(vic_anchor_boost)
-                    w_np[m["is_s1_highhap_ctrl"]] = float(highhap_anchor_boost)
-                    w_t = torch.from_numpy(w_np).to(device=device, dtype=torch.float32)
+                optimizer.zero_grad(set_to_none=True)
+                ls, _ = de._forward_logits_batch(
+                    student, shard_data, idx, device=device, use_bf16=use_bf16
+                )
+                ls_m = ls.float().masked_fill(~cm_t, -1e9)
+                log_ps = F.log_softmax(ls_m, dim=-1)
+                log_qt = torch.log(q_target.clamp_min(1e-12))
+                kl_per_row = (q_target * (log_qt - log_ps)).masked_fill(~cm_t, 0.0).sum(dim=-1)
+                loss = (kl_per_row * w_t).sum() / w_t.sum().clamp_min(1.0)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(
+                    [p for p in student.parameters() if p.requires_grad], grad_clip
+                )
+                optimizer.step()
 
-                    global_step += 1
-                    scale = _cosine_lr_scale(global_step, total_steps, warmup_steps)
-                    optimizer.param_groups[0]["lr"] = lr * scale
-                    if len(optimizer.param_groups) > 1:
-                        optimizer.param_groups[1]["lr"] = trunk_lr * scale
-
-                    optimizer.zero_grad(set_to_none=True)
-                    with cg._autocast_ctx(device):
-                        ls = cg._forward_logits(student, batch, device)
-                        ls_m = ls.masked_fill(~cm_t, -1e9)
-                        log_ps = F.log_softmax(ls_m, dim=-1)
-                        log_qt = torch.log(q_target.clamp_min(1e-12))
-                        kl_per_row = (q_target * (log_qt - log_ps)).masked_fill(~cm_t, 0.0).sum(dim=-1)
-                        loss = (kl_per_row * w_t).sum() / w_t.sum().clamp_min(1.0)
-                    loss.backward()
-                    torch.nn.utils.clip_grad_norm_(
-                        [p for p in student.parameters() if p.requires_grad], grad_clip
-                    )
-                    optimizer.step()
-
-                    ep_loss_sum += float(loss.item()) * len(idx)
-                    ep_rows += len(idx)
-                    ep_target_rows += int(active_np.sum())
-                    ep_steps += 1
+                ep_loss_sum += float(loss.item()) * len(idx)
+                ep_rows += len(idx)
+                ep_target_rows += int(active_np.sum())
+                ep_steps += 1
 
         val = evaluate_midlate_hap_sci_on_shards(student, init_model, val_shards, device, **eval_kw)
         ep_ckpt = out / f"student_mlhsd_{scope}_ep{ep}.cvfc"
