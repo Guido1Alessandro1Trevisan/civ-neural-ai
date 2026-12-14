@@ -1004,6 +1004,34 @@ def _extract_gen_metrics(rec: Mapping[str, Any]) -> Dict[str, Optional[float]]:
     }
 
 
+def extract_es_pop_wr_pct(summary: Mapping[str, Any], difficulty: Optional[str] = None) -> float:
+    """Fail-closed canonical pop_wr_pct reader for es_gen_summary.json (prevents Bugs #246/#250).
+
+    Never silently returns 0.0 on a missing/misnamed key (e.g. `win_rate_pct` vs `pop_wr_pct`).
+    """
+    if difficulty is None:
+        m = _extract_gen_metrics(summary)
+        if m.get("wr_pct") is None:
+            raise KeyError("Missing pop_health.pop_wr_pct / pop_wr_pct in ES generation summary")
+        return float(m["wr_pct"])
+    diff_key = str(difficulty).strip().lower()
+    by_diff = summary.get("by_difficulty")
+    if not isinstance(by_diff, Mapping) or diff_key not in by_diff:
+        raise KeyError(
+            f"Missing difficulty {diff_key!r} in es_gen_summary.by_difficulty "
+            f"(available={sorted(by_diff.keys()) if isinstance(by_diff, Mapping) else None})"
+        )
+    entry = by_diff[diff_key]
+    if not isinstance(entry, Mapping):
+        raise KeyError(f"Malformed by_difficulty[{diff_key!r}] entry: {type(entry).__name__}")
+    wr = entry.get("pop_wr_pct", entry.get("wr_pct"))
+    if wr is None:
+        raise KeyError(
+            f"Missing pop_wr_pct in by_difficulty[{diff_key!r}] (keys={sorted(entry.keys())})"
+        )
+    return float(wr)
+
+
 def summarize_es_generation_population(
     pair_summaries: Sequence[Mapping[str, Any]],
     *,

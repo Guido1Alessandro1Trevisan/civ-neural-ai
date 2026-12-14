@@ -1373,6 +1373,35 @@ def test_bug245_248_canonical_v26_engine_env_guardrail() -> None:
     assert forwarded["CIV5_FC_PATH2_TACTICS"] == "0"
 
 
+def test_bug250_extract_es_pop_wr_pct_by_difficulty() -> None:
+    """Bug #250: driver.py read nonexistent by_difficulty['emperor']['win_rate_pct'] -> 0.0% false abort.
+
+    Canonical helper `extract_es_pop_wr_pct` must read `pop_wr_pct` and fail closed on missing keys.
+    """
+    gsum = {
+        "pop_health": {"pop_wr_pct": 14.967},
+        "by_difficulty": {
+            "emperor": {"n_paired_games": 792, "wins": 189, "pop_wr_pct": 23.864},
+            "immortal": {"n_paired_games": 502, "wins": 37, "pop_wr_pct": 7.371},
+            "deity": {"n_paired_games": 216, "wins": 0, "pop_wr_pct": 0.0},
+        },
+    }
+    assert es.extract_es_pop_wr_pct(gsum) == pytest.approx(14.967)
+    assert es.extract_es_pop_wr_pct(gsum, "emperor") == pytest.approx(23.864)
+    assert es.extract_es_pop_wr_pct(gsum, "Emperor") == pytest.approx(23.864)
+    assert es.extract_es_pop_wr_pct(gsum, "immortal") == pytest.approx(7.371)
+    assert es.extract_es_pop_wr_pct(gsum, "deity") == pytest.approx(0.0)
+
+    # Fail closed on missing difficulty or missing pop_wr_pct (never silently return 0.0)
+    with pytest.raises(KeyError):
+        es.extract_es_pop_wr_pct(gsum, "king")
+    with pytest.raises(KeyError):
+        es.extract_es_pop_wr_pct({"by_difficulty": {"emperor": {"win_rate_pct": 23.864}}}, "emperor")
+    with pytest.raises(KeyError):
+        es.extract_es_pop_wr_pct({})
+
+
+
 
 
 
