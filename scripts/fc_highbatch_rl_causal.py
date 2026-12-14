@@ -622,6 +622,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     diff = str(args.difficulty or "king").strip().lower()
     expected_diff_id = DIFF_TO_ID[diff]
+    ens_path_raw = str(getattr(args, "ensemble_weights", "") or "").strip()
     if args.shards_dir:
         shards_dir = Path(args.shards_dir).resolve()
         shards = sorted(shards_dir.glob("shard_*.npz"))
