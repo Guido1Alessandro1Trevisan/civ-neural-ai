@@ -87,13 +87,35 @@ def test_fail_closed_discovery_verifies_sha_frontier_and_gates(tmp_path: Path):
         "cert_real": {"ok": True, "frontier": True, "cert_path": str(cp_ks)},
     }))
 
-    arms, diag = mod.discover_certified_arms(s1142, s1140, s1139, inc)
+    arms, diag = mod.discover_certified_arms(
+        s1142, s1140, s1139, inc,
+        arb1144_summary_path=tmp_path / "missing_1144.json",
+        arb1145_summary_path=tmp_path / "missing_1145.json",
+    )
     names = [a["name"] for a in arms]
     assert names == ["tight_awr_perm", "surgical_ss_conv", "ft_clampend_real"]
     assert diag["surgical_early_growth"]["cert_verified"] is False
     assert "sha_mismatch" in diag["surgical_early_growth"]["reason"]
     assert diag["ens4_kickstart_real"]["cert_verified"] is False
     assert diag["ens4_kickstart_real"]["reason"] == "cert_json_frontier_water_not_true"
+
+    # Verify arb1145 preference + surgical_early_defense discovery
+    ck_ed, cp_ed = _make_ckpt_and_cert("early_defense")
+    s1145 = tmp_path / "s1145.json"
+    s1145.write_text(json.dumps({
+        "ss_ready": False,
+        "eg_ready": False,
+        "ed_ready": True,
+        "arms": {"surgical_early_defense": {"cvfc": str(ck_ed)}},
+        "certs": {"surgical_early_defense": {"ok": True, "frontier": True, "cert_path": str(cp_ed)}},
+    }))
+    arms2, diag2 = mod.discover_certified_arms(
+        s1142, s1140, s1139, inc,
+        arb1144_summary_path=tmp_path / "missing_1144.json",
+        arb1145_summary_path=s1145,
+    )
+    assert [a["name"] for a in arms2] == ["tight_awr_perm", "surgical_early_defense", "surgical_ss_conv", "ft_clampend_real"]
+    assert diag2["surgical_early_defense"]["cert_verified"] is True
 
 
 def test_paired_stats_holm_and_mechanism_aggregation():

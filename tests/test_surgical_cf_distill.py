@@ -147,3 +147,87 @@ def test_margin_hinge_loss_zero_grad_above_cap():
     assert float(logits.grad[1, 1]) > 0.0
     assert float(logits.grad[1, 2]) == 0.0
 
+
+def test_identify_early_defense_targets_strict_gating():
+    """Verify early_defense targets suicidal besieged prod + affordable besieged gold defender, never Walls/Faith."""
+    n, k = 8, 6
+    sub = np.array([1, 1, 1, 1, 3, 3, 3, 1], dtype=np.int64)
+    turn = np.array([50, 50, 50, 50, 60, 60, 60, 150], dtype=np.int64)
+    cm = np.zeros((n, k), dtype=bool)
+    cm[:, :4] = True
+    cv = np.full((n, k), 5, dtype=np.int64)
+    cf = np.zeros((n, k, 16), dtype=np.float32)
+    ch = np.zeros(n, dtype=np.int64)
+
+    # Row 0: Besieged T50, chose World Wonder (idx 0: verb=5, feat[12]=1.10), has melee (idx 1, 4T) & ranged (idx 2, 5T) -> picks ranged idx=2!
+    cf[0, :4, 15] = 1.0
+    cf[0, 0, 12] = 1.10
+    cv[0, 1], cf[0, 1, 0], cf[0, 1, 9], cf[0, 1, 10] = 4, 0.16, 1.0, 0.0
+    cv[0, 2], cf[0, 2, 0], cf[0, 2, 9], cf[0, 2, 10] = 4, 0.20, 1.0, 0.5
+    ch[0] = 0
+
+    # Row 1: Besieged T50, chose Walls (idx 0: verb=5, feat[8..12]==0) -> MUST NOT TARGET!
+    cf[1, :4, 15] = 1.0
+    cv[1, 1], cf[1, 1, 0], cf[1, 1, 9], cf[1, 1, 10] = 4, 0.16, 1.0, 0.5
+    ch[1] = 0
+
+    # Row 2: Besieged T50, already chose combat unit (idx 1) -> MUST NOT TARGET!
+    cf[2, :4, 15] = 1.0
+    cv[2, 1], cf[2, 1, 0], cf[2, 1, 9], cf[2, 1, 10] = 4, 0.16, 1.0, 0.5
+    ch[2] = 1
+
+    # Row 3: Peaceful T50 (threatFlag=0.0), chose Wonder -> MUST NOT TARGET!
+    cf[3, 0, 12] = 1.10
+    cv[3, 1], cf[3, 1, 0], cf[3, 1, 9], cf[3, 1, 10] = 4, 0.16, 1.0, 0.5
+    ch[3] = 0
+
+    # Row 4: SUB_CITY_PURCHASE T60, besieged affordable gold defender (idx 2: feat[7]=1, feat[8]=1, feat[4]=0.4, feat[1]=0.65) -> TARGET idx=2, kind=5!
+    cf[4, 2, 0], cf[4, 2, 1], cf[4, 2, 4], cf[4, 2, 7], cf[4, 2, 8] = 1.65, 0.65, 0.4, 1.0, 1.0
+    ch[4] = 0
+
+    # Row 5: SUB_CITY_PURCHASE T60, besieged but costRatio=0.95 > 0.85 -> MUST NOT TARGET!
+    cf[5, 2, 0], cf[5, 2, 1], cf[5, 2, 4], cf[5, 2, 7], cf[5, 2, 8] = 1.65, 0.95, 0.4, 1.0, 1.0
+    ch[5] = 0
+
+    # Row 6: SUB_CITY_PURCHASE T60, Faith purchase (feat[4]=1.0) -> MUST NOT TARGET!
+    cf[6, 2, 0], cf[6, 2, 1], cf[6, 2, 4], cf[6, 2, 7], cf[6, 2, 8] = 1.95, 0.50, 1.0, 1.0, 1.0
+    ch[6] = 0
+
+    # Row 7: Besieged T150 (>120) -> MUST NOT TARGET!
+    cf[7, :4, 15] = 1.0
+    cf[7, 0, 12] = 1.10
+    cv[7, 1], cf[7, 1, 0], cf[7, 1, 9], cf[7, 1, 10] = 4, 0.16, 1.0, 0.5
+    ch[7] = 0
+
+    is_t, tgt_idx, kind = scf.identify_early_defense_targets(sub, turn, cm, cv, cf, ch)
+    assert is_t.tolist() == [True, False, False, False, True, False, False, False]
+    assert tgt_idx.tolist() == [2, -1, -1, -1, 2, -1, -1, -1]
+    assert kind.tolist() == [4, 0, 0, 0, 5, 0, 0, 0]
+
+
+def test_early_defense_gate_and_weight_interpolation():
+    import torch
+
+    good_ed = {
+        "non_target_kl": 0.0031,
+        "non_target_agree": 0.990,
+        "early_defense_prod_acc": 0.92,
+        "early_defense_purch_acc": 0.91,
+        "peace_prod_agree": 0.991,
+        "peace_purch_agree": 0.995,
+    }
+    assert scf.check_zero_collision_gate(good_ed, mode="early_defense")["passed"] is True
+
+    bad_ed = dict(good_ed, peace_purch_agree=0.95)
+    g = scf.check_zero_collision_gate(bad_ed, mode="early_defense")
+    assert g["passed"] is False
+    assert any("peace_purch_agree" in r for r in g["reasons"])
+
+    # Verify apply_weight_interpolation exact linear blend
+    m = torch.nn.Linear(2, 2, bias=False)
+    init_sd = {"weight": torch.zeros(2, 2)}
+    trained_sd = {"weight": torch.full((2, 2), 4.0)}
+    scf.apply_weight_interpolation(m, init_sd, trained_sd, 0.75)
+    assert torch.allclose(m.weight.detach(), torch.full((2, 2), 3.0))
+
+
