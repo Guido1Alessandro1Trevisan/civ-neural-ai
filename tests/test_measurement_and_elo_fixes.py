@@ -258,3 +258,20 @@ def test_current_learner_metrics_and_batch_discovery(tmp_path):
     (archive / "perm.npz").touch()
     assert _discover_latest_metrics_and_npz(tmp_path) == (metrics, batch)
     assert find_latest_training_batch(runs) == batch
+
+
+def test_referee_prefers_current_arb_metrics_without_borrowing_older_batches(tmp_path):
+    import os
+    from fc_referee_audit import _discover_latest_metrics_and_npz
+
+    runs = tmp_path / "runs"
+    old = runs / "v13_cfgrpo_ab" / "rl_awr" / "iter_0004"
+    live = runs / "arb1278_plan" / "rl" / "iter_0001"
+    for ts, folder in enumerate((old, live), start=1):
+        folder.mkdir(parents=True)
+        for name in ("metrics.json", "batch.npz"):
+            (folder / name).touch()
+            os.utime(folder / name, (ts, ts))
+    assert _discover_latest_metrics_and_npz(tmp_path) == (live / "metrics.json", live / "batch.npz")
+    (live / "batch.npz").unlink()
+    assert _discover_latest_metrics_and_npz(tmp_path) == (live / "metrics.json", None)

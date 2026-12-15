@@ -396,13 +396,18 @@ def dispatch_ready_queue_jobs(
                 # A cert can exit under set -e before the wave writes its own
                 # sentinel. Record the shell result independently. Never retry
                 # a vanished process or release a dependent on that basis.
-                if job.get("status") == "launched" and job.get("pid"):
+                # A detached child may publish its result after the recorded
+                # wrapper PID has disappeared. Only its own rc can settle it.
+                if job.get("status") in ("launched", "exited_unknown"):
                     result = job.get("queue_rc")
-                    if result and Path(result).is_file():
-                        rc = Path(result).read_text().strip()
+                    try:
+                        rc = Path(result).read_text().strip() if result else ""
+                    except (OSError, UnicodeError):
+                        rc = ""
+                    if rc.isascii() and rc.isdecimal():
                         job.update(status="completed" if rc == "0" else "failed", exit_code=rc)
                         changed = True
-                    else:
+                    elif job.get("status") == "launched" and job.get("pid"):
                         try:
                             os.kill(int(job["pid"]), 0)
                         except ProcessLookupError:

@@ -268,7 +268,7 @@ def _discover_latest_metrics_and_npz(repo_dir: Path) -> Tuple[Optional[Path], Op
     if not runs_dir.is_dir():
         return None, None
     patterns = ("online_rl/*/iter_*/metrics.json", "arch_factorial_*/train/*/iter_*/metrics.json",
-                "v*_*/rl_*/iter_*/metrics.json")
+                "v*_*/rl_*/iter_*/metrics.json", "arb*/rl/iter_*/metrics.json")
     candidates = (p for pattern in patterns for p in runs_dir.glob(pattern) if p.is_file())
     mp = max(candidates, key=lambda p: p.stat().st_mtime_ns, default=None)
     if mp is None:

@@ -664,11 +664,6 @@ def test_exp_queue_deterministic_dispatch_and_reserve_guard(tmp_path: Path) -> N
     assert sup.dispatch_ready_queue_jobs(runs, tmp_path, {"remaining_budget_usd": 330.0}, budget_halt_lock_path=halt, spawner=fake_spawn) == []
 
 
-
-
-
-
-
 def test_queue_observes_early_exit_without_relaunch(tmp_path):
     import os
     runs = tmp_path / "runs"
@@ -690,6 +685,42 @@ def test_queue_observes_early_exit_without_relaunch(tmp_path):
     assert not (runs / "gate.rc").exists()
     assert dependent.get("status", "queued") == "queued"
     assert tick() == []
+
+
+def test_queue_reconciles_late_detached_results_without_relaunch(tmp_path, monkeypatch):
+    runs = tmp_path / "runs"
+    runs.mkdir()
+    q = runs / "exp_queue.jsonl"
+    jobs = [
+        {"id": name, "pred_id": "p", "cmd": "true", "pid": 123,
+         "status": "launched", "queue_rc": str(runs / (name + ".rc"))}
+        for name in ("ok", "bad", "missing")
+    ]
+    q.write_text("".join(json.dumps(j) + "\n" for j in jobs))
+
+    def gone(pid, sig):
+        assert (pid, sig) == (123, 0)
+        raise ProcessLookupError
+
+    def tick():
+        assert sup.dispatch_ready_queue_jobs(
+            runs, tmp_path, {"remaining_budget_usd": 399},
+            budget_halt_lock_path=runs / "halt",
+            spawner=lambda *_: sys.exit("must never respawn"),
+        ) == []
+        return [json.loads(line) for line in q.read_text().splitlines()]
+
+    monkeypatch.setattr(sup.os, "kill", gone)
+    assert all(j["status"] == "exited_unknown" for j in tick())
+    # A detached child can publish the real result after the wrapper exits.
+    (runs / "ok.rc").write_text("0\n")
+    (runs / "bad.rc").write_text("17\n")
+    (runs / "missing.rc").touch()
+    ok, bad, missing = tick()
+    assert (ok["status"], ok["exit_code"]) == ("completed", "0")
+    assert (bad["status"], bad["exit_code"]) == ("failed", "17")
+    assert missing["status"] == "exited_unknown"
+    assert tick() == [ok, bad, missing]
 
 
 def test_certificate_scripts_do_not_shadow_stdlib_queue(tmp_path: Path) -> None:
