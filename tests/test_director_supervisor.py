@@ -1709,6 +1709,45 @@ def test_unlocked_reserve_floor_and_async_council_nonblocking(tmp_path: Path, mo
     assert spawned == []  # Healthy routine turn: zero background council spawned
 
 
+def test_council_readonly_cmd_self_heal_and_error_trace(tmp_path: Path, monkeypatch) -> None:
+    # Verify CLI flags that prevent Stage-1 max-turns and high-effort timeout failures
+    monkeypatch.setattr(council.shutil, "which", lambda name: f"/usr/bin/{name}")
+    c_cmd = council._resolve_readonly_cmd("claude", "audit", timeout_sec=120)
+    assert c_cmd is not None and "--max-turns" in c_cmd
+    assert int(c_cmd[c_cmd.index("--max-turns") + 1]) >= 24
+    cs_cmd = council._resolve_readonly_cmd("claude:sonnet", "audit", timeout_sec=120)
+    assert cs_cmd is not None and "--max-turns" in cs_cmd
+    assert int(cs_cmd[cs_cmd.index("--max-turns") + 1]) >= 24
+    x_cmd = council._resolve_readonly_cmd("codex", "audit", timeout_sec=120)
+    assert x_cmd is not None and 'model_reasoning_effort="medium"' in x_cmd
+    a_cmd = council._resolve_readonly_cmd("agy", "audit", timeout_sec=120)
+    assert a_cmd is not None and "--mode" in a_cmd and "plan" in a_cmd and "--effort" in a_cmd
+
+    # Verify fallback error trace preserves EVERY failed provider reason (not only the last one)
+    class _FakeProc:
+        def __init__(self, rc: int, out: str, err: str) -> None:
+            self.returncode = rc
+            self._out = out
+            self._err = err
+            self.pid = 99999
+
+        def communicate(self, timeout=None):
+            return self._out, self._err
+
+    def _fake_popen(cmd, **_kw):
+        if "codex" in cmd[0]:
+            return _FakeProc(1, "", "codex_fail_reason")
+        if "agy" in cmd[0]:
+            return _FakeProc(1, "", "agy_fail_reason")
+        return _FakeProc(1, "", "claude_fail_reason")
+
+    monkeypatch.setattr(council.subprocess, "Popen", _fake_popen)
+    ok, used, msg = council.default_council_agent_runner("codex", "audit", tmp_path, timeout_sec=60)
+    assert ok is False and used == "codex"
+    assert "codex_fail_reason" in msg and "agy_fail_reason" in msg and "claude_fail_reason" in msg
+
+
+
 
 
 

@@ -54,6 +54,7 @@ EVIDENCE_TAXONOMY_RULES = (
     "  - OPTIMIZATION_OPPORTUNITY: Measured compute/throughput/memory bottleneck.\n"
     "  - RESEARCH_HYPOTHESIS: Falsifiable prediction + proposed matched experiment.\n"
     "READ-ONLY ADVISORY MODE: Do NOT edit files, commit, push, or launch cloud VMs. "
+    "Keep file/grep tool calls concise (<=8 targeted reads) so you always emit a final written report within turn and time limits. "
     "Never invent bugs; returning 'NO_NEW_HIGH_SEVERITY_FINDINGS' is rewarded over speculation."
 )
 
@@ -470,16 +471,25 @@ def _resolve_readonly_cmd(provider: str, prompt: str, *, timeout_sec: int) -> Op
     p = provider.strip().lower()
     if p == "claude":
         exe = shutil.which("claude")
-        return [exe, "-p", prompt, "--max-turns", "12", "--permission-mode", "plan", "--allowedTools", "Read,Grep,Glob"] if exe else None
+        return [exe, "-p", prompt, "--max-turns", "24", "--permission-mode", "plan", "--allowedTools", "Read,Grep,Glob"] if exe else None
     if p == "claude:sonnet":
         exe = shutil.which("claude")
-        return [exe, "-p", prompt, "--model", "sonnet", "--max-turns", "12", "--permission-mode", "plan", "--allowedTools", "Read,Grep,Glob"] if exe else None
+        return [exe, "-p", prompt, "--model", "sonnet", "--max-turns", "24", "--permission-mode", "plan", "--allowedTools", "Read,Grep,Glob"] if exe else None
     if p == "codex":
         exe = shutil.which("codex")
-        return [exe, "exec", "--sandbox", "read-only", "--skip-git-repo-check", prompt] if exe else None
+        return [
+            exe,
+            "exec",
+            "-c",
+            'model_reasoning_effort="medium"',
+            "--sandbox",
+            "read-only",
+            "--skip-git-repo-check",
+            prompt,
+        ] if exe else None
     if p == "agy":
         exe = shutil.which("agy") or ("/home/guido/.local/bin/agy" if Path("/home/guido/.local/bin/agy").is_file() else None)
-        return [exe, "-p", prompt, "--sandbox", "--print-timeout", f"{int(timeout_sec)}s"] if exe else None
+        return [exe, "-p", prompt, "--mode", "plan", "--effort", "medium", "--sandbox", "--print-timeout", f"{int(timeout_sec)}s"] if exe else None
     return None
 
 
@@ -495,7 +505,7 @@ def default_council_agent_runner(
     if provider == "claude":
         base_order.append("claude:sonnet")
     fallbacks = base_order + [p for p in ("codex", "agy", "claude", "claude:sonnet") if p not in base_order]
-    last_err = ""
+    err_trace: List[str] = []
     env = dict(os.environ)
     local_bin = str(Path.home() / ".local" / "bin")
     if local_bin not in env.get("PATH", ""):
@@ -510,7 +520,7 @@ def default_council_agent_runner(
         per_try = int(rem_total) if idx == len(fallbacks) - 1 else max(25, int(min(rem_total, max(90.0, float(timeout_sec) * 0.60))))
         cmd = _resolve_readonly_cmd(cand, prompt, timeout_sec=per_try)
         if not cmd:
-            last_err = f"missing:{cand}"
+            err_trace.append(f"missing:{cand}")
             continue
         proc = None
         try:
@@ -536,20 +546,21 @@ def default_council_agent_runner(
                     proc.communicate(timeout=5)
                 except Exception:
                     pass
-            last_err = f"timeout:{cand}:{per_try}s"
+            err_trace.append(f"timeout:{cand}:{per_try}s")
             continue
         except OSError as exc:
-            last_err = f"os_error:{cand}:{exc}"
+            err_trace.append(f"os_error:{cand}:{exc}")
             continue
         text = (out or "").strip()
         err_marker = _text_looks_like_provider_error(text)
         if rc == 0 and text and err_marker is None:
             return True, cand, text[:12000]
-        if err_marker is not None:
-            last_err = f"provider_error:{cand}:{err_marker}:{text[:160]}"
+        if rc == 0 and err_marker is not None:
+            err_trace.append(f"provider_error:{cand}:{err_marker}:{text[:120]}")
         else:
-            last_err = f"rc={rc}:{cand}:{(err or out or '').strip()[:200]}"
-    return False, provider, f"COUNCIL_AGENT_FAILED: {last_err}"
+            err_trace.append(f"rc={rc}:{cand}:{(err or out or '').strip()[:160]}")
+    joined = " | ".join(err_trace) if err_trace else "no_providers_attempted"
+    return False, provider, f"COUNCIL_AGENT_FAILED: {joined[:480]}"
 
 
 def build_inline_research_critic_digest(
