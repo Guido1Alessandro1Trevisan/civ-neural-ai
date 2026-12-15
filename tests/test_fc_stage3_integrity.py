@@ -621,6 +621,8 @@ def test_explained_probe_never_substitutes_for_pass(tmp_path, monkeypatch, retry
     attempts = []
 
     def probe(td, *, seed, turn, map_name, **kw):
+        if kw.get("keep_fct1_out") is not None:
+            Path(kw["keep_fct1_out"]).write_bytes(b"mock")
         if seed == 5:
             attempts.append(turn)
         ok = seed != 5 or (retry == "pass" and turn == 45)
@@ -941,6 +943,8 @@ def test_bug219_post_turn_incoming_deal_extends_retry_ladder_and_still_fails_clo
     seen = []
 
     def fake_probe(td, *, seed, map_name, turn, **kw):
+        if kw.get("keep_fct1_out") is not None:
+            Path(kw["keep_fct1_out"]).write_bytes(b"mock")
         seen.append((seed, turn))
         if seed != 5:
             return {
@@ -1011,6 +1015,8 @@ def test_bug231_visible_city_positive_control_counts_explained_legit_reveal_prob
     import fc_local_fow_cert as cert
 
     def fake_probe(td, *, seed, map_name, turn, **kw):
+        if kw.get("keep_fct1_out") is not None:
+            Path(kw["keep_fct1_out"]).write_bytes(b"mock")
         if seed == 3 and turn == 99:
             return {
                 "seed": seed, "map": map_name, "t": turn, "passed": False,
