@@ -1668,6 +1668,67 @@ def test_official_win_survival_pure_outcome_fitness_and_win_dominance() -> None:
         es.compute_es_fitness({"official_win": False, "cap_lost": None}, fitness_mode="official_win_survival")
 
 
+def test_bug344_es_pair_map_origin_eliminates_difficulty_map_confounding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug #344 regression: 6 seeds/pair across 3 difficulties (2 seeds/diff) must cover all 9
+    (difficulty, map) cells evenly across pairs (not 0/44/44) while preserving identical +/- map
+    assignment per pair and across sub-pair chunks."""
+    import collections
+    from types import SimpleNamespace
+    import fc_eval
+
+    maps = ["Pangaea", "Continents", "Archipelago"]
+    args = SimpleNamespace(
+        binary="/bin/civ", db_path="/db", lua_root="/lua", tag="bug344_cov",
+        difficulty="king", difficulty_mix="emperor:0.33,immortal:0.34,deity:0.33",
+        maps=",".join(maps), seed_start=1947101, seeds_per_pair=6,
+        pair_seed_stride=6, noise_seed_base=124710, turns=330, game_timeout=0, workers_per_vm=64,
+    )
+    cells = collections.Counter()
+    for pair_idx in range(22):
+        g_start = es.pair_seed_start(args, pair_idx)
+        map_origin = es.pair_map_seed_origin(args, pair_idx, g_start)
+        assert map_origin <= g_start
+        segs = es.build_pair_eval_segments(args, chunk_seed_start=g_start, chunk_n_seeds=6, global_seed_start=g_start)
+        for diff, seg_s, seg_n in segs:
+            for s in range(seg_s, seg_s + seg_n):
+                mp = fc_eval.assign_map_for_seed(s, maps, map_origin)
+                cells[(diff, mp)] += 1
+
+    # All 9 (difficulty, map) cells covered with imbalance <= 1 opening across maps within each difficulty
+    assert len(cells) == 9
+    for diff in ("emperor", "immortal", "deity"):
+        counts = [cells[(diff, m)] for m in maps]
+        assert min(counts) >= 14, f"{diff} under-covered: {counts}"
+        assert max(counts) - min(counts) <= 1, f"{diff} map imbalance > 1: {counts}"
+
+    # Verify _run_pair_on_vm emits the rotated --global-seed-start per pair (same across segments within pair)
+    plus_ck = tmp_path / "p.cvfc"
+    minus_ck = tmp_path / "m.cvfc"
+    plus_ck.write_bytes(b"p")
+    minus_ck.write_bytes(b"m")
+    captured_cmds = []
+    monkeypatch.setattr(es.fc_eval_fleet, "_scp_to", lambda *a, **kw: None)
+    monkeypatch.setattr(es.fc_eval_fleet, "_scp_from", lambda ip, rem, loc: Path(loc).write_text("{}\n"))
+    monkeypatch.setattr(es.fc_eval_fleet, "_ssh_base", lambda ip, **kw: ["ssh", ip])
+    monkeypatch.setattr(es.fc_eval_fleet, "collect_forwarded_engine_env", lambda: {})
+    monkeypatch.setattr(
+        es.subprocess, "run",
+        lambda cmd, **kw: (captured_cmds.append(cmd[-1]), SimpleNamespace(returncode=0, stdout="", stderr=""))[1],
+    )
+    vm = {"name": "v1", "ip": "1.2.3.4", "remote_root": "/tmp/rr", "vcpus": 64}
+    origins = []
+    for pair_idx in range(3):
+        es._run_pair_on_vm(vm, pair_idx=pair_idx, plus_ckpt=plus_ck, minus_ckpt=minus_ck, args=args, out_dir=tmp_path)
+        g_start = es.pair_seed_start(args, pair_idx)
+        expected_origin = es.pair_map_seed_origin(args, pair_idx, g_start)
+        origins.append(expected_origin - g_start)
+        assert f"--global-seed-start {expected_origin}" in captured_cmds[-1]
+    assert set(origins) == {0, -1, -2}
+
+
+
 
 
 

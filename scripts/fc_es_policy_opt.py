@@ -2404,6 +2404,25 @@ def resolve_es_pair_chunks(args: argparse.Namespace) -> int:
     return req
 
 
+def pair_map_seed_origin(args: argparse.Namespace, pair_idx: int, pair_start_seed: int) -> int:
+    """Deterministic `--global-seed-start` origin for `fc_eval.assign_map_for_seed` that rotates
+    map phase across `(pair_idx, noise_seed_base)` while keeping `+`/`-` antithetic openings
+    and sub-pair chunks 100% identical.
+
+    Fixes Bug #344 (difficulty x map confounding): when a multi-difficulty pair assigns
+    contiguous segments shorter than `len(maps)` (e.g. 6 seeds across 3 difficulties -> 2
+    seeds/difficulty), anchoring `--global-seed-start` at `pair_start_seed` caused 0% sampling
+    of 3/9 `(difficulty, map)` cells (`Emperor/Pangaea`, `Immortal/Continents`, `Deity/Archipelago`)
+    across every pair and generation. Shifting the map origin by `(pair_idx + noise_seed_base) % len(maps)`
+    gives exact 9/9 joint coverage every 3 pairs with zero extra games.
+    """
+    maps = [m.strip() for m in str(getattr(args, "maps", "Pangaea,Continents,Archipelago") or "").split(",") if m.strip()]
+    n_maps = max(1, len(maps))
+    gen_phase = int(getattr(args, "noise_seed_base", 0) or 0)
+    phase = (int(pair_idx) + gen_phase) % n_maps
+    return int(pair_start_seed) - phase
+
+
 def plan_es_pair_chunks(
     pair_specs: Sequence[Tuple[int, int, Path, Path]],
     args: argparse.Namespace,
@@ -2505,6 +2524,7 @@ def _run_pair_on_vm(
     game_timeout = effective_es_game_timeout(args)
     eff_binary = vm.get("binary") or args.binary
     g_start = pair_seed_start(args, pair_idx) if global_seed_start is None else int(global_seed_start)
+    map_origin = pair_map_seed_origin(args, pair_idx, g_start)
     s_start = g_start if chunk_seed_start is None else int(chunk_seed_start)
     n_seeds = int(args.seeds_per_pair) if chunk_n_seeds is None else int(chunk_n_seeds)
     suffix = f"_c{chunk_idx}" if n_chunks > 1 else ""
@@ -2531,7 +2551,7 @@ def _run_pair_on_vm(
             f"--difficulties {es_difficulty(args)}",
             f"--maps {args.maps}",
             f"--seed-start {s_start}",
-            f"--global-seed-start {g_start}",
+            f"--global-seed-start {map_origin}",
             f"--n-seeds {n_seeds}",
             f"--turns {args.turns}",
             f"--timeout {game_timeout}",
@@ -2564,7 +2584,7 @@ def _run_pair_on_vm(
                 f"--difficulties {seg_diff}",
                 f"--maps {args.maps}",
                 f"--seed-start {seg_start}",
-                f"--global-seed-start {g_start}",
+                f"--global-seed-start {map_origin}",
                 f"--n-seeds {seg_n}",
                 f"--turns {args.turns}",
                 f"--timeout {seg_timeout}",
@@ -2603,7 +2623,7 @@ def _run_pair_on_vm(
                     f"--difficulties {seg_diff}",
                     f"--maps {args.maps}",
                     f"--seed-start {seg_start}",
-                    f"--global-seed-start {g_start}",
+                    f"--global-seed-start {map_origin}",
                     f"--n-seeds {seg_n}",
                     f"--turns {args.turns}",
                     f"--timeout {seg_timeout}",

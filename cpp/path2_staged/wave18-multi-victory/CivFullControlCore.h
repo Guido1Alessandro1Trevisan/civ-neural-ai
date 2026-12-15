@@ -3785,10 +3785,7 @@ inline int OwnUnitAttack100FoW(const CvUnit* pUnit,
     }
 
     if (pVisibleEnemy != NULL && pVisibleCity == NULL) {
-        iMod += pUnit->unitClassModifier(pVisibleEnemy->getUnitClassType());
-        if (!bRanged) {
-            iMod += pUnit->unitClassAttackModifier(pVisibleEnemy->getUnitClassType());
-        }
+        iMod += pUnit->unitClassAttackModifier(pVisibleEnemy->getUnitClassType());
         const UnitCombatTypes eCombat = pVisibleEnemy->getUnitCombatType();
         if (eCombat != NO_UNITCOMBAT) {
             iMod += pUnit->unitCombatModifier(eCombat);
