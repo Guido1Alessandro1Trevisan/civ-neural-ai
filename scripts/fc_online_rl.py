@@ -1572,26 +1572,49 @@ def merge_and_validate_npz_shards(
                 if "episode_id" in hdrs:
                     with np.load(p, allow_pickle=False) as z:
                         ep_col = np.asarray(z["episode_id"])
-                    if keep_n > 0 and keep_n < shard_n and int(ep_col[keep_n - 1]) == int(ep_col[keep_n]):
+                        seed_col = np.asarray(z["seed"]) if "seed" in hdrs else None
+                        diff_col = np.asarray(z["diff_id"]) if "diff_id" in hdrs else None
+                    if keep_n > 0 and keep_n < shard_n:
                         split_ep = int(ep_col[keep_n - 1])
-                        ep_start = keep_n - 1
-                        while ep_start > 0 and int(ep_col[ep_start - 1]) == split_ep:
-                            ep_start -= 1
-                        if ep_start > 0:
-                            keep_n = ep_start
-                            episode_boundary_cut = True
-                        elif accum_rows > 0:
-                            keep_n = 0
-                            episode_boundary_cut = True
-                        else:
-                            # Single episode alone exceeds cap: retain complete episode cleanly (never fake done=True)
-                            ep_end = keep_n
-                            while ep_end < shard_n and int(ep_col[ep_end]) == split_ep:
-                                ep_end += 1
-                            keep_n = ep_end
-                            episode_boundary_cut = True
-                            single_episode_exceeded_cap = True
+                        same_ep = int(ep_col[keep_n]) == split_ep
+                        same_grp = (
+                            seed_col is not None
+                            and diff_col is not None
+                            and int(seed_col[keep_n - 1]) == int(seed_col[keep_n])
+                            and int(diff_col[keep_n - 1]) == int(diff_col[keep_n])
+                        )
+                        if same_ep or same_grp:
+                            ep_start = keep_n - 1
+                            if same_grp and seed_col is not None and diff_col is not None:
+                                g_seed = int(seed_col[keep_n - 1])
+                                g_diff = int(diff_col[keep_n - 1])
+                                while ep_start > 0 and (
+                                    int(ep_col[ep_start - 1]) == split_ep
+                                    or (int(seed_col[ep_start - 1]) == g_seed and int(diff_col[ep_start - 1]) == g_diff)
+                                ):
+                                    ep_start -= 1
+                            else:
+                                while ep_start > 0 and int(ep_col[ep_start - 1]) == split_ep:
+                                    ep_start -= 1
+                            if ep_start > 0:
+                                keep_n = ep_start
+                                episode_boundary_cut = True
+                            elif accum_rows > 0:
+                                keep_n = 0
+                                episode_boundary_cut = True
+                            else:
+                                # Single episode/group alone exceeds cap: retain complete episode cleanly (never fake done=True)
+                                ep_end = keep_n
+                                while ep_end < shard_n and int(ep_col[ep_end]) == split_ep:
+                                    ep_end += 1
+                                keep_n = ep_end
+                                episode_boundary_cut = True
+                                single_episode_exceeded_cap = True
                     del ep_col
+                    if seed_col is not None:
+                        del seed_col
+                    if diff_col is not None:
+                        del diff_col
                 if keep_n > 0:
                     retained_spans.append((p, [(0, keep_n)], keep_n, shard_n, l_s, hdrs))
                     accum_rows += keep_n
@@ -5612,6 +5635,7 @@ def build_remote_stream_actor_command(
     scenario_bank_dir: str = "",
     scenario_share: float = 0.0,
     macro_eps: float = 0.0,
+    hold_complete_crn_groups: bool = False,
     save_sample_fct1: bool = False,
 ) -> str:
     """Build detached `nohup` SSH command launching persistent `fc_online_actor_worker.py --mode stream`."""
@@ -5621,6 +5645,7 @@ def build_remote_stream_actor_command(
     eng_env = build_engine_actor_env(prof, db_path=db_path, lua_path=lua_path)
     eng_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in eng_env.items())
     sample_flag = " --save-sample-fct1" if save_sample_fct1 else ""
+    hold_crn_flag = " --hold-complete-crn-groups" if (hold_complete_crn_groups and int(group_k) >= 2) else ""
     eff_macro_eps = max(0.0, min(0.25, float(macro_eps or 0.0)))
     macro_eps_flag = f" --macro-eps {eff_macro_eps:.4g}" if eff_macro_eps > 0.0 else ""
     scen_flag = (
@@ -5666,6 +5691,7 @@ def build_remote_stream_actor_command(
         f"--max-policy-lag {int(max_policy_lag)}"
         f"{scen_flag}"
         f"{macro_eps_flag}"
+        f"{hold_crn_flag}"
         f"{sample_flag} "
         f"</dev/null >>{shlex.quote(log_path)} 2>&1 & "
         f'pid=$!; echo "$pid" > {shlex.quote(pid_path)}; sleep 0.3; kill -0 "$pid" && echo "$pid"'
@@ -5788,6 +5814,7 @@ class OnlineRLConfig:
     scenario_bank_dir: str = ""
     scenario_share: float = 0.0
     macro_eps: float = 0.0
+    hold_complete_crn_groups: Optional[bool] = None
 
     def __post_init__(self) -> None:
         if self.mode not in VALID_MODES:
@@ -5838,6 +5865,10 @@ class OnlineRLConfig:
         )
         self.games_per_vm = max(1, int(self.games_per_vm))
         self.group_k = max(1, int(self.group_k))
+        if self.hold_complete_crn_groups is None:
+            self.hold_complete_crn_groups = bool(self.group_k >= 2 and float(self.crn_grpo_weight or 0.0) > 0.0)
+        else:
+            self.hold_complete_crn_groups = bool(self.hold_complete_crn_groups) and self.group_k >= 2
         self.seed_base = int(self.seed_base)
         self.claims_dir = Path(self.claims_dir)
         self.queue_path = Path(self.queue_path)
@@ -7248,6 +7279,7 @@ class OnlineRLLineage:
                     flush_decisions=self.config.stream_flush_decisions,
                     flush_sec=self.config.stream_flush_sec,
                     max_policy_lag=self.config.max_policy_lag,
+                    hold_complete_crn_groups=bool(self.config.hold_complete_crn_groups),
                     save_sample_fct1=bool(want_vgs_sample and vm_idx == 0),
                 )
                 try:
@@ -10800,6 +10832,19 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         help="Streaming actor max flush interval in seconds (default 25.0)",
     )
     parser.add_argument(
+        "--hold-complete-crn-groups",
+        dest="hold_complete_crn_groups",
+        action="store_true",
+        default=None,
+        help="Buffer streaming replicas by (policy_iter, seed) until all K replicas complete (auto-enabled when group_k>=2 and crn_grpo_weight>0)",
+    )
+    parser.add_argument(
+        "--no-hold-complete-crn-groups",
+        dest="hold_complete_crn_groups",
+        action="store_false",
+        help="Disable atomic CRN-group buffering in --actor-mode stream",
+    )
+    parser.add_argument(
         "--stream-poll-sec",
         type=float,
         default=DEFAULT_STREAM_POLL_SEC,
@@ -10924,6 +10969,7 @@ def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
         scenario_bank_dir=str(getattr(args, "scenario_bank_dir", "") or "").strip(),
         scenario_share=max(0.0, min(0.95, float(getattr(args, "scenario_share", 0.0) or 0.0))),
         macro_eps=max(0.0, min(0.25, float(getattr(args, "macro_eps", 0.0) or 0.0))),
+        hold_complete_crn_groups=getattr(args, "hold_complete_crn_groups", None),
     )
 
 

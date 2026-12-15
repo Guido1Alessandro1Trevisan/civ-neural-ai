@@ -2007,3 +2007,142 @@ def test_source_opening_survives_actor_pack_and_mixed_shards(tmp_path):
     train, val, _ = learner.build_stratified_seed_val_split(groups, val_frac=.2, rng_seed=33)
     assert len(train) and len(val)
     assert set(groups[train]).isdisjoint(groups[val])
+
+
+def test_streaming_hold_complete_crn_groups_eliminates_split_and_survival_bias(tmp_path):
+    """Regression test for streaming CRN-GRPO split bug (arb1190/arb1193 0-30% multi_ep_frac).
+
+    Without atomic CRN-group buffering, fast losing replicas (e.g. T90 cap loss) flush
+    into Chunk 1 while slow winning replicas (e.g. T280 Space win) of the SAME seed flush
+    into Chunk 2, yielding 0 complete K=4 groups per chunk (`crn_grpo_multi_ep_frac=0.0`).
+    With `hold_complete_crn_groups=True`, all K=4 replicas of every seed arrive together
+    in the same chunk (`crn_grpo_multi_ep_frac=1.0`), and a replica crash never deadlocks.
+    """
+    import collections
+    import time as _time
+
+    fake_bin = tmp_path / "civ5_fake"
+    fake_bin.write_bytes(b"fakebin")
+    fake_ckpt = tmp_path / "init.cvfc"
+    fake_ckpt.write_bytes(b"fakeckpt")
+    fake_db = tmp_path / "base.db"
+    fake_db.write_bytes(b"db")
+    fake_lua = tmp_path / "lua"
+    fake_lua.mkdir()
+
+    def _run_sim(hold_crn: bool, *, fail_one_replica: bool = False):
+        out_dir = tmp_path / f"sim_hold_{int(hold_crn)}_{int(fail_one_replica)}"
+        seen_per_seed = collections.defaultdict(int)
+        lock = __import__("threading").Lock()
+
+        def fake_runner(job, **_kw):
+            seed = int(job["seed"])
+            with lock:
+                rep_idx = seen_per_seed[seed]
+                seen_per_seed[seed] += 1
+            # Replicas 0,1 are fast losses (5ms); replicas 2,3 are slow wins (90ms)
+            if rep_idx >= 2:
+                _time.sleep(0.09)
+            else:
+                _time.sleep(0.005)
+            if fail_one_replica and rep_idx == 3 and seed == 1600001:
+                raise RuntimeError("simulated worker crash on replica 3")
+            recs = _make_sample_records(episode_id=int(job["episode_id"]), seed=seed)
+            return {
+                "seed": seed,
+                "episode_id": int(job["episode_id"]),
+                "difficulty": str(job.get("difficulty", "emperor")),
+                "map": str(job.get("map", "Pangaea.lua")),
+                "cp_leak": 0,
+                "ok": True,
+                "rc": 0,
+                "official_win": 1 if rep_idx >= 2 else 0,
+                "end_turn": 280 if rep_idx >= 2 else 90,
+                "recs": recs,
+            }
+
+        summary = worker.run_streaming_actor(
+            binary=str(fake_bin),
+            checkpoint=str(fake_ckpt),
+            db_path=str(fake_db),
+            lua_path=str(fake_lua),
+            out_dir=out_dir,
+            mix_spec={"difficulty_weights": {"emperor": 1.0}},
+            workers=16,
+            group_k=4,
+            seed_base=1600001,
+            iteration=1,
+            vm_index=0,
+            flush_games=4,
+            flush_decisions=100_000,
+            flush_sec=30.0,
+            max_games=16,  # 4 seeds x 4 replicas
+            hold_complete_crn_groups=hold_crn,
+            enforce_physical_cap=False,
+            game_runner_fn=fake_runner,
+        )
+        chunks = sorted((out_dir / "chunks").glob("chunk_*.npz"))
+        chunk_group_counts = []
+        for cp in chunks:
+            with np.load(cp, allow_pickle=False) as z:
+                ep = z["episode_id"]
+                _, idx = np.unique(ep, return_index=True)
+                counts = collections.Counter(z["seed"][idx].tolist())
+                chunk_group_counts.append(dict(counts))
+        return summary, chunk_group_counts
+
+    # 1. Without hold_complete_crn_groups: Chunk 1 gets fast losses across different seeds (0 complete K=4 groups!)
+    _s_off, counts_off = _run_sim(hold_crn=False)
+    assert counts_off, "expected flushed chunks"
+    assert all(cnt < 4 for cnt in counts_off[0].values()), (
+        f"Expected unbuffered Chunk 1 to split K=4 seeds by completion time, got {counts_off[0]}"
+    )
+
+    # 2. With hold_complete_crn_groups=True: EVERY chunk has 100% complete K=4 same-seed groups!
+    s_on, counts_on = _run_sim(hold_crn=True)
+    assert s_on["hold_complete_crn_groups"] is True
+    assert s_on["crn_groups_completed"] == 4
+    assert sum(len(ch) for ch in counts_on) == 4
+    for ch in counts_on:
+        assert all(cnt == 4 for cnt in ch.values()), (
+            f"Every flushed chunk must contain strictly complete K=4 seed groups, got {counts_on}"
+        )
+
+    # 3. A single simulated crash inside a K=4 group releases the remaining 3 replicas cleanly (zero deadlock!)
+    s_fail, counts_fail = _run_sim(hold_crn=True, fail_one_replica=True)
+    assert s_fail["failed_games"] == 1
+    assert s_fail["games_completed"] == 15
+    assert s_fail["crn_groups_completed"] == 4
+    total_eps = sum(sum(c.values()) for c in counts_fail)
+    assert total_eps == 15
+
+    # 4. OnlineRLConfig auto-enables hold_complete_crn_groups when group_k>=2 and crn_grpo_weight>0
+    cfg_auto = online_rl.OnlineRLConfig(
+        lineage_id="test_auto_crn_hold",
+        actor_mode="stream",
+        binary=str(fake_bin),
+        init_cvfc=str(fake_ckpt),
+        work_dir=tmp_path / "auto_crn",
+        claims_dir=tmp_path / "claims",
+        group_k=4,
+        crn_grpo_weight=0.60,
+        dry_run=True,
+    )
+    assert cfg_auto.hold_complete_crn_groups is True
+    cmd = online_rl.build_remote_stream_actor_command(
+        worker_script="worker.py",
+        binary=str(fake_bin),
+        checkpoint=str(fake_ckpt),
+        hot_reload_dir="/tmp/hr",
+        out_dir="/tmp/out",
+        stop_file="/tmp/stop",
+        worker_cap=16,
+        mix_spec_json="{}",
+        lineage_id="test_auto_crn_hold",
+        iteration=1,
+        vm_index=0,
+        group_k=4,
+        hold_complete_crn_groups=True,
+    )
+    assert "--hold-complete-crn-groups" in cmd
+

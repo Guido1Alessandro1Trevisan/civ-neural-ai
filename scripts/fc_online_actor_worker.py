@@ -3553,6 +3553,7 @@ def run_streaming_actor(
     max_games: int = 0,
     scenario_bank_dir: Optional[Union[str, Path]] = None,
     scenario_share: float = 0.0,
+    hold_complete_crn_groups: bool = False,
     enforce_physical_cap: bool = True,
     game_runner_fn: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
@@ -3616,6 +3617,7 @@ def run_streaming_actor(
     eff_bp_sleep = max(0.01, float(backpressure_sleep_sec))
     eff_max_games = max(0, int(max_games))
     eff_group_k = max(1, int(group_k))
+    eff_hold_crn = bool(hold_complete_crn_groups) and eff_group_k >= 2
     if eff_max_games > 0:
         worker_cap = min(worker_cap, eff_max_games)
 
@@ -3690,6 +3692,11 @@ def run_streaming_actor(
 
     # Completed games bucketed by policy_iter so stale chunks never contaminate fresh weights
     buckets: Dict[int, Dict[str, Any]] = {}
+    # Optional atomic CRN-group completion buffer: holds (policy_iter, seed, diff, is_scenario)
+    # replicas until all launched replicas finish so fast losses & slow wins of the same seed
+    # land in the exact same chunk and training iteration (fixing 0-30% streaming CRN-GRPO fallback).
+    crn_groups: Dict[Tuple[int, int, str, bool], Dict[str, Any]] = {}
+    crn_groups_completed = 0
     flushed_chunks: List[Dict[str, Any]] = []
     launched_games = 0
     completed_games = 0
@@ -3971,6 +3978,52 @@ def run_streaming_actor(
         flushed_chunks.append(chunk_meta)
         return chunk_meta
 
+    def _append_to_bucket(
+        p_iter: int,
+        ckpt_sha: str,
+        games_list: Sequence[Dict[str, Any]],
+        recs_list: Sequence[Dict[str, Any]],
+        sample_gz: str = "",
+    ) -> None:
+        if not games_list:
+            return
+        b = buckets.get(p_iter)
+        if b is None:
+            b = {
+                "games": [],
+                "recs": [],
+                "decisions": 0,
+                "ckpt_sha256": str(ckpt_sha),
+                "first_ts": time.monotonic(),
+                "sample_fct1_gz": "",
+            }
+            buckets[p_iter] = b
+        else:
+            b["ckpt_sha256"] = str(ckpt_sha) or b["ckpt_sha256"]
+        if sample_gz and not b["sample_fct1_gz"]:
+            b["sample_fct1_gz"] = str(sample_gz)
+        b["games"].extend(games_list)
+        b["recs"].extend(recs_list)
+        b["decisions"] += len(recs_list)
+
+    def _release_crn_group_if_ready(crn_key: Tuple[int, int, str, bool]) -> None:
+        nonlocal crn_groups_completed
+        grp = crn_groups.get(crn_key)
+        if grp is None:
+            return
+        if len(grp["games"]) + int(grp["failed"]) < int(grp["expected"]):
+            return
+        crn_groups.pop(crn_key, None)
+        if grp["games"]:
+            crn_groups_completed += 1
+            _append_to_bucket(
+                int(grp["policy_iter"]),
+                str(grp["ckpt_sha256"]),
+                grp["games"],
+                grp["recs"],
+                str(grp.get("sample_fct1_gz") or ""),
+            )
+
     in_flight: Dict[concurrent.futures.Future, Dict[str, Any]] = {}
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=worker_cap) as ex:
@@ -4012,46 +4065,96 @@ def run_streaming_actor(
                                 b_old = buckets.get(stale_pi)
                                 if b_old and sum(max(0, int(g.get("cp_leak", 0) or 0)) for g in b_old["games"]) == 0:
                                     buckets.pop(stale_pi, None)
+                            for stale_gk in [
+                                gk for gk in list(crn_groups.keys()) if gk[0] < cur_policy_iter - eff_max_policy_lag or gk[0] > cur_policy_iter
+                            ]:
+                                g_old = crn_groups.get(stale_gk)
+                                if g_old and sum(max(0, int(g.get("cp_leak", 0) or 0)) for g in g_old["games"]) == 0:
+                                    crn_groups.pop(stale_gk, None)
                     last_hr_sig = hr_sig
                     if eff_max_pending_chunks > 0 and _pending_chunk_count() >= eff_max_pending_chunks:
                         break
+                    # When holding complete CRN groups on a pool with >= K cores, launch all K
+                    # replicas of a seed atomically on the same policy_iter so hot-reloads never
+                    # split a seed group mid-launch.
+                    slots_free = worker_cap - len(in_flight)
+                    rem_allowed = (eff_max_games - launched_games) if eff_max_games > 0 else slots_free
+                    want_batch = 1
+                    if eff_hold_crn and worker_cap >= eff_group_k:
+                        need_k = min(eff_group_k, rem_allowed)
+                        if slots_free < need_k:
+                            break
+                        want_batch = need_k
                     if target_scen_cores > 0:
                         in_flight_scen = sum(1 for m in in_flight.values() if bool(m.get("is_scenario")))
-                        if in_flight_scen < target_scen_cores:
-                            if not pending_scen_jobs:
-                                _refill_jobs(hr["mix_spec"], scenario_only=True)
-                            job = pending_scen_jobs.pop(0)
-                        else:
-                            if not pending_jobs:
-                                _refill_jobs(hr["mix_spec"], scenario_only=False)
-                            job = pending_jobs.pop(0)
+                        use_scen = in_flight_scen < target_scen_cores
+                        q = pending_scen_jobs if use_scen else pending_jobs
+                        while len(q) < want_batch:
+                            _refill_jobs(hr["mix_spec"], scenario_only=use_scen)
                     else:
-                        if not pending_jobs:
+                        q = pending_jobs
+                        while len(q) < want_batch:
                             _refill_jobs(hr["mix_spec"])
-                        job = pending_jobs.pop(0)
-                    fut = ex.submit(
-                        runner,
-                        job,
-                        binary=eff_binary,
-                        checkpoint=str(hr["checkpoint"]),
-                        db_path=str(db_path),
-                        lua_path=str(lua_path),
-                        lua_flags=lua_flags,
-                        engine_profile=eff_profile,
-                        gamma_turn=float(gamma_turn),
-                        unit_keep_prob=float(eff_unit_keep_prob),
-                        micro_keep_prob=float(eff_micro_keep_prob),
-                        sample_fct1_out=sample_out,
-                        sample_lock=sample_lock,
-                    )
-                    in_flight[fut] = {
-                        "policy_iter": int(hr["policy_iter"]),
-                        "ckpt_sha256": str(hr["ckpt_sha256"]),
-                        "checkpoint": str(hr["checkpoint"]),
-                        "launched_at": time.monotonic(),
-                        "is_scenario": bool(job.get("is_scenario", False)),
-                    }
-                    launched_games += 1
+                    batch_jobs: List[Dict[str, Any]] = [q.pop(0)]
+                    if want_batch > 1:
+                        s0 = int(batch_jobs[0]["seed"])
+                        d0 = str(batch_jobs[0].get("difficulty", ""))
+                        sc0 = bool(batch_jobs[0].get("is_scenario", False))
+                        while len(batch_jobs) < want_batch and q:
+                            nxt = q[0]
+                            if (
+                                int(nxt["seed"]) == s0
+                                and str(nxt.get("difficulty", "")) == d0
+                                and bool(nxt.get("is_scenario", False)) == sc0
+                            ):
+                                batch_jobs.append(q.pop(0))
+                            else:
+                                break
+                    for job in batch_jobs:
+                        crn_key = (
+                            int(hr["policy_iter"]),
+                            int(job["seed"]),
+                            str(job.get("difficulty", "")),
+                            bool(job.get("is_scenario", False)),
+                        )
+                        if eff_hold_crn:
+                            grp = crn_groups.get(crn_key)
+                            if grp is None:
+                                grp = {
+                                    "policy_iter": int(hr["policy_iter"]),
+                                    "ckpt_sha256": str(hr["ckpt_sha256"]),
+                                    "expected": 0,
+                                    "failed": 0,
+                                    "games": [],
+                                    "recs": [],
+                                    "sample_fct1_gz": "",
+                                }
+                                crn_groups[crn_key] = grp
+                            grp["expected"] = int(grp["expected"]) + 1
+                        fut = ex.submit(
+                            runner,
+                            job,
+                            binary=eff_binary,
+                            checkpoint=str(hr["checkpoint"]),
+                            db_path=str(db_path),
+                            lua_path=str(lua_path),
+                            lua_flags=lua_flags,
+                            engine_profile=eff_profile,
+                            gamma_turn=float(gamma_turn),
+                            unit_keep_prob=float(eff_unit_keep_prob),
+                            micro_keep_prob=float(eff_micro_keep_prob),
+                            sample_fct1_out=sample_out,
+                            sample_lock=sample_lock,
+                        )
+                        in_flight[fut] = {
+                            "policy_iter": int(hr["policy_iter"]),
+                            "ckpt_sha256": str(hr["ckpt_sha256"]),
+                            "checkpoint": str(hr["checkpoint"]),
+                            "launched_at": time.monotonic(),
+                            "is_scenario": bool(job.get("is_scenario", False)),
+                            "crn_key": crn_key,
+                        }
+                        launched_games += 1
 
             if hr_dir is not None:
                 _prune_old_hot_reload_ckpts(hr_dir, keep_latest=3, protected_names=[default_ckpt_p.name])
@@ -4094,10 +4197,14 @@ def run_streaming_actor(
                     meta = in_flight.pop(fut)
                     # Refill the vacated core BEFORE packing/flushing to keep 100% core saturation
                     _submit_up_to_cap()
+                    crn_key = meta.get("crn_key")
                     try:
                         res = fut.result()
                     except Exception as exc:
                         failed_games += 1
+                        if eff_hold_crn and crn_key in crn_groups:
+                            crn_groups[crn_key]["failed"] = int(crn_groups[crn_key]["failed"]) + 1
+                            _release_crn_group_if_ready(crn_key)
                         print(
                             f"[fc_online_actor_worker] WARN: streaming game future failed "
                             f"(failed_games={failed_games}, policy_iter={meta.get('policy_iter')}): "
@@ -4107,29 +4214,25 @@ def run_streaming_actor(
                         continue
                     recs = res.pop("recs", [])
                     p_iter = int(meta["policy_iter"])
-                    b = buckets.get(p_iter)
-                    if b is None:
-                        b = {
-                            "games": [],
-                            "recs": [],
-                            "decisions": 0,
-                            "ckpt_sha256": str(meta["ckpt_sha256"]),
-                            "first_ts": time.monotonic(),
-                            "sample_fct1_gz": "",
-                        }
-                        buckets[p_iter] = b
-                    else:
-                        b["ckpt_sha256"] = str(meta["ckpt_sha256"]) or b["ckpt_sha256"]
-                    if res.get("sample_fct1_gz") and not b["sample_fct1_gz"]:
-                        b["sample_fct1_gz"] = str(res["sample_fct1_gz"])
                     if "is_scenario" not in res:
                         res["is_scenario"] = bool(meta.get("is_scenario", False))
-                    b["games"].append(res)
-                    b["recs"].extend(recs)
-                    b["decisions"] += len(recs)
                     completed_games += 1
                     if int(res.get("cp_leak", 0) or 0) > 0:
+                        if eff_hold_crn and crn_key in crn_groups:
+                            crn_groups[crn_key]["failed"] = int(crn_groups[crn_key]["failed"]) + 1
+                            _release_crn_group_if_ready(crn_key)
+                        _append_to_bucket(p_iter, str(meta["ckpt_sha256"]), [res], recs, str(res.get("sample_fct1_gz") or ""))
                         _flush_bucket(p_iter)
+                    elif eff_hold_crn and crn_key in crn_groups:
+                        grp = crn_groups[crn_key]
+                        grp["ckpt_sha256"] = str(meta["ckpt_sha256"]) or grp["ckpt_sha256"]
+                        if res.get("sample_fct1_gz") and not grp["sample_fct1_gz"]:
+                            grp["sample_fct1_gz"] = str(res["sample_fct1_gz"])
+                        grp["games"].append(res)
+                        grp["recs"].extend(recs)
+                        _release_crn_group_if_ready(crn_key)
+                    else:
+                        _append_to_bucket(p_iter, str(meta["ckpt_sha256"]), [res], recs, str(res.get("sample_fct1_gz") or ""))
 
                 now_after = time.monotonic()
                 to_flush = [
@@ -4144,7 +4247,17 @@ def run_streaming_actor(
 
                 _submit_up_to_cap()
 
-        # Drain & flush all remaining buffered games cleanly before exit
+        # Drain & flush all remaining buffered CRN groups and buckets cleanly before exit
+        for crn_key in sorted(list(crn_groups.keys())):
+            grp = crn_groups.pop(crn_key, None)
+            if grp and grp["games"]:
+                _append_to_bucket(
+                    int(grp["policy_iter"]),
+                    str(grp["ckpt_sha256"]),
+                    grp["games"],
+                    grp["recs"],
+                    str(grp.get("sample_fct1_gz") or ""),
+                )
         for p_iter in sorted(list(buckets.keys())):
             _flush_bucket(p_iter)
         _persist_cursor()
@@ -4174,6 +4287,8 @@ def run_streaming_actor(
         "decisions": int(total_decisions),
         "cp_leak": int(total_cp_leak),
         "chunks_flushed": len(flushed_chunks),
+        "hold_complete_crn_groups": bool(eff_hold_crn),
+        "crn_groups_completed": int(crn_groups_completed),
         "stale_chunks_pruned": int(stale_chunks_pruned),
         "space_chunks_evicted": int(space_chunks_evicted),
         "flush_os_errors": int(flush_os_errors),
@@ -4255,6 +4370,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--engine-profile", choices=("auto", *VALID_ENGINE_PROFILES), default="auto")
     ap.add_argument("--scenario-bank-dir", default="", help="Optional causal scenario-bank directory with manifest.json + saves/")
     ap.add_argument("--scenario-share", type=float, default=0.0, help="Fraction of CRN seed groups drawn from --scenario-bank-dir (0.0..0.95)")
+    ap.add_argument(
+        "--hold-complete-crn-groups",
+        action="store_true",
+        help="Buffer streaming replicas by (policy_iter, seed) until all K replicas complete before flushing into chunks (prevents fast-loss/slow-win CRN group splitting)",
+    )
     ap.add_argument("--save-sample-fct1", action="store_true")
     return ap
 
@@ -4321,6 +4441,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             max_games=int(args.max_games),
             scenario_bank_dir=(str(getattr(args, "scenario_bank_dir", "") or "").strip() or None),
             scenario_share=float(getattr(args, "scenario_share", 0.0) or 0.0),
+            hold_complete_crn_groups=bool(getattr(args, "hold_complete_crn_groups", False)),
         )
         print(json.dumps(summary, separators=(",", ":")), flush=True)
         return 0
