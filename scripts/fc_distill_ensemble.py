@@ -42,6 +42,7 @@ for _p in (str(SCRIPTS_DIR), str(SRC_ROOT)):
         sys.path.insert(0, _p)
 
 from civ_ai.civ5.models.pure_civformer import (  # noqa: E402
+    SUBSYSTEM_NAMES as MODEL_SUBSYSTEM_NAMES,
     PureCivFormer,
     export_cvfc_binary,
     load_cvfc_binary,
@@ -71,23 +72,7 @@ DISTILL_KEYS: Tuple[str, ...] = (
     "cf_group_id",
 )
 
-SUBSYSTEM_NAMES: Dict[int, str] = {
-    0: "SUB_RESEARCH",
-    1: "SUB_POLICY_CIVICS",
-    2: "SUB_CITY_PRODUCTION",
-    3: "SUB_CITY_PURCHASE",
-    4: "SUB_CITY_CITIZENS",
-    5: "SUB_UNIT_ORDER",
-    6: "SUB_CITY_COMBAT",
-    7: "SUB_PROMOTION",
-    8: "SUB_DIPLOMACY_PROACTIVE",
-    9: "SUB_DIPLOMACY_RESPONSE",
-    10: "SUB_ESPIONAGE",
-    11: "SUB_TRADE_ROUTE",
-    12: "SUB_DIPLOMACY_DECLARE",
-    13: "SUB_RELIGION",
-    14: "SUB_CITY_CONQUEST",
-}
+SUBSYSTEM_NAMES = dict(enumerate(MODEL_SUBSYSTEM_NAMES))
 
 
 def _autocast_ctx(device: str | torch.device, enabled: bool):

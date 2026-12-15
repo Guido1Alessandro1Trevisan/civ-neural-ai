@@ -1,6 +1,7 @@
 """Tests for scripts/fc_distill_ensemble.py (exact prob-mode KL parity, varlen L=192, export)."""
 from __future__ import annotations
 
+import re
 import sys
 from pathlib import Path
 
@@ -14,6 +15,29 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 
 import fc_distill_ensemble as de  # noqa: E402
 from civ_ai.civ5.models.pure_civformer import load_cvfc_binary  # noqa: E402
+
+
+def test_holdout_report_matches_engine_subsystem_ids(monkeypatch):
+    """Give each engine subsystem a distinct count so swapped names are observable."""
+    header = (REPO_ROOT / "cpp/policy/CivFullControlCore.h").read_text()
+    enum = header.split("enum Subsystem {", 1)[1].split("};", 1)[0]
+    ids = {name: int(i) for name, i in re.findall(r"(SUB_\w+)\s*=\s*(\d+)", enum)}
+    assert ids.pop("SUB_COUNT") == len(ids) == 15
+    subs = np.repeat(np.arange(len(ids)), np.arange(1, len(ids) + 1))
+    monkeypatch.setattr(de, "load_non_singleton_rows_from_shard",
+                        lambda *a, **kw: {"sub_id": subs})
+
+    def forward(model, data, idx, **kwargs):
+        logits = torch.zeros(len(idx), 2)
+        return logits, torch.ones_like(logits, dtype=torch.bool)
+
+    monkeypatch.setattr(de, "_forward_logits_batch", forward)
+    model = torch.nn.Identity()
+    result = de.evaluate_student_against_ensemble(
+        model, [model], [Path("synthetic")], device=torch.device("cpu"), batch_size=32
+    )
+    counts = {name: row["n"] for name, row in result["per_sub"].items()}
+    assert counts == {name: i + 1 for name, i in ids.items()}
 
 
 def test_ensemble_prob_target_and_kl_exact_zero():
