@@ -43,8 +43,9 @@ OWNER = "track1_v26_varlen_build"
 CLAIM_TTL = 2400
 CANDIDATE_BUILD_VMS: List[Tuple[str, str]] = [
     ("civ5-rl-train-1", "us-central1-a"),
-    ("civ5-rl-exp3", "us-central1-b"),
     ("civ5-rl-exp2", "us-east1-b"),
+    ("civ5-rl-exp4", "us-east4-a"),
+    ("civ5-rl-exp3", "us-central1-b"),
 ]
 SEED_SOURCE_VM: Tuple[str, str] = ("civ5-rl-train-1", "us-central1-a")
 
@@ -81,17 +82,23 @@ def list_claims() -> Dict[str, Any]:
     return json.loads(r.stdout or "{}")
 
 
-def pick_unclaimed_vm(req_vm: Optional[str], req_zone: Optional[str]) -> Tuple[str, str]:
+def pick_unclaimed_vm(
+    req_vm: Optional[str], req_zone: Optional[str], exclude: Optional[set[str]] = None
+) -> Tuple[str, str]:
     claims = list_claims()
+    excluded = exclude or set()
     if req_vm:
         if req_vm in claims:
             raise RuntimeError(f"Requested VM {req_vm} is already claimed: {claims[req_vm]}")
         zone = req_zone or next((z for v, z in CANDIDATE_BUILD_VMS if v == req_vm), "us-central1-a")
         return req_vm, zone
     for vm, zone in CANDIDATE_BUILD_VMS:
-        if vm not in claims:
+        if vm not in claims and vm not in excluded:
             return vm, zone
-    raise RuntimeError(f"All candidate Debian-12 build VMs are currently claimed: {list(claims.keys())}")
+    raise RuntimeError(
+        f"All candidate Debian-12 build VMs are currently claimed or failed start: "
+        f"claimed={list(claims.keys())} excluded={sorted(excluded)}"
+    )
 
 
 def claim_vm(vm: str, note: str) -> None:
@@ -1243,11 +1250,27 @@ def main() -> int:
     )
     args = ap.parse_args()
 
-    vm, zone = pick_unclaimed_vm(args.vm, args.zone)
-    print(f"[v26_varlen] Selected unclaimed build VM: {vm} ({zone})", flush=True)
-    claim_vm(vm, "Track 1: Build and Gate-0 verify v26_varlen dynamic entity binary")
+    failed_vms: set[str] = set()
+    vm = zone = ip = ""
+    while True:
+        vm, zone = pick_unclaimed_vm(args.vm, args.zone, exclude=failed_vms)
+        print(f"[v26_varlen] Selected unclaimed build VM: {vm} ({zone})", flush=True)
+        claim_vm(vm, "Track 1: Build and Gate-0 verify v26_varlen dynamic entity binary")
+        try:
+            ip = start_vm_wait_ssh(vm, zone)
+            break
+        except Exception as exc:
+            print(f"[v26_varlen] Start failed on {vm} ({zone}): {exc}", flush=True)
+            try:
+                stop_vm_verify(vm, zone)
+            finally:
+                release_vm(vm)
+            if args.vm:
+                raise
+            failed_vms.add(vm)
+            print(f"[v26_varlen] Falling back to next unclaimed build VM (excluding {sorted(failed_vms)})...", flush=True)
+
     try:
-        ip = start_vm_wait_ssh(vm, zone)
         build_and_verify(
             ip,
             vm,
