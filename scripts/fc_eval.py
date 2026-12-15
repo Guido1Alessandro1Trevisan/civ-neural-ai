@@ -2599,7 +2599,22 @@ _PAIR_CONTEXT = ("map", "engine_hash", "db_hash", "lua_hash", "major_civs",
                  "major_leaders", "seat_civ", "seat_leader")
 
 
-def _complete_official_panel(rows: Sequence[Mapping[str, Any]]) -> bool:
+def _row_horizon_ended(row: Mapping[str, Any], allow_truncated_horizon_turns: Optional[int] = None) -> bool:
+    """Return True if row ended officially, or cleanly reached an explicit short-horizon cap (<330T)."""
+    if row.get("official_ended") is True:
+        return True
+    if allow_truncated_horizon_turns is not None and int(allow_truncated_horizon_turns) < 330:
+        end_turn = row.get("end_turn")
+        if type(end_turn) is int and end_turn >= int(allow_truncated_horizon_turns):
+            return True
+    return False
+
+
+def _complete_official_panel(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    allow_truncated_horizon_turns: Optional[int] = None,
+) -> bool:
     """Require one pinned build and an auditable, completed outcome on every opening."""
     if not rows:
         return False
@@ -2607,7 +2622,7 @@ def _complete_official_panel(rows: Sequence[Mapping[str, Any]]) -> bool:
         if (any(not r.get(k) for k in _PAIR_CONTEXT)
                 or any(r[k] != rows[0][k] for k in ("engine_hash", "db_hash", "lua_hash"))
                 or type(r.get("seed")) is not int or type(r.get("seat")) is not int
-                or not r.get("difficulty") or r.get("official_ended") is not True
+                or not r.get("difficulty") or not _row_horizon_ended(r, allow_truncated_horizon_turns)
                 or type(r.get("official_win")) is not bool or type(r.get("non_time_win")) is not bool
                 or r.get("unhandled") != 0 or r.get("neural_ownership_pct") != 100
                 or r.get("missing_audit") is not False or r.get("summary_valid") is not True):
@@ -2617,14 +2632,14 @@ def _complete_official_panel(rows: Sequence[Mapping[str, Any]]) -> bool:
 
 def validate_matched_panel(
     arms: Mapping[str, Sequence[Mapping[str, Any]]], *, seeds: range, difficulty: str,
-    engine_hash: str, seat: int = 0,
+    engine_hash: str, seat: int = 0, allow_truncated_horizon_turns: Optional[int] = None,
 ) -> None:
     """Validate raw rows before indexing. Equal arm sizes alone cannot establish pairing."""
     if len(arms) < 2 or not seeds or not engine_hash:
         raise ValueError("missing contrast, openings or engine pin")
     reference = next(iter(arms.values()))
     for name, rows in arms.items():
-        if (not _complete_official_panel(rows)
+        if (not _complete_official_panel(rows, allow_truncated_horizon_turns=allow_truncated_horizon_turns)
                 or sorted(r["seed"] for r in rows) != list(seeds)
                 or any(r["difficulty"] != difficulty or r["seat"] != seat
                        or r["engine_hash"] != engine_hash or r.get("rc") != 0

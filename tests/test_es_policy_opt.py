@@ -286,6 +286,45 @@ def test_crash_cannot_hide_integrity_failure(index, mutation):
         es.drop_crashed_seed_pairs(rows, [10], 1)
 
 
+def test_bug321_short_horizon_es_horizon_cap_survival_accepted_while_fullgame_stays_strict():
+    """Bug #321: explicit <330T ES accepts clean horizon-cap survival; 330T full games still require official_ended=True."""
+    base_ctx = dict(
+        map="Pangaea", engine_hash="e1", db_hash="d1", lua_hash="l1",
+        major_civs=["A", "B"], major_leaders=["LA", "LB"], seat_civ="A", seat_leader="LA",
+        difficulty="deity", seat=0, engine_env={"CIV5_FC_VARLEN_WORLD": "1"},
+        rc=0, cp_leak=0, unhandled=0, missing_audit=False, neural_ownership_pct=100,
+        summary_valid=True, official_ended=False, official_win=False, non_time_win=False,
+        cap_lost=False, end_turn=155,
+    )
+    rows = [dict(base_ctx, arm=a, seed=10) for a in ("challenger", "champion")]
+    # Full-game default (max_turns=330) MUST still reject official_ended=False
+    with pytest.raises(ValueError):
+        es.drop_crashed_seed_pairs(rows, [10], 1)
+    with pytest.raises(ValueError):
+        es.fc_eval.validate_matched_panel(
+            {"challenger": [rows[0]], "champion": [rows[1]]},
+            seeds=range(10, 11), difficulty="deity", engine_hash="e1",
+        )
+    # Explicit short-horizon max_turns=155 accepts clean end_turn>=155 survival
+    kept, seeds, crashed = es.drop_crashed_seed_pairs(rows, [10], 1, max_turns=155)
+    assert len(kept) == 2 and seeds == [10] and crashed == []
+    es.fc_eval.validate_matched_panel(
+        {"challenger": [rows[0]], "champion": [rows[1]]},
+        seeds=range(10, 11), difficulty="deity", engine_hash="e1", allow_truncated_horizon_turns=155,
+    )
+    st = es.summarize_antithetic_pair(kept, fitness_mode="v4_deity_balanced", max_turns=155)
+    assert st["bad_rows"] == 0 and st["n_paired"] == 1
+    # Premature non-official stop below horizon (end_turn=120 < 155) MUST still be rejected
+    premature = [dict(r, end_turn=120) for r in rows]
+    with pytest.raises(ValueError):
+        es.drop_crashed_seed_pairs(premature, [10], 1, max_turns=155)
+    with pytest.raises(ValueError):
+        es.fc_eval.validate_matched_panel(
+            {"challenger": [premature[0]], "champion": [premature[1]]},
+            seeds=range(10, 11), difficulty="deity", engine_hash="e1", allow_truncated_horizon_turns=155,
+        )
+
+
 def test_generation_retries_missing_direction_and_binds_replay(tmp_path, monkeypatch):
     from contextlib import nullcontext
     from types import SimpleNamespace

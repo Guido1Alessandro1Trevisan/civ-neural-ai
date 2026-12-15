@@ -1819,6 +1819,7 @@ def summarize_antithetic_pair(
     rows: Sequence[Mapping[str, Any]],
     *,
     fitness_mode: str = "v1",
+    max_turns: int = 330,
 ) -> Dict[str, Any]:
     """Compute exact matched-seed antithetic delta `F(plus) - F(minus)` from `fishtest` rows."""
     plus_by_seed: Dict[int, Mapping[str, Any]] = {}
@@ -1826,14 +1827,19 @@ def summarize_antithetic_pair(
     cp_leaks = 0
     bad_rows = 0
     seen = set()
+    trunc_horizon = int(max_turns) if int(max_turns) < 330 else None
     for r in rows:
         cp_leaks += abs(int(r.get("cp_leak") or 0))
         key = (r.get("arm"), r.get("seed"))
         if key in seen:
             raise ValueError(f"duplicate antithetic receipt {key}")
         seen.add(key)
+        ended_ok = (
+            r.get("official_ended") is True
+            or (trunc_horizon is not None and type(r.get("end_turn")) is int and int(r["end_turn"]) >= trunc_horizon)
+        )
         if (r.get("rc") != 0 or r.get("unhandled") != 0 or r.get("cp_leak") != 0
-                or r.get("summary_valid") is not True or r.get("official_ended") is not True
+                or r.get("summary_valid") is not True or not ended_ok
                 or r.get("missing_audit") is not False or r.get("neural_ownership_pct") != 100
                 or type(r.get("official_win")) is not bool or type(r.get("cap_lost")) is not bool
                 or r.get("arm") not in ("challenger", "champion")):
@@ -2240,6 +2246,7 @@ def summarize_es_by_difficulty(
 
 def drop_crashed_seed_pairs(
     rows: Sequence[Mapping[str, Any]], seeds: Sequence[int], max_invalid: int,
+    *, max_turns: int = 330,
 ) -> Tuple[List[Mapping[str, Any]], List[int], List[int]]:
     """Opt-in tolerance for process-level failures (`rc != 0`: engine crash or timeout).
 
@@ -2247,10 +2254,13 @@ def drop_crashed_seed_pairs(
     so the surviving panel stays exactly matched. `max_invalid=0` (default) keeps the strict
     all-or-nothing behaviour. Leaks, unhandled decisions and audit failures are never tolerated:
     inspect both receipts before excluding either, including partial crash audits.
+    When `max_turns < 330` (explicit short-horizon curriculum ES), clean horizon-cap survival
+    (`end_turn >= max_turns` with `summary_valid=True`, `cp_leak=0`) is accepted.
     """
     seeds = list(seeds)
     if max_invalid <= 0:
         return list(rows), seeds, []
+    trunc_horizon = int(max_turns) if int(max_turns) < 330 else None
     expected = {(arm, seed) for arm in ("challenger", "champion") for seed in seeds}
     for r in rows:
         key = (r.get("arm"), r.get("seed"))
@@ -2263,11 +2273,16 @@ def drop_crashed_seed_pairs(
         if r["rc"] != 0:
             if r.get("cp_leak") not in (None, -1, 0) or r.get("unhandled") not in (None, -1, 0):
                 raise ValueError(f"failed ES receipt has audit violations {key}")
-        elif (r.get("cp_leak") != 0 or r.get("unhandled") != 0
-              or r.get("missing_audit") is not False or r.get("summary_valid") is not True
-              or r.get("neural_ownership_pct") != 100 or r.get("official_ended") is not True
-              or type(r.get("official_win")) is not bool or type(r.get("cap_lost")) is not bool):
-            raise ValueError(f"invalid ES audit before crash exclusion {key}")
+        else:
+            ended_ok = (
+                r.get("official_ended") is True
+                or (trunc_horizon is not None and type(r.get("end_turn")) is int and int(r["end_turn"]) >= trunc_horizon)
+            )
+            if (r.get("cp_leak") != 0 or r.get("unhandled") != 0
+                    or r.get("missing_audit") is not False or r.get("summary_valid") is not True
+                    or r.get("neural_ownership_pct") != 100 or not ended_ok
+                    or type(r.get("official_win")) is not bool or type(r.get("cap_lost")) is not bool):
+                raise ValueError(f"invalid ES audit before crash exclusion {key}")
     if expected:
         raise ValueError(f"missing ES receipts: {sorted(expected)}")
     crashed = sorted({r["seed"] for r in rows if r["rc"] != 0})
@@ -3095,8 +3110,11 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
             raise RuntimeError(f"missing ES direction {k}")
         rows = [json.loads(line) for line in jp.read_text(encoding="utf-8").splitlines() if line.strip()]
         start = pair_seed_start(args, k)
+        max_turns = int(getattr(args, "turns", 330) or 330)
+        trunc_horizon = max_turns if max_turns < 330 else None
         rows, kept_seeds, crashed = drop_crashed_seed_pairs(
-            rows, range(start, start + args.seeds_per_pair), int(getattr(args, "max_invalid_seeds_per_pair", 0)))
+            rows, range(start, start + args.seeds_per_pair), int(getattr(args, "max_invalid_seeds_per_pair", 0)),
+            max_turns=max_turns)
         if crashed:
             print(f"[crn-es] pair {k}: dropped crashed openings {crashed} from both directions", flush=True)
         if difficulty_mix:
@@ -3117,14 +3135,16 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
                     {a: [r for r in d_rows if r.get("arm") == a] for a in ("challenger", "champion")},
                     seeds=d_seeds, difficulty=diff,
                     engine_hash=engine_hash,
+                    allow_truncated_horizon_turns=trunc_horizon,
                 )
         else:
             fc_eval.validate_matched_panel(
                 {a: [r for r in rows if r.get("arm") == a] for a in ("challenger", "champion")},
                 seeds=kept_seeds, difficulty=es_difficulty(args),
                 engine_hash=engine_hash,
+                allow_truncated_horizon_turns=trunc_horizon,
             )
-        st = summarize_antithetic_pair(rows, fitness_mode=fitness_mode)
+        st = summarize_antithetic_pair(rows, fitness_mode=fitness_mode, max_turns=max_turns)
         if st["bad_rows"] or st["n_paired"] != len(kept_seeds):
             raise RuntimeError(f"invalid antithetic pair {k}")
         st["dropped_crashed_seeds"] = crashed
