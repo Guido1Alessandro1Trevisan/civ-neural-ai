@@ -3857,8 +3857,8 @@ def run_streaming_actor(
             sample_fct1_gz=chunk_sample,
         )
         chunk_wall_s = round(max(0.0, time.monotonic() - float(bucket["first_ts"])), 2)
-        diff_decisions = {"prince": 0, "king": 0, "emperor": 0, "deity": 0}
-        _id_to_diff = {0: "prince", 1: "king", 2: "emperor", 3: "deity"}
+        diff_decisions = {"prince": 0, "king": 0, "emperor": 0, "immortal": 0, "deity": 0}
+        _id_to_diff = {v: k for k, v in DIFF_TO_ID.items()}
         for _rec in b_recs:
             _dname = _id_to_diff.get(int(_rec.get("diff_id", 0) or 0))
             if _dname is not None:

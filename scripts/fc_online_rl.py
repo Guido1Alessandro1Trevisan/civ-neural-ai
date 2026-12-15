@@ -1738,7 +1738,7 @@ def merge_and_validate_npz_shards(
                             sname = SUBSYSTEM_NAMES.get(int(s_val), f"SUB_{int(s_val)}")
                             subsystem_row_share[sname] = round(float(c_val) / float(n_total), 6)
                     elif k == "diff_id" and n_total > 0:
-                        _diff_names = {0: "prince", 1: "king", 2: "emperor", 3: "deity"}
+                        _diff_names = {0: "prince", 1: "king", 2: "emperor", 3: "immortal", 4: "deity"}
                         uniq_d, cnts_d = np.unique(out_arr, return_counts=True)
                         for d_val, c_val in zip(uniq_d.tolist(), cnts_d.tolist()):
                             dname = _diff_names.get(int(d_val), f"diff_{int(d_val)}")

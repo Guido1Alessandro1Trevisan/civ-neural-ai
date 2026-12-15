@@ -4290,6 +4290,44 @@ def test_bug230_a100_40gb_bptt_large_minibatch_vram_guard() -> None:
     assert bnw_rl.resolve_vram_checkpoint_config(79.2, bptt_len=8, minibatch_size=3072)["checkpoint_world"] is False
 
 
+def test_bug345_immortal_deity_diff_id_telemetry_mapping(tmp_path: Path) -> None:
+    """Bug #345 regression: DIFF_TO_ID (0=prince,1=king,2=emperor,3=immortal,4=deity) must decode
+    identically in fc_online_rl.merge_and_validate_npz_shards and fc_online_actor_worker without
+    mislabeling immortal (3) as deity or dropping deity (4) as diff_4."""
+    import numpy as np
+    import fc_online_actor_worker as worker
+    import fc_online_rl as online_rl
+
+    assert worker.DIFF_TO_ID == {
+        "prince": 0,
+        "king": 1,
+        "emperor": 2,
+        "immortal": 3,
+        "deity": 4,
+    }
+    worker_src = Path("scripts/fc_online_actor_worker.py").read_text(encoding="utf-8")
+    assert '_id_to_diff = {0: "prince", 1: "king", 2: "emperor", 3: "deity"}' not in worker_src
+    assert '"immortal": 0, "deity": 0' in worker_src
+
+    shard = tmp_path / "shard_0.npz"
+    out = tmp_path / "merged.npz"
+    n = 10
+    np.savez(
+        shard,
+        episode_id=np.array([0, 0, 1, 1, 2, 2, 3, 3, 4, 4], dtype=np.int64),
+        diff_id=np.array([0, 0, 1, 1, 2, 2, 3, 3, 4, 4], dtype=np.uint8),
+        sub_id=np.zeros((n,), dtype=np.uint8),
+        done=np.array([0, 1, 0, 1, 0, 1, 0, 1, 0, 1], dtype=np.uint8),
+    )
+    meta = online_rl.merge_and_validate_npz_shards([shard], out, observed_cp_leak=0)
+    shares = meta["diff_row_share"]
+    assert set(shares.keys()) == {"prince", "king", "emperor", "immortal", "deity"}
+    assert "diff_4" not in shares
+    for k in ("prince", "king", "emperor", "immortal", "deity"):
+        assert abs(shares[k] - 0.2) < 1e-5
+
+
+
 
 
 
