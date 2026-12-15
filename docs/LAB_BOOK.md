@@ -3739,3 +3739,8 @@ Retire these configurations. Arb1188 Gen 4 failed certification. Arb1196 rolled 
     1. **`arb1265` (`pred_0336`, `PID 3867433`, Spot A100 #1, `~$1.10` incl. auto `108p` screen):** Exact single-variable `sub12`-DIPLO-anchored ablation of `arb1257` (`--sub-kl-mult 12:12.0,14:4.0,7:3.0,10:3.0,4:2.0 --sub-pg-mult 12:0.0 --terminal-alpha 0.0`).
     2. **`arb1266` (`pred_0337`, `PID 3867434`, Spot A100 #2, `~$1.10` incl. auto `108p` screen):** `sub12`-DIPLO-anchored + macro-balanced + official-win grounded (`--sub-pg-mult 12:0.0,1:1.5,2:1.5,3:1.5,11:1.2 --terminal-alpha 0.40`).
     3. **`arb1263` (`PID 3858601`, `12` CPU VMs finishing):** Finalizing `bm1_champ_1183_logit` Immortal+Deity (`bm1_champ_1186_logit` all 3 tiers complete).
+
+## 2026-12-15 18:54 UTC · arb1267
+- Both champions remain tight_awr_perm. Tested arb1263 static blends with arb1186 and arb1183. Emperor plus Immortal 16 and 17 vs 21/72 (p=.302 and .503), both 0/36 Dev-Deity, zero reported leaks. No promotion. Reuse arb1185 triage.
+- Tested pre-war critic router 5a82bb3. Queue PID 3881102 building on exp2 after stockout. pred_0338/0339 require certs and fresh same-engine controls with #343 patch. Estimated $2. No protected seeds.
+- Tested arb1233 v18b epoch 604 still differs. arb1261 v17 candidate count changes 5 to 7 at epoch 523. v18b incoming deal after 14 matching decisions. Check arb1267 recert.log. arb1265 training null, arb1266 waiting for learner. Verify teardown after completion.
