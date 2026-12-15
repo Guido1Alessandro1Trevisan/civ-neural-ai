@@ -13,6 +13,7 @@ for p in (str(ROOT / "scripts"), str(ROOT / "src")):
         sys.path.insert(0, p)
 
 import fc_reseed_exit_distill as red  # noqa: E402
+from fc_referee_audit import detect_architectural_ceilings  # noqa: E402
 from civ_ai.civ5.models.pure_civformer import (  # noqa: E402
     PureCivFormer,
     export_cvfc_binary,
@@ -155,6 +156,12 @@ def test_end_to_end_reseed_exit_smoke_and_export(tmp_path: Path) -> None:
         device_str="cpu",
     )
     assert rep_real["step1_train_kl_sum"] < 1e-5
+    assert rep_real["memory_telemetry"] == {
+        "bptt_len": 1, "state_source": "stored_mem_prev", "mem_gru_trainable": False,
+    }
+    assert "MEMORY_HORIZON_CEILING" in {
+        item["code"] for item in detect_architectural_ceilings(rep_real)
+    }
     assert rep_real["delta_l2_vs_init"] > 0.0
     assert abs(rep_real["weight_stats"]["weight_sum"]) < 1e-5
     assert Path(rep_real["cvfc_path"]).is_file()

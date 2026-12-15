@@ -634,6 +634,13 @@ def train_reseed_exit(
         "cvfc_path": str(cvfc_path),
         "n_trainable": int(n_train),
         "n_total": int(n_total),
+        # Each sampled decision reads a stored state. Even a trainable GRU
+        # receives gradients only through the current decision's residual.
+        "memory_telemetry": {
+            "bptt_len": 1,
+            "state_source": "stored_mem_prev",
+            "mem_gru_trainable": any(p.requires_grad for p in student.mem_gru.parameters()),
+        },
         "train_openings": sorted(int(x) for x in train_seed_set),
         "val_openings": sorted(int(x) for x in val_seed_set),
         "n_train_rows": int(n_main),
