@@ -34,8 +34,10 @@ from __future__ import annotations
 
 import argparse
 import copy
+import gc
 import json
 import math
+import resource
 import sys
 import time
 from pathlib import Path
@@ -127,32 +129,99 @@ def stratified_opening_split(
     return train_arr, val_arr
 
 
+def _valid_exit_keep_mask(z: Any) -> np.ndarray:
+    cm = np.asarray(z["cand_mask"], dtype=bool)
+    chosen = np.asarray(z["chosen_idx"], dtype=np.int64)
+    n_rows, k_max = cm.shape
+    valid_choice = (chosen >= 0) & (chosen < k_max)
+    row_arange = np.arange(n_rows, dtype=np.int64)
+    chosen_legal = np.zeros(n_rows, dtype=bool)
+    chosen_legal[valid_choice] = cm[row_arange[valid_choice], chosen[valid_choice]]
+    return (cm.sum(axis=-1) >= 2) & chosen_legal
+
+
+def _rss_gb() -> float:
+    return float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) / (1024.0 * 1024.0)
+
+
 def load_exit_npz(path: Path) -> Dict[str, np.ndarray]:
     """Load non-singleton (`cand_mask.sum(-1) >= 2`) valid rows from an ExIt `.npz` file."""
     with np.load(str(path), allow_pickle=False) as z:
         missing = [k for k in REQUIRED_EXIT_KEYS if k not in z.files]
         if missing:
             raise ValueError(f"{path} missing required keys: {missing}")
-        cm = np.asarray(z["cand_mask"], dtype=bool)
-        chosen = np.asarray(z["chosen_idx"], dtype=np.int64)
-        n_rows, k_max = cm.shape
-        valid_choice = (chosen >= 0) & (chosen < k_max)
-        row_arange = np.arange(n_rows, dtype=np.int64)
-        chosen_legal = np.zeros(n_rows, dtype=bool)
-        chosen_legal[valid_choice] = cm[row_arange[valid_choice], chosen[valid_choice]]
-        keep = (cm.sum(axis=-1) >= 2) & chosen_legal
-        idx = np.flatnonzero(keep)
+        keep = _valid_exit_keep_mask(z)
+        all_keep = bool(np.all(keep))
+        idx = np.flatnonzero(keep) if not all_keep else None
         out: Dict[str, np.ndarray] = {}
-        for k in REQUIRED_EXIT_KEYS:
-            out[k] = np.asarray(z[k][idx])
-        for k in OPTIONAL_EXIT_KEYS:
-            if k in z.files:
-                out[k] = np.asarray(z[k][idx])
+        keys = list(REQUIRED_EXIT_KEYS) + [k for k in OPTIONAL_EXIT_KEYS if k in z.files]
+        for k in keys:
+            arr = np.asarray(z[k])
+            out[k] = arr if idx is None else arr[idx]
+            del arr
         return out
+
+
+def peek_exit_opening_keys(path: Path) -> Tuple[np.ndarray, np.ndarray]:
+    """Read only `source_seed` and `diff_id` for valid non-singleton rows (low-RAM split setup)."""
+    with np.load(str(path), allow_pickle=False) as z:
+        missing = [k for k in REQUIRED_EXIT_KEYS if k not in z.files]
+        if missing:
+            raise ValueError(f"{path} missing required keys: {missing}")
+        keep = _valid_exit_keep_mask(z)
+        ss = np.asarray(z["source_seed"])[keep]
+        dd = np.asarray(z["diff_id"])[keep]
+        return ss, dd
+
+
+def load_and_split_exit_npz(
+    path: Path,
+    train_seeds: np.ndarray,
+    val_seeds: np.ndarray,
+) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
+    """Stream-load valid rows from an ExIt `.npz` directly into `(train, val)` dicts key-by-key.
+
+    Avoids holding a full `raw_*` copy alongside `(tr_*, va_*)` copies (~2x peak RAM reduction).
+    """
+    with np.load(str(path), allow_pickle=False) as z:
+        missing = [k for k in REQUIRED_EXIT_KEYS if k not in z.files]
+        if missing:
+            raise ValueError(f"{path} missing required keys: {missing}")
+        keep = _valid_exit_keep_mask(z)
+        ss = np.asarray(z["source_seed"])
+        tr_idx = np.flatnonzero(keep & np.isin(ss, train_seeds))
+        va_idx = np.flatnonzero(keep & np.isin(ss, val_seeds))
+        del ss, keep
+        tr_out: Dict[str, np.ndarray] = {}
+        va_out: Dict[str, np.ndarray] = {}
+        keys = list(REQUIRED_EXIT_KEYS) + [k for k in OPTIONAL_EXIT_KEYS if k in z.files]
+        for k in keys:
+            arr = np.asarray(z[k])
+            tr_out[k] = arr[tr_idx]
+            va_out[k] = arr[va_idx]
+            del arr
+    gc.collect()
+    return tr_out, va_out
 
 
 def slice_batch(data: Mapping[str, np.ndarray], idx: np.ndarray) -> Dict[str, np.ndarray]:
     return {k: v[idx] for k, v in data.items()}
+
+
+def pop_slice_batch(data: Dict[str, np.ndarray], idx: np.ndarray) -> Dict[str, np.ndarray]:
+    """Destructively slice `data` key-by-key to avoid 2x peak RAM duplication on large banks."""
+    if not data:
+        return {}
+    n_cur = len(data["sub_id"])
+    if len(idx) == n_cur and (n_cur == 0 or np.array_equal(idx, np.arange(n_cur, dtype=idx.dtype))):
+        return data
+    out: Dict[str, np.ndarray] = {}
+    for k in list(data.keys()):
+        arr = data.pop(k)
+        out[k] = arr[idx]
+        del arr
+    gc.collect()
+    return out
 
 
 def concat_batches(parts: Sequence[Mapping[str, np.ndarray]]) -> Dict[str, np.ndarray]:
@@ -161,6 +230,23 @@ def concat_batches(parts: Sequence[Mapping[str, np.ndarray]]) -> Dict[str, np.nd
         return {}
     keys = [k for k in non_empty[0].keys() if all(k in p for p in non_empty)]
     return {k: np.concatenate([p[k] for p in non_empty], axis=0) for k in keys}
+
+
+def pop_concat_batches(parts: Sequence[Dict[str, np.ndarray]]) -> Dict[str, np.ndarray]:
+    """Destructively concatenate batch dicts key-by-key so peak RAM adds only 1 array at a time."""
+    non_empty = [p for p in parts if p and len(p["sub_id"]) > 0]
+    if not non_empty:
+        return {}
+    keys = [k for k in list(non_empty[0].keys()) if all(k in p for p in non_empty)]
+    out: Dict[str, np.ndarray] = {}
+    for k in keys:
+        arrs = [p.pop(k) for p in non_empty]
+        out[k] = np.concatenate(arrs, axis=0)
+        del arrs
+    for p in non_empty:
+        p.clear()
+    gc.collect()
+    return out
 
 
 def compute_group_balanced_contrastive_weights(
@@ -947,43 +1033,33 @@ def train_reseed_exit(
     use_bf16 = device.type == "cuda"
 
     t0 = time.time()
-    raw_pos = load_exit_npz(pos_npz)
-    raw_neg = load_exit_npz(neg_npz)
-    raw_k1 = load_exit_npz(k1_npz)
-
+    pos_ss, pos_dd = peek_exit_opening_keys(pos_npz)
     train_seeds, val_seeds = stratified_opening_split(
-        raw_pos["source_seed"],
-        raw_pos["diff_id"],
+        pos_ss,
+        pos_dd,
         val_frac=val_frac,
         split_seed=split_seed,
     )
+    del pos_ss, pos_dd
     val_seed_set = set(val_seeds.tolist())
     train_seed_set = set(train_seeds.tolist())
 
-    def _split_by_openings(ds: Mapping[str, np.ndarray]) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
-        ss = ds["source_seed"]
-        is_val = np.isin(ss, val_seeds)
-        is_tr = np.isin(ss, train_seeds)
-        # Also exclude val openings from k1 even if k1 has extra openings not in pos
-        tr_idx = np.flatnonzero(is_tr)
-        va_idx = np.flatnonzero(is_val)
-        return slice_batch(ds, tr_idx), slice_batch(ds, va_idx)
-
-    tr_pos, va_pos = _split_by_openings(raw_pos)
-    tr_neg, va_neg = _split_by_openings(raw_neg)
-    tr_k1, va_k1 = _split_by_openings(raw_k1)
+    tr_pos, va_pos = load_and_split_exit_npz(pos_npz, train_seeds, val_seeds)
+    tr_neg, va_neg = load_and_split_exit_npz(neg_npz, train_seeds, val_seeds)
 
     # Zero-overlap invariant check
     assert not (set(tr_pos["source_seed"].tolist()) & set(va_pos["source_seed"].tolist()))
     assert not (set(tr_pos["cf_group_id"].tolist()) & set(va_pos["cf_group_id"].tolist()))
-    assert not (set(tr_k1["source_seed"].tolist()) & val_seed_set)
 
-    # Build primary training dataset + per-row signed advantage weights
+    # Build primary training dataset + per-row signed advantage weights (destructively freeing intermediates)
     weight_stats: Dict[str, Any] = {}
+    n_tr_pos = len(tr_pos["sub_id"])
     if mode in ("contrastive_real", "contrastive_shuffled"):
-        tr_main = concat_batches([tr_pos, tr_neg])
+        n_tr_neg = len(tr_neg["sub_id"])
+        tr_main = pop_concat_batches([tr_pos, tr_neg])
+        del tr_pos, tr_neg
         is_pos = np.concatenate(
-            [np.ones(len(tr_pos["sub_id"]), dtype=bool), np.zeros(len(tr_neg["sub_id"]), dtype=bool)],
+            [np.ones(n_tr_pos, dtype=bool), np.zeros(n_tr_neg, dtype=bool)],
             axis=0,
         )
         sub_table = de.compute_subsystem_weights(tr_main["sub_id"], power=float(sub_weight_power))
@@ -998,11 +1074,17 @@ def train_reseed_exit(
             loss_weight_scale=float(loss_weight_scale),
         )
         keep_nz = np.flatnonzero(np.abs(adv_w) > 0.0)
-        tr_main = slice_batch(tr_main, keep_nz)
+        tr_main = pop_slice_batch(tr_main, keep_nz)
         adv_w = adv_w[keep_nz]
         tr_is_pos: Optional[np.ndarray] = is_pos[keep_nz]
+        del is_pos, keep_nz
+        gc.collect()
     elif mode == "pos_sft_real":
+        tr_neg.clear()
+        del tr_neg
+        gc.collect()
         tr_main = tr_pos
+        del tr_pos
         tr_is_pos = None
         raw_mag = np.clip(
             np.log1p(np.maximum(0.0, tr_main["cf_score"].astype(np.float64))) / math.log1p(25.0),
@@ -1020,14 +1102,32 @@ def train_reseed_exit(
             "loss_weight_scale": float(loss_weight_scale),
         }
     else:  # ctrl_k1
+        tr_pos.clear()
+        tr_neg.clear()
+        del tr_pos, tr_neg
+        gc.collect()
+        tr_main = {}
+        adv_w = np.empty(0, dtype=np.float32)
+        tr_is_pos = None
+
+    tr_k1, va_k1 = load_and_split_exit_npz(k1_npz, train_seeds, val_seeds)
+    assert not (set(tr_k1["source_seed"].tolist()) & val_seed_set)
+
+    if mode == "ctrl_k1":
         # Match row scale of pos_sft_real via stratified/uniform cap if k1 is larger
         rng_k1 = np.random.default_rng(int(seed) + 17)
-        cap_n = min(len(tr_k1["sub_id"]), max(len(tr_pos["sub_id"]), 1))
+        cap_n = min(len(tr_k1["sub_id"]), max(n_tr_pos, 1))
         pick = np.sort(rng_k1.choice(len(tr_k1["sub_id"]), size=cap_n, replace=False))
         tr_main = slice_batch(tr_k1, pick)
         adv_w = np.ones(len(tr_main["sub_id"]), dtype=np.float32)
-        tr_is_pos = None
         weight_stats = {"n_rows": int(len(adv_w)), "weight_mean": 1.0}
+
+    print(
+        f"[exit:{mode}] loaded tr_main={len(tr_main['sub_id']):,} tr_k1={len(tr_k1['sub_id']):,} "
+        f"va_pos={len(va_pos['sub_id']):,} va_neg={len(va_neg['sub_id']):,} va_k1={len(va_k1['sub_id']):,} "
+        f"peak_rss_gb={_rss_gb():.2f}",
+        flush=True,
+    )
 
     if not mode.startswith("contrastive_"):
         sub_table = de.compute_subsystem_weights(tr_main["sub_id"], power=float(sub_weight_power))

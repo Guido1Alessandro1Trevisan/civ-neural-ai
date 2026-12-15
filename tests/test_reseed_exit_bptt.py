@@ -243,3 +243,48 @@ def test_paired_window_expected_credit_matches_every_decision(limit):
     draws = [red._sample_turn_rows(windows[0]["slots"][0], limit, rng) for _ in range(60)]
     assert {row for draw in draws for row in draw} == {(0, False), (1, False), (2, True)}
     assert all(len(set(draw)) == len(draw) == min(limit, 3) for draw in draws)
+
+
+def test_low_ram_stream_split_and_pop_helpers_exact_parity(tmp_path: Path) -> None:
+    """Regression guard for arb1211 OOM: low-RAM streaming split + destructive pop helpers
+    must preserve exact parity with naive load/concat/slice while freeing source dicts."""
+    seeds = list(range(2001, 2007))
+    pos_p = tmp_path / "pos.npz"
+    neg_p = tmp_path / "neg.npz"
+    _make_multiturn_exit_npz(pos_p, seeds, groups_per_seed=1, turns_per_ep=3, dec_per_turn=2, score_sign=1.0, ep_offset=1)
+    _make_multiturn_exit_npz(neg_p, seeds, groups_per_seed=1, turns_per_ep=3, dec_per_turn=2, score_sign=-1.0, ep_offset=2)
+
+    raw_pos = red.load_exit_npz(pos_p)
+    raw_neg = red.load_exit_npz(neg_p)
+    ss_peek, dd_peek = red.peek_exit_opening_keys(pos_p)
+    np.testing.assert_array_equal(ss_peek, raw_pos["source_seed"])
+    np.testing.assert_array_equal(dd_peek, raw_pos["diff_id"])
+
+    tr_seeds, va_seeds = red.stratified_opening_split(ss_peek, dd_peek, val_frac=0.25, split_seed=99)
+    tr_pos, va_pos = red.load_and_split_exit_npz(pos_p, tr_seeds, va_seeds)
+    tr_neg, va_neg = red.load_and_split_exit_npz(neg_p, tr_seeds, va_seeds)
+
+    exp_tr_pos = red.slice_batch(raw_pos, np.flatnonzero(np.isin(raw_pos["source_seed"], tr_seeds)))
+    exp_va_pos = red.slice_batch(raw_pos, np.flatnonzero(np.isin(raw_pos["source_seed"], va_seeds)))
+    for k in exp_tr_pos:
+        np.testing.assert_array_equal(tr_pos[k], exp_tr_pos[k])
+        np.testing.assert_array_equal(va_pos[k], exp_va_pos[k])
+
+    exp_cat = red.concat_batches([tr_pos, tr_neg])
+    got_cat = red.pop_concat_batches([tr_pos, tr_neg])
+    assert len(tr_pos) == 0 and len(tr_neg) == 0, "pop_concat_batches must free source dicts"
+    for k in exp_cat:
+        np.testing.assert_array_equal(got_cat[k], exp_cat[k])
+
+    # Identity slice must return the same dict object with zero copy
+    n_all = len(got_cat["sub_id"])
+    same_ref = red.pop_slice_batch(got_cat, np.arange(n_all, dtype=np.int64))
+    assert same_ref is got_cat
+
+    # Subset slice must match slice_batch and empty source dict
+    sub_idx = np.arange(0, n_all, 2, dtype=np.int64)
+    exp_sub = red.slice_batch(exp_cat, sub_idx)
+    got_sub = red.pop_slice_batch(got_cat, sub_idx)
+    assert len(got_cat) == 0, "pop_slice_batch must free source dict on subset"
+    for k in exp_sub:
+        np.testing.assert_array_equal(got_sub[k], exp_sub[k])
