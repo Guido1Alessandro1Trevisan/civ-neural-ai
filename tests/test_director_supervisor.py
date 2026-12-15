@@ -1747,6 +1747,143 @@ def test_council_readonly_cmd_self_heal_and_error_trace(tmp_path: Path, monkeypa
     assert "codex_fail_reason" in msg and "agy_fail_reason" in msg and "claude_fail_reason" in msg
 
 
+def test_anti_plateau_basin_retirement_leap_quota_o2_breaker_and_discounted_ucb(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    halt = runs / "BUDGET_HALT.lock"
+
+    # 1. Record 6 non-promoted runs in the same 2.19M tight_awr_perm v17 Science basin,
+    #    including 1 offline proxy pass (must NOT reset the basin retirement counter!)
+    #    and 2 consecutive high-proxy live flops (must trip O2 Goodhart circuit breaker!).
+    preds_lines: List[str] = []
+    for i in range(1, 7):
+        pid = f"pred_09{i:02d}"
+        if i == 3:
+            tag = "arb1257_fulltrunk_tightkl_cppo_offline_causal"
+            hyp = "Offline holdout causal_gate check"
+            obs = "offline holdout causal_gate passed 42.3x (screen only)"
+            succ = True
+        elif i in (5, 6):
+            tag = f"arb126{i}_cppo_proxy_live_screen"
+            hyp = "High offline causal_gate proxy transfer to 108p live screen"
+            obs = "108 pairs Emperor 11/36 (-5.6pp) Immortal 3/36 (-13.9pp) FALSIFIED"
+            succ = False
+        else:
+            tag = f"arb125{i}_tight_awr_es_tweak"
+            hyp = "Fine-tune tight_awr_perm on v17"
+            obs = "108 pairs Emperor 10/36 Immortal 4/36 NO-PROMOTE"
+            succ = False
+        preds_lines.append(json.dumps({
+            "event": "PREDICT", "pred_id": pid, "tag": tag, "hypothesis": hyp, "est_cost_usd": 4.0,
+        }))
+        preds_lines.append(json.dumps({
+            "event": "RESOLVE", "pred_id": pid, "tag": tag, "succeeded": succ,
+            "confounded": False, "actual_cost_usd": 4.0, "observed_metric": obs,
+        }))
+    (runs / "research_predictions.jsonl").write_text("\n".join(preds_lines) + "\n", encoding="utf-8")
+
+    # Also drop a recent offline causal near-miss summary.json — must be suppressed while quarantined!
+    nm_dir = runs / "arb1299_offline_causal_miss"
+    nm_dir.mkdir(parents=True)
+    (nm_dir / "summary.json").write_text(json.dumps({
+        "causal_gate": {"null_clean": True, "delta_all": 0.015, "delta_mid": 0.020, "pass_causal_gate": False, "kl_real": 0.03},
+        "real_certified": False,
+    }), encoding="utf-8")
+
+    bl = sup.compute_basin_ledger(runs)
+    assert "2.19m_d128:tight_awr_perm:v17:science" in bl["retired_basins"]
+
+    o2 = sup.compute_o2_proxy_circuit_breaker(runs)
+    assert o2["proxy_quarantined"] is True
+    assert o2["consecutive_proxy_flops"] >= 2
+
+    # Offline causal near-miss MUST be suppressed when O2 proxy breaker is quarantined!
+    near_misses = sup.scan_high_signal_near_misses(runs)
+    assert not any(nm.get("kind") == "causal_signal_kl_or_cert_miss" for nm in near_misses)
+
+    # Plateau telemetry must track spend_since_last_live_promote_usd across offline proxy passes
+    pt = sup.summarize_plateau_telemetry(runs)
+    assert pt["plateau_pivot_required"] is True
+    assert pt["proxy_quarantined"] is True
+    assert pt["predictions_since_last_live_promote"] == 6
+    assert pt["spend_since_last_live_promote_usd"] == 24.0
+
+    # 2. Queue an EXPLOIT job on the retired basin AND a LEAP job on a new structural island:
+    #    EXPLOIT must be HARD-BLOCKED (`blocked_basin_retired`); LEAP must launch cleanly!
+    qpath = runs / "exp_queue.jsonl"
+    qjobs = [
+        {
+            "id": "arb1300_another_tight_tweak",
+            "pred_id": "pred_1300",
+            "tier": "EXPLOIT",
+            "cmd": "python3 scripts/fc_es_policy_opt.py",
+            "est_cost_usd": 3.5,
+            "status": "queued",
+        },
+        {
+            "id": "arb1301_bm1_prewar_critic_router",
+            "pred_id": "pred_1301",
+            "tier": "LEAP",
+            "cmd": "python3 scripts/fc_eval_fleet.py --prewar-router",
+            "est_cost_usd": 6.0,
+            "status": "queued",
+        },
+    ]
+    qpath.write_text("\n".join(json.dumps(j) for j in qjobs) + "\n", encoding="utf-8")
+    spawned: List[str] = []
+    launched = sup.dispatch_ready_queue_jobs(
+        runs, tmp_path, {"remaining_budget_usd": 250.0},
+        budget_halt_lock_path=halt,
+        spawner=lambda cmd, _cwd, _log: (spawned.append(cmd) or 4242),
+    )
+    assert [x["id"] for x in launched] == ["arb1301_bm1_prewar_critic_router"]
+    saved = [json.loads(ln) for ln in qpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert saved[0]["status"] == "blocked_basin_retired"
+    assert saved[1]["status"] == "launched"
+
+    # 3. Verify 50/50 Structural-Leap Quota blocks a 4th consecutive EXPLOIT on a fresh unretired basin
+    runs2 = tmp_path / "runs2"
+    runs2.mkdir(parents=True, exist_ok=True)
+    q2 = runs2 / "exp_queue.jsonl"
+    q2_jobs = [
+        {"id": f"e{i}", "pred_id": f"p{i}", "tier": "EXPLOIT", "cmd": "echo tweak", "status": "completed"}
+        for i in range(3)
+    ] + [
+        {"id": "e4", "pred_id": "p4", "tier": "EXPLOIT", "cmd": "echo tweak4", "status": "queued"},
+        {"id": "leap1", "pred_id": "p5", "tier": "LEAP", "cmd": "echo d192 fresh_init", "status": "queued"},
+    ]
+    q2.write_text("\n".join(json.dumps(j) for j in q2_jobs) + "\n", encoding="utf-8")
+    launched2 = sup.dispatch_ready_queue_jobs(
+        runs2, tmp_path, {"remaining_budget_usd": 250.0},
+        budget_halt_lock_path=runs2 / "BUDGET_HALT.lock",
+        spawner=lambda _cmd, _cwd, _log: 5151,
+    )
+    assert [x["id"] for x in launched2] == ["leap1"]
+    saved2 = [json.loads(ln) for ln in q2.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert saved2[3]["status"] == "blocked_leap_quota"
+    assert saved2[4]["status"] == "launched"
+
+    # 4. Verify Discounted UCB (gamma=0.85) + dynamic v18 engine awareness + prompt injection
+    roi = council.compute_method_roi_ledger(runs, discount_gamma=0.85)
+    assert "discounted_n_clean" in roi["families"]["es"]
+    assert "live_promotions" in roi["families"]["es"]
+
+    (tmp_path / "cpp" / "path2_staged" / "wave18-multi-victory").mkdir(parents=True)
+    eng_blk = council.format_engine_reality_and_meta_audit_block(repo_dir=tmp_path)
+    assert "v18 MULTI-VICTORY AVAILABLE" in eng_blk
+
+    cfg = _make_cfg(tmp_path)
+    prompt = sup.build_director_prompt(
+        cfg, reasons=["idle"], active_waves=[], newly_finished=[], new_bugs=[],
+        audit_surface=None, budget_state={"remaining_budget_usd": 260.0},
+        plateau_telemetry=pt, method_roi_ledger=roi,
+    )
+    assert "5 STRUCTURAL-LEAP ISLANDS" in prompt
+    assert "Idle Spot VMs cost $0" in prompt
+    assert "QUEUE-ENFORCED" in prompt
+
+
+
 
 
 

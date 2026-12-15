@@ -102,6 +102,221 @@ class DirectorConfig:
         self.budget_state_path = self.budget_state_path or (self.runs_dir / "budget_state.json")
 
 
+STRUCTURAL_LEAP_ISLANDS: Tuple[Dict[str, Any], ...] = (
+    {
+        "id": "bm1_prewar_critic_router_search",
+        "benchmark": "BM1",
+        "budget_cap_usd": 60.0,
+        "summary": "Pre-war arb1226 cap_risk_50t/20t 3-tier FoW router (Green=champ, Amber=defensive override 30-50T pre-DOW, Red=TACTICS=6) + optional Gate-S0 ($12, >62% pairwise) selective piKL/Gumbel search",
+        "kill_criterion": "Cap loss drop <10pp or flat Imm WR at $23 screen; halt search if Gate-S0 pairwise acc <0.62.",
+    },
+    {
+        "id": "bm2_fresh_init_v18_capacity_distill",
+        "benchmark": "BM2",
+        "budget_cap_usd": 60.0,
+        "summary": "Fresh-init wider/deeper PureCivFormer (d_model=192 or +1 block 5W+2A, v18 d_world_in=32) kickstarted from critic-gated dual teacher (arb1186/1195 when cap_risk_50t>0.35 else champ), KL beta 0.50->0.02",
+        "kill_criterion": "Abort d_model=192 at $25 (iter 10) if Emp WR <28% or Deity cap-loss drop <12pp without holding SS parts within -5; fall back to 5W+2A.",
+    },
+    {
+        "id": "bm2_dapo_refreset_pbrs_online_rl",
+        "benchmark": "BM2",
+        "budget_cap_usd": 45.0,
+        "summary": "DAPO Clip-Higher (0.16/0.30) + Dr.GRPO (no std div) + dynamic sampling + periodic KL reference resets (every 5 promoted iters) + clipped policy-invariant arb1226 PBRS",
+        "kill_criterion": "Halt at $20 (8 iters) if t100_cities <2.6, Deity cap-loss drop <10pp, or Imm WR drops >4pp.",
+    },
+    {
+        "id": "v18_multi_victory_culture_diplo",
+        "benchmark": "BM1+BM2",
+        "budget_cap_usd": 35.0,
+        "summary": "Certify v18b Mode-B (d_world_in=32 FoW-legal Culture/Tourism + uncapped CS-gift Diplomacy) to break 98-100% Science lock-in",
+        "kill_criterion": "Halt if non-Science attempts remain <15% or Mode-B parity/FoW cert stays blocked >2 focused turns.",
+    },
+    {
+        "id": "bm2_plan_macro_32plan_rollouts",
+        "benchmark": "BM2",
+        "budget_cap_usd": 35.0,
+        "summary": "Explicit [PLAN] macro-conditioned rollouts (4-City Science / Anti-DoW Defense / Diplo CS-Gift / Culture) or Native 32-Plan macro discovery",
+        "kill_criterion": "Halt at $15 (6 iters) if 4-City mode fails t100_cities >3.2 at >=baseline Imm WR.",
+    },
+)
+
+
+def _is_live_promotion_resolution(record: Mapping[str, Any]) -> bool:
+    """Return True ONLY on a genuine live closed-loop PROMOTE (never an offline proxy pass)."""
+    return council._is_live_promotion_event(record)
+
+
+def infer_basin_id(
+    tag: str,
+    hypothesis: str = "",
+    cmd: str = "",
+    *,
+    explicit_basin: Optional[str] = None,
+) -> str:
+    """Fingerprint an experiment's structural basin: `(arch_sig, parent_lineage, engine_ver, victory_mode)`."""
+    if explicit_basin and str(explicit_basin).strip():
+        return str(explicit_basin).strip()
+    blob = f"{tag} {hypothesis} {cmd}".lower()
+    if any(tok in blob for tok in ("d192", "d_model=192", "d_model_192", "wider")):
+        arch = "d192_wider"
+    elif any(tok in blob for tok in ("5w2a", "depth_expansion", "plus1_block", "+1 block", "world_layers=5")):
+        arch = "5w2a_d128"
+    elif any(tok in blob for tok in ("prewar", "critic_router", "risk_router", "gumbel", "pikl", "tactsearch", "bm1_router")):
+        arch = "bm1_router_search"
+    elif any(tok in blob for tok in ("native_32plan", "32_plan", "32plan", "plan_macro", "plan_conditioned")):
+        arch = "plan32_macro"
+    else:
+        arch = "2.19m_d128"
+
+    if any(tok in blob for tok in ("fresh_init", "kickstart", "scratch_student")):
+        lineage = "fresh_init"
+    elif any(tok in blob for tok in ("dapo", "clip_higher", "ref_reset", "pbrs")):
+        lineage = "dapo_reset"
+    elif arch == "bm1_router_search":
+        lineage = "arb1226_router"
+    elif arch == "plan32_macro":
+        lineage = "macro_plan"
+    else:
+        lineage = "tight_awr_perm"
+
+    engine = "v18" if any(tok in blob for tok in ("v18", "d32", "d_world_in=32", "multi_victory")) else "v17"
+    if engine == "v18" or any(tok in blob for tok in ("culture", "tourism", "multi_victory", "diplo_win", "domination")):
+        victory = "multi"
+    else:
+        victory = "science"
+    return f"{arch}:{lineage}:{engine}:{victory}"
+
+
+def infer_job_tier(
+    job: Mapping[str, Any],
+    *,
+    tag: str = "",
+    hypothesis: str = "",
+    cmd: str = "",
+) -> str:
+    """Classify a job as `LEAP` (changes >=1 structural axis) or `EXPLOIT` (local tweak in current basin)."""
+    explicit = str(job.get("tier") or "").strip().upper()
+    if explicit in ("LEAP", "EXPLOIT"):
+        return explicit
+    basin = infer_basin_id(tag or str(job.get("id") or ""), hypothesis, cmd or str(job.get("cmd") or ""), explicit_basin=job.get("basin_id"))
+    if basin != "2.19m_d128:tight_awr_perm:v17:science":
+        return "LEAP"
+    blob = f"{tag} {job.get('id', '')} {hypothesis} {cmd or job.get('cmd', '')}".lower()
+    if any(tok in blob for tok in ("leap", "island", "fresh_init", "kickstart", "d192", "5w2a", "v18", "prewar", "critic_router", "gumbel", "pikl", "dapo", "ref_reset", "pbrs", "plan_macro", "32plan")):
+        return "LEAP"
+    return "EXPLOIT"
+
+
+def _is_proxy_motivated_job(tag: str, hypothesis: str = "", cmd: str = "") -> bool:
+    blob = f"{tag} {hypothesis} {cmd}".lower()
+    return any(tok in blob for tok in ("cppo", "critic_awr", "offline_exit", "causal_gate", "delta_mid", "sub12", "ta040", "terminal_alpha", "proxy", "holdout_causal"))
+
+
+def compute_basin_ledger(
+    runs_dir: Path,
+    *,
+    max_runs_without_promote: int = 6,
+    max_spend_without_promote_usd: float = 20.0,
+) -> Dict[str, Any]:
+    """Track non-promoted runs & spend per structural `basin_id`.
+
+    Counters reset ONLY on a genuine live closed-loop `PROMOTE` (never an offline proxy pass).
+    Any basin exceeding `max_runs_without_promote` or `max_spend_without_promote_usd` is auto-retired
+    for `EXPLOIT` jobs; only a `LEAP` changing >=1 structural axis opens a new basin.
+    """
+    predicts, resolves = _load_prediction_ledger(runs_dir)
+    basins: Dict[str, Dict[str, Any]] = {}
+    for r in resolves:
+        pid = str(r.get("pred_id") or "")
+        pred = predicts.get(pid) or {}
+        tag = str(r.get("tag") or pred.get("tag") or "")
+        hyp = str(pred.get("hypothesis") or r.get("hypothesis") or "")
+        explicit_b = r.get("basin_id") or pred.get("basin_id")
+        bid = infer_basin_id(tag, hyp, explicit_basin=str(explicit_b) if explicit_b else None)
+        entry = basins.setdefault(
+            bid,
+            {
+                "basin_id": bid,
+                "runs_since_promote": 0,
+                "spend_since_promote_usd": 0.0,
+                "total_runs": 0,
+                "live_promotions": 0,
+                "retired": False,
+            },
+        )
+        entry["total_runs"] += 1
+        cost = max(0.0, float(r.get("actual_cost_usd") or 0.0))
+        if _is_live_promotion_resolution(r):
+            entry["live_promotions"] += 1
+            entry["runs_since_promote"] = 0
+            entry["spend_since_promote_usd"] = 0.0
+        elif r.get("confounded") is not True:
+            entry["runs_since_promote"] += 1
+            entry["spend_since_promote_usd"] = round(float(entry["spend_since_promote_usd"]) + cost, 2)
+
+    retired_basins: List[str] = []
+    for bid, entry in basins.items():
+        if (
+            int(entry["runs_since_promote"]) >= int(max_runs_without_promote)
+            or float(entry["spend_since_promote_usd"]) >= float(max_spend_without_promote_usd)
+        ):
+            entry["retired"] = True
+            retired_basins.append(bid)
+    return {
+        "basins": basins,
+        "retired_basins": sorted(retired_basins),
+        "max_runs_without_promote": int(max_runs_without_promote),
+        "max_spend_without_promote_usd": float(max_spend_without_promote_usd),
+    }
+
+
+def compute_o2_proxy_circuit_breaker(runs_dir: Path, *, recent_window: int = 12) -> Dict[str, Any]:
+    """Offline-to-Live (O2) Goodhart Circuit Breaker.
+
+    Tracks consecutive high-proxy / <=0pp live flops across recent resolved predictions.
+    Quarantines offline proxies after >=2 consecutive live flops so proxy seduction cannot
+    hijack cloud budget until a live paired transfer test re-validates the proxy.
+    """
+    predicts, resolves = _load_prediction_ledger(runs_dir)
+    window = resolves[-max(1, int(recent_window)) :]
+    consecutive_proxy_flops = 0
+    proxy_evals = 0
+    proxy_agreements = 0
+    flop_tags: List[str] = []
+    for r in reversed(window):
+        if r.get("confounded") is True:
+            continue
+        pid = str(r.get("pred_id") or "")
+        pred = predicts.get(pid) or {}
+        tag = str(r.get("tag") or pred.get("tag") or "")
+        hyp = str(pred.get("hypothesis") or r.get("hypothesis") or "")
+        obs = str(r.get("observed_metric") or "")
+        blob = f"{tag} {hyp} {obs}".lower()
+        is_proxy_run = _is_proxy_motivated_job(tag, hyp, obs)
+        if not is_proxy_run:
+            continue
+        is_live_eval = any(tok in blob for tok in ("108", "pairs", "emperor", "immortal", "deity", "pp", "screen", "promote"))
+        if not is_live_eval:
+            continue
+        proxy_evals += 1
+        live_ok = _is_live_promotion_resolution(r) or (r.get("succeeded") is True and "falsified" not in blob)
+        if live_ok:
+            proxy_agreements += 1
+            break
+        consecutive_proxy_flops += 1
+        flop_tags.append(tag or pid)
+    o2_corr = round(proxy_agreements / float(proxy_evals), 3) if proxy_evals > 0 else None
+    quarantined = bool(consecutive_proxy_flops >= 2 or (proxy_evals >= 4 and (o2_corr or 0.0) < 0.30))
+    return {
+        "proxy_quarantined": quarantined,
+        "consecutive_proxy_flops": consecutive_proxy_flops,
+        "proxy_live_evals": proxy_evals,
+        "o2_sign_agreement": o2_corr,
+        "recent_flop_tags": flop_tags[:4],
+        "quarantine_cost_cap_usd": 2.0,
+    }
+
+
 def _load_json(path: Path) -> Dict[str, Any]:
     try:
         if path.is_file():
@@ -138,6 +353,12 @@ def dispatch_ready_queue_jobs(
     rem_raw = budget_state.get("remaining_budget_usd")
     rem_usd = float(rem_raw) if rem_raw is not None else 0.0
 
+    basin_ledger = compute_basin_ledger(runs_dir)
+    retired_basins = set(basin_ledger.get("retired_basins") or [])
+    o2_breaker = compute_o2_proxy_circuit_breaker(runs_dir)
+    proxy_quarantined = bool(o2_breaker.get("proxy_quarantined"))
+    predicts_map, _ = _load_prediction_ledger(runs_dir)
+
     lock_path = runs_dir / "exp_queue.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     launched: List[Dict[str, Any]] = []
@@ -156,6 +377,20 @@ def dispatch_ready_queue_jobs(
                         jobs.append(obj)
                 except json.JSONDecodeError:
                     continue
+            # Rolling recent tiers for 50/50 Structural-Leap Quota enforcement
+            recent_tiers: List[str] = []
+            for j_hist in jobs:
+                st_h = str(j_hist.get("status") or "").lower()
+                if st_h in ("launched", "completed", "failed"):
+                    p_h = predicts_map.get(str(j_hist.get("pred_id") or "")) or {}
+                    recent_tiers.append(
+                        infer_job_tier(
+                            j_hist,
+                            tag=str(p_h.get("tag") or j_hist.get("id") or ""),
+                            hypothesis=str(p_h.get("hypothesis") or ""),
+                            cmd=str(j_hist.get("cmd") or ""),
+                        )
+                    )
             changed = False
             for job in jobs:
                 # A cert can exit under set -e before the wave writes its own
@@ -186,6 +421,44 @@ def dispatch_ready_queue_jobs(
                 min_b = max(float(reserve_guard_usd), float(job.get("min_budget_usd") or 0.0))
                 if rem_usd < min_b:
                     continue
+                # Hard Anti-Plateau Structural Enforcement:
+                #   1. Basin auto-retirement: block EXPLOIT jobs on retired basins (K>=6 or $20 without live PROMOTE)
+                #   2. O2 Goodhart circuit breaker: block >$2 proxy-motivated EXPLOIT jobs while quarantined
+                #   3. 50/50 Structural-Leap Quota: block a 4th consecutive EXPLOIT if 0 LEAPs ran in last 3 jobs
+                pred_rec = predicts_map.get(pred_id) or {}
+                j_tag = str(pred_rec.get("tag") or jid)
+                j_hyp = str(pred_rec.get("hypothesis") or "")
+                j_basin = infer_basin_id(j_tag, j_hyp, cmd, explicit_basin=job.get("basin_id") or pred_rec.get("basin_id"))
+                j_tier = infer_job_tier(job, tag=j_tag, hypothesis=j_hyp, cmd=cmd)
+                job.setdefault("basin_id", j_basin)
+                job.setdefault("tier", j_tier)
+                if j_tier == "EXPLOIT" and not bool(job.get("bypass_basin_retire")):
+                    if j_basin in retired_basins:
+                        job["status"] = "blocked_basin_retired"
+                        job["blocked_reason"] = (
+                            f"Basin {j_basin!r} auto-retired (>=6 runs or >=$20 without live PROMOTE). "
+                            "Queue a structural LEAP changing arch/lineage/engine/victory."
+                        )
+                        changed = True
+                        continue
+                    est_c = float(job.get("est_cost_usd") or pred_rec.get("est_cost_usd") or 0.0)
+                    if proxy_quarantined and _is_proxy_motivated_job(j_tag, j_hyp, cmd) and est_c > float(o2_breaker["quarantine_cost_cap_usd"]):
+                        job["status"] = "blocked_proxy_quarantined"
+                        job["blocked_reason"] = (
+                            f"O2 Goodhart circuit breaker active ({o2_breaker['consecutive_proxy_flops']} consecutive proxy live flops): "
+                            f"proxy-motivated EXPLOIT capped at <=$2 until live transfer is re-proven."
+                        )
+                        changed = True
+                        continue
+                    tail_tiers = recent_tiers[-3:]
+                    if len(tail_tiers) >= 3 and all(t == "EXPLOIT" for t in tail_tiers):
+                        job["status"] = "blocked_leap_quota"
+                        job["blocked_reason"] = (
+                            "50/50 Structural-Leap Quota active (3 consecutive EXPLOIT jobs with 0 LEAPs): "
+                            "launch a LEAP island job before queuing another local EXPLOIT."
+                        )
+                        changed = True
+                        continue
                 deps = [str(d).strip() for d in (job.get("depends_on") or []) if str(d).strip()]
                 deps_ok = True
                 for dep in deps:
@@ -230,8 +503,9 @@ def dispatch_ready_queue_jobs(
                 job["pid"] = pid
                 job["launched_ts"] = round(now, 3)
                 job["launched_ts_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+                recent_tiers.append(j_tier)
                 changed = True
-                launched.append({"id": jid, "pred_id": pred_id, "pid": pid, "log_path": str(log_p)})
+                launched.append({"id": jid, "pred_id": pred_id, "pid": pid, "log_path": str(log_p), "basin_id": j_basin, "tier": j_tier})
 
             if changed:
                 tmp = queue_path.with_suffix(".jsonl.tmp")
@@ -1057,6 +1331,8 @@ def scan_high_signal_near_misses(
     """
     now = time.time() if now_ts is None else float(now_ts)
     cutoff_sec = float(max_age_hours) * 3600.0
+    o2_breaker = compute_o2_proxy_circuit_breaker(runs_dir, recent_window=recent_window)
+    suppress_offline_causal = bool(o2_breaker.get("proxy_quarantined"))
     near_misses: List[Dict[str, Any]] = []
     seen_keys: set[str] = set()
 
@@ -1082,7 +1358,7 @@ def scan_high_signal_near_misses(
             continue
         rname = sp.parent.name
         cg = s.get("causal_gate")
-        if isinstance(cg, Mapping):
+        if isinstance(cg, Mapping) and not suppress_offline_causal:
             null_clean = cg.get("null_clean") is True
             d_all = float(cg.get("delta_all") or 0.0)
             d_mid = float(cg.get("delta_mid") or 0.0)
@@ -1179,6 +1455,9 @@ def summarize_plateau_telemetry(
 
     preds_since_success = 0
     spend_since_success = 0.0
+    preds_since_live_promote = 0
+    spend_since_live_promote = 0.0
+    live_promo_open = True
     falsified_streak = 0
     confounded_streak = 0
     falsified_open = True
@@ -1186,10 +1465,17 @@ def summarize_plateau_telemetry(
     for r in reversed(resolves):
         ok = r.get("succeeded") is True
         conf = r.get("confounded") is True
+        cost_r = float(r.get("actual_cost_usd") or 0.0)
+        if live_promo_open:
+            if _is_live_promotion_resolution(r):
+                live_promo_open = False
+            else:
+                preds_since_live_promote += 1
+                spend_since_live_promote += cost_r
         if ok:
             break
         preds_since_success += 1
-        spend_since_success += float(r.get("actual_cost_usd") or 0.0)
+        spend_since_success += cost_r
         if falsified_open:
             if not conf:
                 falsified_streak += 1
@@ -1200,6 +1486,13 @@ def summarize_plateau_telemetry(
                 confounded_streak += 1
             else:
                 confounded_open = False
+    # Continue counting live-promotion streak past non-promoting offline proxy passes
+    if live_promo_open and preds_since_live_promote < len(resolves):
+        for r in reversed(resolves[: len(resolves) - preds_since_live_promote]):
+            if _is_live_promotion_resolution(r):
+                break
+            preds_since_live_promote += 1
+            spend_since_live_promote += float(r.get("actual_cost_usd") or 0.0)
 
     win_res = resolves[-max(1, int(recent_window)) :]
     win_succeeded = sum(1 for r in win_res if r.get("succeeded") is True)
@@ -1260,10 +1553,15 @@ def summarize_plateau_telemetry(
         except OSError:
             pass
 
+    basin_ledger = compute_basin_ledger(runs_dir)
+    o2_breaker = compute_o2_proxy_circuit_breaker(runs_dir, recent_window=recent_window)
     near_misses = scan_high_signal_near_misses(runs_dir, now_ts=now_ts, recent_window=recent_window)
     pivot_required = bool(
         runs_since_last_promotion >= 5
         or preds_since_success >= 4
+        or preds_since_live_promote >= 6
+        or bool(basin_ledger.get("retired_basins"))
+        or bool(o2_breaker.get("proxy_quarantined"))
         or confounded_streak >= 2
         or online_starvation_alarm
         or (dom_share >= 0.45 and preds_since_success >= 3)
@@ -1275,9 +1573,15 @@ def summarize_plateau_telemetry(
         "pending_predictions": len(pending),
         "runs_since_last_promotion": runs_since_last_promotion,
         "predictions_since_last_success": preds_since_success,
+        "predictions_since_last_live_promote": preds_since_live_promote,
         "recent_falsified_streak": falsified_streak,
         "recent_confounded_streak": confounded_streak,
         "spend_since_last_success_usd": round(spend_since_success, 2),
+        "spend_since_last_live_promote_usd": round(spend_since_live_promote, 2),
+        "retired_basins": list(basin_ledger.get("retired_basins") or []),
+        "basin_ledger": basin_ledger.get("basins") or {},
+        "o2_proxy_breaker": o2_breaker,
+        "proxy_quarantined": bool(o2_breaker.get("proxy_quarantined")),
         "recent_window_n": len(win_res),
         "recent_window_succeeded": win_succeeded,
         "recent_window_falsified": win_falsified,
@@ -1394,15 +1698,23 @@ def build_director_prompt(
         alerts.append("!!! SELF-OPTIMIZING EFFICIENCY & BUNDLING MONITOR !!! " + " ".join(eff_notes))
     if pt.get("plateau_pivot_required"):
         alerts.append(
-            f"!!! ANTI-PLATEAU PIVOT RULE ACTIVE: runs_since_promo={pt.get('runs_since_last_promotion', 0)}, "
+            f"!!! ANTI-PLATEAU PIVOT RULE ACTIVE (QUEUE-ENFORCED): runs_since_promo={pt.get('runs_since_last_promotion', 0)}, "
             f"preds_since_ok={pt.get('predictions_since_last_success', 0)}, fals_streak={pt.get('recent_falsified_streak', 0)}, "
-            f"conf_streak={pt.get('recent_confounded_streak', 0)}, spend=${pt.get('spend_since_last_success_usd', 0.0)}, "
+            f"conf_streak={pt.get('recent_confounded_streak', 0)}, spend_since_promo=${pt.get('spend_since_last_live_promote_usd', pt.get('spend_since_last_success_usd', 0.0))}, "
+            f"retired_basins={pt.get('retired_basins', [])}, proxy_quarantined={pt.get('proxy_quarantined', False)}, "
             f"dom={pt.get('dominant_paradigm')}({int(round(100 * float(pt.get('dominant_paradigm_share') or 0.0)))}%). "
-            "Run Rung-0 causal triage (`scripts/fc_causal_loss_triage.py`) ONCE per new champion (not every turn) and switch paradigm per Retire-Config-Not-Family Rule."
+            "dispatch_ready_queue_jobs() HARD-BLOCKS EXPLOIT tweaks on retired basins and caps quarantined proxy retries at <=$2. "
+            "Tag every exp_queue.jsonl job with `basin_id` and `tier: LEAP|EXPLOIT` and pivot onto the 5 Structural-Leap Islands below."
         )
     if alerts:
         lines.extend(alerts)
         lines.append("")
+    lines.append("=== 5 STRUCTURAL-LEAP ISLANDS (MANDATORY >=50% SPEND & >=1 OF EVERY 2 TRACKS) ===")
+    for isl in STRUCTURAL_LEAP_ISLANDS:
+        lines.append(
+            f"  - [{isl['benchmark']}] {isl['id']} (cap ${isl['budget_cap_usd']:.0f}): {isl['summary']} | Kill: {isl['kill_criterion']}"
+        )
+    lines.append("")
     lines.extend([
         format_method_roi_and_hyperband_block(
             eff_roi,
@@ -1463,7 +1775,8 @@ def build_director_prompt(
         "Weigh Seat-2 challenges, reserve ~10% exploration budget, log BNW/AI findings in docs/STRATEGY_REGISTRY.jsonl, and avoid adding harness infra unless bottleneck-proven.",
         "2. Eval & Cadence: Screen finished waves on matched Emperor+Immortal Dev Panel (escalate promising arms to n >= 100 paired games) and run non-sealed Dev-Deity checks (seeds != 900001..900036) when `dev_deity_stale=True`, on >=+5pp Emperor/Immortal lift, or pre-promotion. "
         "Run Rung-0 causal triage (`scripts/fc_causal_loss_triage.py`) ONCE per new champion (NOT every turn). Triage flagged `HIGH-SIGNAL NEAR-MISSES` before abandoning.",
-        "3. HIGH-VELOCITY PARALLEL THROUGHPUT: Keep our 44 Spot CPU VMs & 2 Spot A100s busy via 2-4 independent `setsid nohup` + `runs/claims/` tracks and `runs/exp_queue.jsonl` (exit cleanly in <10 min). "
+        "3. HIGH-VELOCITY PARALLEL THROUGHPUT (ZERO TWEAK SPAM): Idle Spot VMs cost $0 — NEVER launch a retired-basin tweak just to fill slots. "
+        "Allocate >=50% of spend and >=1 of every 2 active tracks to the 5 Structural-Leap Islands via `setsid nohup` + `runs/claims/` and `runs/exp_queue.jsonl` (tagged with `basin_id` & `tier: LEAP|EXPLOIT`; exit cleanly in <10 min). "
         "For multi-gen ES climbs, pass `--keep-warm-sec 240` on gens 1..N-1 (`0` on final gen), `--pair-chunks 0`, `--max-invalid-seeds-per-pair 1..2`, and wire `fc_es_policy_opt.decide_es_step_action()`: "
         "2-gen smoke gate on unproven scopes only, 2-consecutive-declining-gen rollback & sigma damping, and skip `final_eval.sh` when `recommend_skip_final_eval` is True. "
         "Verify code fixes via `make verify` + Gate 0/1, commit & push `origin main`.",

@@ -99,12 +99,26 @@ V17_ENGINE_CAPABILITY_TRUTH_TABLE: str = (
 )
 
 
-def format_engine_reality_and_meta_audit_block(*, is_critic_seat: bool = False) -> str:
+def format_engine_reality_and_meta_audit_block(
+    *,
+    is_critic_seat: bool = False,
+    repo_dir: Optional[Path] = None,
+) -> str:
     """Format the permanent Engine Reality & Lab Meta-Audit Lens for Scientific Research Council Stage-1 seats."""
+    root = Path(repo_dir) if repo_dir is not None else Path(__file__).resolve().parents[1]
+    v18_staged = (root / "cpp" / "path2_staged" / "wave18-multi-victory").is_dir()
+    v18_bins = list((root / "runs" / "bin").glob("v18*")) if (root / "runs" / "bin").is_dir() else []
     lines = [
         "=== ENGINE REALITY & LAB META-AUDIT LENS (COMPILED v17 TRUTH TABLE) ===",
         V17_ENGINE_CAPABILITY_TRUTH_TABLE,
     ]
+    if v18_bins or v18_staged:
+        bin_note = f"compiled binary ready ({v18_bins[0].name})" if v18_bins else "staged in cpp/path2_staged/wave18-multi-victory"
+        lines.append(
+            f"  (e) DYNAMIC ENGINE UPDATE — v18 MULTI-VICTORY AVAILABLE ({bin_note}): "
+            "v18 unlocks d_world_in=32 FoW-legal Culture/Tourism observations + uncapped City-State gold gifts + Concert Tour fix. "
+            "The v17 Culture/Tourism ban applies ONLY to v17 binaries — DO NOT block v18 Culture/Diplomacy LEAP islands."
+        )
     if is_critic_seat:
         lines.append(
             "SEAT-2 CRITIC ENFORCEMENT: Explicitly reject any proposal that uses uncompiled/no-op CIV5_FC_* strings, "
@@ -149,13 +163,39 @@ def classify_method_family(tag: str, hypothesis: str = "") -> str:
     return "other"
 
 
-def compute_method_roi_ledger(runs_dir: Path) -> Dict[str, Any]:
-    """Compute per-method-family empirical ROI & UCB priority metrics from `runs/research_predictions.jsonl`
-    and `runs/predictions.jsonl`.
+def _is_offline_proxy_only_event(record: Mapping[str, Any]) -> bool:
+    """Return True when a prediction resolution reflects an offline proxy / screen-only check rather than live playing strength."""
+    if record.get("promoted") is True or record.get("live_promoted") is True:
+        return False
+    blob = " ".join(
+        str(record.get(k) or "")
+        for k in ("observed_metric", "lesson", "tag", "verdict", "outcome")
+    ).lower()
+    return any(tok in blob for tok in ("no-promote", "no_promote", "screen only", "offline", "holdout", "causal_gate", "proxy"))
 
-    Rewards verified gain/$ + UCB information value on under-explored families while softly penalizing
-    repeated high-spend clean falsifications WITHOUT ever permanently banning an algorithm family
-    (`ucb_priority_score >= 0.05` always).
+
+def _is_live_promotion_event(record: Mapping[str, Any]) -> bool:
+    """Return True ONLY when a resolved prediction reflects an actual live closed-loop PROMOTE."""
+    if record.get("promoted") is True or record.get("live_promoted") is True:
+        return True
+    if record.get("succeeded") is not True or record.get("confounded") is True:
+        return False
+    if _is_offline_proxy_only_event(record):
+        return False
+    blob = " ".join(
+        str(record.get(k) or "")
+        for k in ("observed_metric", "lesson", "tag", "verdict", "outcome")
+    ).lower()
+    return ("promote" in blob) or ("new champion" in blob)
+
+
+def compute_method_roi_ledger(runs_dir: Path, *, discount_gamma: float = 0.85) -> Dict[str, Any]:
+    """Compute per-method-family empirical ROI & Discounted UCB (gamma=0.85) priority metrics
+    from `runs/research_predictions.jsonl` and `runs/predictions.jsonl`.
+
+    Uses exponential recency discounting (non-stationary Discounted UCB) and weights real live
+    closed-loop promotions strictly above offline proxy passes, while never permanently banning
+    an algorithm family (`ucb_priority_score >= 0.05` always).
     """
     predicts: Dict[str, Dict[str, Any]] = {}
     resolves: List[Dict[str, Any]] = []
@@ -189,12 +229,25 @@ def compute_method_roi_ledger(runs_dir: Path) -> Dict[str, Any]:
                     seen_resolve_ids.add(pid)
                     resolves.append(obj)
 
+    gamma = max(0.5, min(1.0, float(discount_gamma)))
     acc: Dict[str, Dict[str, Any]] = {
-        fam: {"n_runs": 0, "n_succeeded": 0, "n_falsified": 0, "n_confounded": 0, "total_spend_usd": 0.0}
+        fam: {
+            "n_runs": 0,
+            "n_succeeded": 0,
+            "n_falsified": 0,
+            "n_confounded": 0,
+            "live_promotions": 0,
+            "total_spend_usd": 0.0,
+            "disc_clean": 0.0,
+            "disc_reward": 0.0,
+            "disc_fals": 0.0,
+            "disc_spend": 0.0,
+        }
         for fam in METHOD_ROI_FAMILIES
     }
     total_spend_all = 0.0
-    for r in resolves:
+    n_res_total = len(resolves)
+    for idx, r in enumerate(resolves):
         pid = str(r.get("pred_id") or "")
         pred = predicts.get(pid) or {}
         tag = str(r.get("tag") or pred.get("tag") or "")
@@ -203,18 +256,33 @@ def compute_method_roi_ledger(runs_dir: Path) -> Dict[str, Any]:
         if fam not in acc:
             continue
         bucket = acc[fam]
+        age = max(0, (n_res_total - 1) - idx)
+        w = gamma ** age
         bucket["n_runs"] += 1
         cost = max(0.0, float(r.get("actual_cost_usd") or 0.0))
         bucket["total_spend_usd"] += cost
+        bucket["disc_spend"] += w * cost
         total_spend_all += cost
         if r.get("confounded") is True:
             bucket["n_confounded"] += 1
         elif r.get("succeeded") is True:
             bucket["n_succeeded"] += 1
+            bucket["disc_clean"] += w
+            if _is_live_promotion_event(r):
+                bucket["live_promotions"] += 1
+                bucket["disc_reward"] += w * 1.15
+            elif _is_offline_proxy_only_event(r):
+                # Offline proxy / screen-only passes get heavily discounted credit so they
+                # never dominate genuine live playing-strength wins.
+                bucket["disc_reward"] += w * 0.30
+            else:
+                bucket["disc_reward"] += w * 1.0
         else:
             bucket["n_falsified"] += 1
+            bucket["disc_clean"] += w
+            bucket["disc_fals"] += w
 
-    total_runs_all = max(1, sum(b["n_runs"] for b in acc.values()))
+    total_disc_runs = max(1.0, sum(float(b["disc_clean"]) for b in acc.values()))
     families_out: Dict[str, Dict[str, Any]] = {}
     for fam in METHOD_ROI_FAMILIES:
         b = acc[fam]
@@ -222,31 +290,36 @@ def compute_method_roi_ledger(runs_dir: Path) -> Dict[str, Any]:
         n_succ = int(b["n_succeeded"])
         n_fals = int(b["n_falsified"])
         n_conf = int(b["n_confounded"])
+        n_live_promo = int(b["live_promotions"])
         n_clean = n_succ + n_fals
         tot_spend = round(float(b["total_spend_usd"]), 2)
         success_rate = round(float(n_succ) / float(n_clean), 4) if n_clean > 0 else 0.0
         avg_cost = round(float(tot_spend) / float(n_runs), 2) if n_runs > 0 else 0.0
 
-        # Cost-sensitive UCB priority score:
-        #   - Beta(1, 2) smoothed success rate weighted by log-compressed cost efficiency
-        #   - Verified success/$ ROI bonus
-        #   - UCB exploration bonus sqrt(ln(N + e) / (n_clean + 1)) for under-explored families
-        #   - Soft saturating penalty for repeated high-spend clean duds, floored at >= 0.05 (never bans family)
+        # Non-stationary Discounted UCB (gamma=0.85):
+        #   - Recency-weighted empirical reward (full credit on live PROMOTE, 0.45x on non-promo pass)
+        #   - Mild cost normalization (avoid biasing toward tiny $0.50 dead-end tweaks)
+        #   - Discounted UCB exploration bonus sqrt(ln(N_disc + e) / (n_disc + 1))
+        #   - Saturating penalty for recent clean duds, floored at >= 0.05 (never permanently bans)
+        d_clean = float(b["disc_clean"])
+        d_rew = float(b["disc_reward"])
+        d_fals = float(b["disc_fals"])
+        d_spend = float(b["disc_spend"])
         eff_cost = avg_cost if n_runs > 0 else 5.0
-        mu = float(n_succ + 1.0) / float(n_clean + 3.0)
-        cost_norm = 1.0 / (1.0 + math.log(1.0 + max(0.0, eff_cost) / 5.0))
-        roi_term = mu * cost_norm + 0.25 * min(1.0, float(n_succ) / max(1.0, float(tot_spend) / 5.0))
-        explore_term = 0.35 * math.sqrt(math.log(float(total_runs_all) + math.e) / float(n_clean + 1.0))
+        mu = float(d_rew + 0.75) / float(d_clean + 2.5)
+        cost_norm = 1.0 / (1.0 + 0.5 * math.log(1.0 + max(0.0, eff_cost) / 8.0))
+        roi_term = mu * cost_norm + 0.30 * min(1.0, (float(n_live_promo) + 0.35 * d_rew) / max(1.0, d_spend / 6.0))
+        explore_term = 0.35 * math.sqrt(math.log(total_disc_runs + math.e) / (d_clean + 1.0))
         dud_penalty = (
             0.35
-            * (1.0 - math.exp(-(float(n_fals) * max(0.5, avg_cost / 10.0)) / 6.0))
+            * (1.0 - math.exp(-(d_fals * max(0.5, eff_cost / 10.0)) / 4.0))
             * (1.0 - mu)
         )
         ucb_score = round(max(0.05, roi_term + explore_term - dud_penalty), 4)
 
         if n_clean == 0:
             status_hint = "unexplored"
-        elif success_rate >= 0.35 and avg_cost <= 10.0:
+        elif (n_live_promo > 0 or success_rate >= 0.35) and avg_cost <= 12.0:
             status_hint = "high_roi"
         elif n_fals >= 3 and success_rate < 0.20 and avg_cost >= 8.0:
             status_hint = "diminishing_returns_retire_failed_configs"
@@ -260,6 +333,8 @@ def compute_method_roi_ledger(runs_dir: Path) -> Dict[str, Any]:
             "n_succeeded": n_succ,
             "n_falsified": n_fals,
             "n_confounded": n_conf,
+            "live_promotions": n_live_promo,
+            "discounted_n_clean": round(d_clean, 3),
             "total_spend_usd": tot_spend,
             "success_rate": success_rate,
             "avg_cost_usd": avg_cost,
