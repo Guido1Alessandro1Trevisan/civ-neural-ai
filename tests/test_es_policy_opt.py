@@ -44,6 +44,27 @@ def test_es_fitness_strict_win_and_survival_dominance():
     assert poor_kept_loss > rich_cap_lost + 1.0
 
 
+def test_official_win_es_counts_only_matched_terminal_swings():
+    args = es.build_arg_parser().parse_args([
+        "--fitness-mode", "official_win", "--binary", "game", "--base-checkpoint", "parent",
+        "--out-dir", "out",
+    ])
+    rows = []
+    for seed, (plus, minus) in enumerate([(True, True), (False, False), (True, False)]):
+        for arm, win in [("challenger", plus), ("champion", minus)]:
+            rows.append(dict(arm=arm, seed=seed, official_win=win, difficulty="immortal",
+                             cap_lost=arm == "challenger", t200_sci=0 if arm == "challenger" else 900,
+                             rc=0, cp_leak=0, unhandled=0, summary_valid=True, official_ended=True,
+                             missing_audit=False, neural_ownership_pct=100))
+    result = es.summarize_antithetic_pair(rows, fitness_mode=args.fitness_mode)
+    assert result["delta_fitness_mean"] == pytest.approx(1 / 3)
+    assert result["by_difficulty"]["immortal"]["delta_fitness_mean"] == pytest.approx(1 / 3)
+    assert es.summarize_antithetic_pair(rows[:4], fitness_mode=args.fitness_mode)["delta_fitness_mean"] == 0
+    for invalid in [None, 0, "false"]:
+        with pytest.raises(ValueError, match="boolean"):
+            es.compute_es_fitness({"official_win": invalid}, args.fitness_mode)
+
+
 def test_derange_weights_fixed_point_free():
     w = [float(i) for i in range(1, 21)]
     d = es.derange_weights(w, seed=12345)

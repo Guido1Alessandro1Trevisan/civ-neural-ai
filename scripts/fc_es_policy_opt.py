@@ -162,6 +162,7 @@ ES_TRUNK_LORA_NAMES: Tuple[str, ...] = (
 
 ES_PARAM_SCOPES: Tuple[str, ...] = ("head", "bridge", "trunk_lora")
 ES_FITNESS_MODES: Tuple[str, ...] = (
+    "official_win",
     "v1",
     "v2_tempo",
     "v3_deity_tempo",
@@ -219,6 +220,8 @@ def compute_es_fitness(row: Mapping[str, Any], fitness_mode: str = "v1") -> floa
     """Strictly win-dominated terminal fitness scalar for CRN-ES.
 
     Modes:
+      - `official_win`: optimize only the terminal result. Matched outcomes cancel
+        exactly, including losses with different survival or science scores.
       - `v1`: original linear survival + progress fitness (default).
       - `v2_tempo`: strict win dominance (`>= 11.2` vs `<= 7.9`) + multiplicative
         `survival * (1 + 0.45 * tempo)` eliminating passive-turtle traps on 0%-win
@@ -249,6 +252,11 @@ def compute_es_fitness(row: Mapping[str, Any], fitness_mode: str = "v1") -> floa
         Strictly win-dominated: any kept-capital official win (`>= 15.8`) and even adversarial
         `cap_lost=True` win (`>= 13.6`) strictly beat the supremum loss (`<= 10.681 < 11.0`).
     """
+    mode = str(fitness_mode or "v1").strip().lower()
+    if mode == "official_win":
+        if type(row.get("official_win")) is not bool:
+            raise ValueError("official_win fitness requires a boolean terminal result")
+        return float(row["official_win"])
     win = 1.0 if row.get("official_win") else 0.0
     nt_win = 1.0 if row.get("non_time_win") else 0.0
     end_t = float(row.get("end_turn") or 330.0)
@@ -262,7 +270,6 @@ def compute_es_fitness(row: Mapping[str, Any], fitness_mode: str = "v1") -> floa
     bkr = float(row.get("bankrupt_turns") or 0.0)
     unh = float(row.get("unhappy_turns") or 0.0)
 
-    mode = str(fitness_mode or "v1").strip().lower()
     if mode == "v6_domination":
         vtype = str(row.get("victory_type") or "").strip().upper()
         dom_win = 1.0 if (win > 0.0 and vtype in ("DOM", "DOMINATION")) else 0.0
@@ -3311,7 +3318,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--small-tensor-mult", type=float, default=1.0,
                     help="Optional damping multiplier (<1.0, e.g. 0.35) + 0.01 RMS floor on 1D/small biases/norms/temps (default: 1.0 legacy)")
     ap.add_argument("--fitness-mode", default="v1", choices=ES_FITNESS_MODES,
-                    help="ES terminal fitness mode: v1 (default), v2_tempo, v3_deity_tempo, v4_deity_balanced, v5_diverse_victory, or v6_domination")
+                    help="ES terminal fitness (default v1). official_win excludes all shaping.")
     ap.add_argument("--prev-gen-summary", action="append", default=[],
                     help="Optional prior es_gen_summary.json path(s) (repeatable or comma-separated) for built-in anti-plateau/early-stop trend evaluation")
     ap.add_argument("--rollbacks-in-row", type=int, default=0,
