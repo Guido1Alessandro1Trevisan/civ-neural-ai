@@ -15,8 +15,9 @@ def probe(tmp_path, version):
     goal = goal[goal.index("if (!UnitsDetail::IsPlot"):goal.index("const int d =")]
     tile = empire.split("const int goldNow =", 1)[1].split("HOLD_TILE_BUY")[0]
     tile = tile[tile.index("if (goldNow"):].split("{", 1)[0]
-    refresh = empire.split("// Refresh local empire counts if", 1)[1]
-    refresh = refresh[refresh.index("if ("):].split("{", 1)[0]
+    # Include both the replacement recount and the ordinary enqueue guard.
+    refresh = empire.split('"Empire::CityProduction", entered, turn);', 1)[1]
+    refresh = refresh[refresh.index("if ("):refresh.index("const CvUnitEntry* pkU")]
     source = """
 #include <cmath>
 #include <cstdio>
@@ -35,7 +36,10 @@ namespace UnitsDetail {
     bool IsPlotRevealed(City* c, int t) { return c->isRevealed(t); }
     bool IsPlotVisible(City* c, int t) { return c->isVisible(t); }
 }
-namespace empire_detail { float Log1pNorm(float x, float y) { return std::log1p(x)/y; } }
+namespace empire_detail {
+    float Log1pNorm(float x, float y) { return std::log1p(x)/y; }
+    int CollectEmpireSummary(int actualTraders) { return actualTraders; }
+}
 const int eTeam=0, eMyRel=1, NO_RELIGION=-1, ORDER_TRAIN=0;
 float pop(City* pCity) {
     do { """ + spy + """ return popNorm; } while(false);
@@ -49,12 +53,12 @@ bool affordable(int goldNow, int cost) {
     """ + tile + """ { return cost > 0 && cost <= goldNow; }
     return false;
 }
-int tradeCount(bool bEmergencyInterrupt, bool bV26ReevalInterrupt, bool choseCurrent) {
-    int count = 1; // CollectEmpireSummary has counted the queued trader.
+int tradeCount(bool bEmergencyInterrupt, bool bV26ReevalInterrupt, bool choseCurrent,
+               bool entered=true, int kPlayer=2) {
+    int summary = 1; // One trader was queued before the decision.
     const int eOrder = ORDER_TRAIN;
-    bool entered = true;
-    """ + refresh + """ { ++count; }
-    return count;
+    """ + refresh + """ ++summary; }
+    return summary;
 }
 int main() {
     City a{3,0,false}, b{12,1,false};
@@ -63,6 +67,9 @@ int main() {
     a.visible=b.visible=true;
     std::printf("%d %d %d %d %d", pop(&a)!=pop(&b), target(&a)!=target(&b),
                 affordable(34,35), tradeCount(false,true,true), tradeCount(true,false,false));
+    // A replacement leaves one trader, a failed push after pop leaves none.
+    std::printf(" %d %d %d", tradeCount(false,true,false,true,1),
+                tradeCount(false,true,false,false,0), tradeCount(false,false,false));
 }
 """
     exe = tmp_path / f"probe{version}"
@@ -73,9 +80,10 @@ int main() {
 
 def test_hidden_city_features_and_action_availability(tmp_path):
     # Negative control keeps the old leak, gold cutoff and phantom queue increment detectable.
-    assert probe(tmp_path, 10) == "0 0 0 2 1 1 0 1 2"
-    for version in (11, None):
-        assert probe(tmp_path, version) == "1 1 1 1 1 1 0 1 2"
+    assert probe(tmp_path, 10) == "0 0 0 2 1 1 0 1 2 2 1 2"
+    assert probe(tmp_path, 11) == "1 1 1 1 1 1 0 1 2 2 1 2"
+    for version in (13, None):
+        assert probe(tmp_path, version) == "1 1 1 1 1 1 0 1 2 1 0 2"
 
 
 def test_unobserved_queue_outcomes_are_explicit():
