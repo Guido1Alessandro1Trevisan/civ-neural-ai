@@ -2361,3 +2361,10 @@ def test_exit_subsystem_weighting_after_balance_is_rejected(monkeypatch):
 
     monkeypatch.setattr(ex, "compute_group_balanced_contrastive_weights", late_weighting)
     assert "exit_balance" in gate.run_gate()["failed_checks"]
+
+
+def test_exit_unadjusted_window_sampling_is_rejected(monkeypatch):
+    import fc_reseed_exit_distill as ex
+
+    monkeypatch.setattr(ex, "bptt_sampling_weights", lambda pairs, w, limit: w)
+    assert "exit_balance" in gate.run_gate()["failed_checks"]

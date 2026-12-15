@@ -534,6 +534,41 @@ def _group_paired_bptt_windows(
     return [(p, n) for g, (p, n) in sorted(by_g.items()) if p and n]
 
 
+def bptt_sampling_weights(
+    pairs: Sequence[Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]],
+    advantages: np.ndarray,
+    dec_per_turn: int,
+) -> np.ndarray:
+    """Undo window overlap and decision subsampling conditional on drawing a group.
+
+    Each side draws one uniform window. Each turn draws a uniform subset of
+    decisions, including the commit row in the lottery. A row can be reached
+    through several overlapping windows, so add their probabilities first.
+    """
+    inclusion = np.zeros(len(advantages), dtype=np.float64)
+    for pair in pairs:
+        for side in pair:
+            for window in side:
+                for slot in window["slots"]:
+                    pre, post = slot["pre_rows"], slot["post_rows"]
+                    n = len(pre) + len(post)
+                    prob = min(n, dec_per_turn) / (n * len(side))
+                    inclusion[pre] += prob
+                    inclusion[post] += prob
+    if not np.all((inclusion > 0) & (inclusion <= 1 + 1e-9)):
+        raise ValueError("Invalid BPTT row inclusion probability or unpaired trajectory")
+    return (advantages / inclusion).astype(np.float32)
+
+
+def _sample_turn_rows(slot, limit, rng):
+    """Uniform sample. All rows through the commit use the incoming memory."""
+    pre, post = slot["pre_rows"], slot["post_rows"]
+    n = len(pre) + len(post)
+    indices = range(n) if n <= limit else rng.choice(n, size=limit, replace=False)
+    return [(int(pre[j]), False) if j < len(pre) else (int(post[j - len(pre)]), True)
+            for j in indices]
+
+
 def compute_bptt_window_losses(
     student: PureCivFormer,
     init_model: PureCivFormer,
@@ -545,6 +580,7 @@ def compute_bptt_window_losses(
     mode: str,
     rng: np.random.Generator,
     dec_per_turn: int = 2,
+    n_groups: int = 0,
     clip_eps: float = 0.25,
     device: torch.device,
     use_bf16: bool = True,
@@ -560,6 +596,9 @@ def compute_bptt_window_losses(
         z = torch.tensor(0.0, device=device)
         return z, z, 0
     max_t = max(len(w["slots"]) for w in batch_windows)
+    paired = mode.startswith("contrastive_")
+    if paired and (n_groups <= 0 or b_win % 2):
+        raise ValueError("Expected paired BPTT samples with inclusion-corrected advantages")
     extra_k = max(0, int(dec_per_turn) - 1)
 
     c0_idx = np.asarray([w["slots"][0]["commit_row"] for w in batch_windows], dtype=np.int64)
@@ -591,73 +630,66 @@ def compute_bptt_window_losses(
             )
             i_probs = F.softmax(i_logits.float().masked_fill(~cm, -1e9), dim=-1) * cm.float()
 
-        chosen_t = torch.from_numpy(data["chosen_idx"][c_idx]).to(device=device, dtype=torch.long)
-        adv_t = torch.from_numpy(adv_w[c_idx]).to(device=device, dtype=torch.float32)
-        sw_c = sub_table_t[torch.from_numpy(data["sub_id"][c_idx]).to(device=device, dtype=torch.long)]
-        pg_terms.append(
-            compute_clipped_contrastive_loss_per_row(s_logits, i_logits, chosen_t, cm, adv_t, clip_eps=float(clip_eps))
-        )
-        kl_terms.append(de.compute_forward_kl_per_row(s_logits, i_probs, cm))
-        sw_terms.append(sw_c)
-        n_scored += len(c_idx)
+        # Always advance memory, even when a commit is not sampled for loss.
+        commits = []
+        ex_rows: List[int] = []
+        ex_mem_s_list: List[torch.Tensor] = []
+        ex_mem_i_list: List[torch.Tensor] = []
+        for loc_i, wi in enumerate(active_pos):
+            slot = batch_windows[wi]["slots"][t]
+            if paired:
+                selected = _sample_turn_rows(slot, dec_per_turn, rng)
+            else:
+                # Preserve the positive-only SFT sampler.
+                selected = [(slot["commit_row"], False)]
+                for rows, post in ((slot["post_rows"], True), (slot["pre_rows"][1:], False)):
+                    take = min(len(rows), extra_k + 1 - len(selected))
+                    if take:
+                        picks = rows if take == len(rows) else rng.choice(rows, size=take, replace=False)
+                        selected.extend((int(r), post) for r in picks)
+            for r, post in selected:
+                if r == slot["commit_row"]:
+                    commits.append(loc_i)
+                else:
+                    ex_rows.append(r)
+                    ex_mem_s_list.append((next_mem_s if post else cur_mem_s)[loc_i])
+                    ex_mem_i_list.append((next_mem_i if post else cur_mem_i)[loc_i])
 
-        # 2. Additional decisions inside turn t (post_rows consume live next_mem_s; extra pre_rows consume cur_mem_s)
-        if extra_k > 0:
-            ex_rows: List[int] = []
-            ex_mem_s_list: List[torch.Tensor] = []
-            ex_mem_i_list: List[torch.Tensor] = []
-            for loc_i, wi in enumerate(active_pos):
-                slot = batch_windows[wi]["slots"][t]
-                post_r = slot["post_rows"]
-                pre_r = slot["pre_rows"][1:]  # exclude commit_row already scored
-                picked = 0
-                if len(post_r) > 0:
-                    take = min(extra_k, len(post_r))
-                    chosen_r = (
-                        post_r
-                        if len(post_r) <= take
-                        else rng.choice(post_r, size=take, replace=False)
-                    )
-                    for r in np.asarray(chosen_r, dtype=np.int64).tolist():
-                        ex_rows.append(r)
-                        ex_mem_s_list.append(next_mem_s[loc_i])
-                        ex_mem_i_list.append(next_mem_i[loc_i])
-                        picked += 1
-                if picked < extra_k and len(pre_r) > 0:
-                    take = min(extra_k - picked, len(pre_r))
-                    chosen_r = (
-                        pre_r
-                        if len(pre_r) <= take
-                        else rng.choice(pre_r, size=take, replace=False)
-                    )
-                    for r in np.asarray(chosen_r, dtype=np.int64).tolist():
-                        ex_rows.append(r)
-                        ex_mem_s_list.append(cur_mem_s[loc_i])
-                        ex_mem_i_list.append(cur_mem_i[loc_i])
-            if ex_rows:
-                ex_idx = np.asarray(ex_rows, dtype=np.int64)
-                ex_ms = torch.stack(ex_mem_s_list, dim=0)
-                ex_mi = torch.stack(ex_mem_i_list, dim=0)
-                es_logits, ecm = de._forward_logits_batch(
-                    student, data, ex_idx, device=device, use_bf16=use_bf16, mem_prev_override=ex_ms
-                )
-                with torch.no_grad():
-                    ei_logits, _ = de._forward_logits_batch(
-                        init_model, data, ex_idx, device=device, use_bf16=use_bf16, mem_prev_override=ex_mi
-                    )
-                    ei_probs = F.softmax(ei_logits.float().masked_fill(~ecm, -1e9), dim=-1) * ecm.float()
-                e_chosen = torch.from_numpy(data["chosen_idx"][ex_idx]).to(device=device, dtype=torch.long)
-                e_adv = torch.from_numpy(adv_w[ex_idx]).to(device=device, dtype=torch.float32)
-                e_sw = sub_table_t[torch.from_numpy(data["sub_id"][ex_idx]).to(device=device, dtype=torch.long)]
-                pg_terms.append(
-                    compute_clipped_contrastive_loss_per_row(
-                        es_logits, ei_logits, e_chosen, ecm, e_adv, clip_eps=float(clip_eps)
-                    )
-                )
-                kl_terms.append(de.compute_forward_kl_per_row(es_logits, ei_probs, ecm))
-                sw_terms.append(e_sw)
-                n_scored += len(ex_idx)
+        if commits:
+            idx = c_idx[commits]
+            pick = torch.as_tensor(commits, device=device, dtype=torch.long)
+            chosen_t = torch.as_tensor(data["chosen_idx"][idx], device=device, dtype=torch.long)
+            adv_t = torch.as_tensor(adv_w[idx], device=device, dtype=torch.float32)
+            sw_terms.append(sub_table_t[torch.as_tensor(data["sub_id"][idx], device=device, dtype=torch.long)])
+            pg_terms.append(compute_clipped_contrastive_loss_per_row(
+                s_logits[pick], i_logits[pick], chosen_t, cm[pick], adv_t, clip_eps=float(clip_eps)
+            ))
+            kl_terms.append(de.compute_forward_kl_per_row(s_logits[pick], i_probs[pick], cm[pick]))
+            n_scored += len(idx)
 
+        if ex_rows:
+            ex_idx = np.asarray(ex_rows, dtype=np.int64)
+            ex_ms = torch.stack(ex_mem_s_list, dim=0)
+            ex_mi = torch.stack(ex_mem_i_list, dim=0)
+            es_logits, ecm = de._forward_logits_batch(
+                student, data, ex_idx, device=device, use_bf16=use_bf16, mem_prev_override=ex_ms
+            )
+            with torch.no_grad():
+                ei_logits, _ = de._forward_logits_batch(
+                    init_model, data, ex_idx, device=device, use_bf16=use_bf16, mem_prev_override=ex_mi
+                )
+                ei_probs = F.softmax(ei_logits.float().masked_fill(~ecm, -1e9), dim=-1) * ecm.float()
+            e_chosen = torch.from_numpy(data["chosen_idx"][ex_idx]).to(device=device, dtype=torch.long)
+            e_adv = torch.from_numpy(adv_w[ex_idx]).to(device=device, dtype=torch.float32)
+            e_sw = sub_table_t[torch.from_numpy(data["sub_id"][ex_idx]).to(device=device, dtype=torch.long)]
+            pg_terms.append(
+                compute_clipped_contrastive_loss_per_row(
+                    es_logits, ei_logits, e_chosen, ecm, e_adv, clip_eps=float(clip_eps)
+                )
+            )
+            kl_terms.append(de.compute_forward_kl_per_row(es_logits, ei_probs, ecm))
+            sw_terms.append(e_sw)
+            n_scored += len(ex_idx)
         # 3. Advance recurrent memory state (preserve autograd graph without in-place mutation)
         if len(active_pos) == b_win:
             mem_s = next_mem_s
@@ -674,7 +706,12 @@ def compute_bptt_window_losses(
     all_kl = torch.cat(kl_terms, dim=0)
     all_sw = torch.cat(sw_terms, dim=0)
     all_sw = all_sw / torch.clamp(all_sw.mean(), min=1e-6)
-    loss_pg = all_pg.mean() if mode.startswith("contrastive_") else (all_pg * all_sw).mean()
+    # Uniform groups, one window per side. Dividing by the random number
+    # of scored decisions instead would reintroduce length-dependent bias.
+    if paired:
+        loss_pg = all_pg.sum() * (n_groups / ((b_win // 2) * len(adv_w)))
+    else:
+        loss_pg = (all_pg * all_sw).mean()
     loss_kl = (all_kl * all_sw).mean()
     return loss_pg, loss_kl, int(n_scored)
 
@@ -1044,6 +1081,7 @@ def train_reseed_exit(
             bptt_paired_groups = _group_paired_bptt_windows(bptt_windows)
             if not bptt_paired_groups:
                 raise RuntimeError("No paired pos/neg BPTT windows available for contrastive mode")
+            adv_w = bptt_sampling_weights(bptt_paired_groups, adv_w, eff_dec_per_turn)
             # Target ~batch_size decisions per step: 2 windows per pair * bptt_len * dec_per_turn
             n_pairs_step = max(1, int(round(float(batch_size) / max(1.0, float(2 * eff_bptt_len * eff_dec_per_turn)))))
             bptt_windows_per_step = 2 * n_pairs_step
@@ -1094,6 +1132,7 @@ def train_reseed_exit(
                 mode=mode,
                 rng=rng,
                 dec_per_turn=eff_dec_per_turn,
+                n_groups=len(bptt_paired_groups),
                 clip_eps=float(clip_eps),
                 device=device,
                 use_bf16=use_bf16,

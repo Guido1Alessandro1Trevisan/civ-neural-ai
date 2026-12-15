@@ -2343,6 +2343,15 @@ def check_exit_balance() -> Dict[str, Any]:
             reasons.append("unbalanced effective ExIt group weights")
         if not (abs(w[1]) > abs(w[0]) > 0):
             reasons.append("rare subsystem weighting missing")
+        # One paired window, unequal turn sizes. At one scored row per
+        # turn the two-row turns must each carry twice the full-bank weight.
+        data = dict(sub_id=np.ones(6), episode_id=np.array([1, 1, 2, 3, 4, 4]),
+                    cf_group_id=groups, turn=np.ones(6), mem_prev=np.zeros((6, 2)))
+        windows = ex.build_turn_bptt_windows(data, is_pos=positive)
+        pairs = ex._group_paired_bptt_windows(windows)
+        effective = ex.bptt_sampling_weights(pairs, w, 1) / np.array([2, 2, 1, 1, 2, 2])
+        if not np.allclose(effective, w, atol=1e-6):
+            reasons.append("BPTT decision sampling changed signed credit")
     return {"ok": not reasons, "reasons": reasons, "skipped": False, "warnings": [], "metrics": {}}
 
 

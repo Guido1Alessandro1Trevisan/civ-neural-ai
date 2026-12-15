@@ -225,3 +225,21 @@ def test_bptt_train_reseed_exit_step1_zero_kl_and_clears_memory_ceiling(tmp_path
     # Directly verify MEMORY_HORIZON_CEILING is cleared by this telemetry!
     breaches = detect_architectural_ceilings(rep["memory_telemetry"])
     assert not any(b["code"] == "MEMORY_HORIZON_CEILING" for b in breaches)
+
+
+@pytest.mark.parametrize("limit", [1, 2, 8])
+def test_paired_window_expected_credit_matches_every_decision(limit):
+    # Two overlapping windows vs a short branch. Row 1 shares the commit
+    # memory and must remain reachable even though row 2 is post-commit.
+    ds = dict(sub_id=np.ones(7), cf_group_id=np.ones(7), episode_id=np.array([1]*5 + [2]*2),
+              turn=np.array([1, 1, 1, 2, 3, 1, 1]), mem_prev=np.array([[0], [0], [1], [1], [2], [0], [1]]))
+    weights = np.array([1, 2, 3, 4, 5, -7, -8], dtype=np.float32)
+    windows = red.build_turn_bptt_windows(ds, bptt_len=2, is_pos=weights > 0)
+    pairs = red._group_paired_bptt_windows(windows)
+    corrected = red.bptt_sampling_weights(pairs, weights, limit)
+    inclusion = np.array([min(3, limit) / 6]*3 + [1, .5] + [min(2, limit) / 2]*2)
+    np.testing.assert_allclose(corrected * inclusion, weights)
+    rng = np.random.default_rng(42)
+    draws = [red._sample_turn_rows(windows[0]["slots"][0], limit, rng) for _ in range(60)]
+    assert {row for draw in draws for row in draw} == {(0, False), (1, False), (2, True)}
+    assert all(len(set(draw)) == len(draw) == min(limit, 3) for draw in draws)
