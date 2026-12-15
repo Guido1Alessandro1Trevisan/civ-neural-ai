@@ -5302,6 +5302,68 @@ class _HostRelations(_HostTensor):
         self.packed = packed
 
 
+def build_pbrs_turn_snapshots(
+    data: Mapping[str, np.ndarray],
+    fidx: np.ndarray,
+    *,
+    wf: Any,
+    wt: Any,
+    wm: Any,
+    wqr: Any,
+    wrel_p: Any,
+    mp: Any,
+    pbrs_dw: int,
+) -> Dict[str, np.ndarray]:
+    """Extract per-turn world snapshots for frozen PBRS critic inference (Bug #351).
+
+    `cmd_train` pops large world/memory arrays out of `data` into GPU tensors or
+    `_HostTensor`/`_HostRelations` wrappers (potentially `torch.bfloat16`) before
+    PBRS runs. Reconstructs the exact NumPy snapshot dict expected by
+    `fc_train_value_critic._predict_all` safely across CPU/CUDA/bfloat16/HostTensor
+    and `d_world_in=32 -> pbrs_dw=24` slicing.
+    """
+    import torch
+
+    fidx_np = np.asarray(fidx, dtype=np.int64)
+    fidx_cpu = torch.from_numpy(fidx_np)
+
+    def _take_np(src: Any, *, as_float32: bool = False, slice_last: Optional[int] = None) -> np.ndarray:
+        if isinstance(src, _HostTensor):
+            t = src.tensor[fidx_cpu]
+        elif isinstance(src, torch.Tensor):
+            idx_t = fidx_cpu.to(device=src.device) if src.device.type != "cpu" else fidx_cpu
+            t = src[idx_t]
+        else:
+            arr = np.asarray(src)[fidx_np]
+            if slice_last is not None and arr.ndim >= 1 and arr.shape[-1] > slice_last:
+                arr = arr[..., :slice_last]
+            return arr.astype(np.float32, copy=False) if as_float32 else arr
+        if slice_last is not None and t.ndim >= 1 and int(t.shape[-1]) > slice_last:
+            t = t[..., :slice_last]
+        if as_float32 or t.dtype == torch.bfloat16:
+            t = t.to(dtype=torch.float32)
+        return t.detach().cpu().numpy()
+
+    snaps: Dict[str, np.ndarray] = {
+        "world_feat": _take_np(wf, as_float32=True, slice_last=int(pbrs_dw)),
+        "world_type": _take_np(wt),
+        "world_mask": _take_np(wm),
+        "world_hex_qr": _take_np(wqr),
+        "world_rel_packed": _take_np(wrel_p),
+        "mem_prev": _take_np(mp, as_float32=True),
+        "turn": np.asarray(data["turn"][fidx_np]),
+        "diff_id": (
+            np.asarray(data["diff_id"][fidx_np])
+            if "diff_id" in data
+            else np.zeros((len(fidx_np),), dtype=np.int64)
+        ),
+    }
+    for opt_k in ("world_len", "map_w"):
+        if opt_k in data:
+            snaps[opt_k] = np.asarray(data[opt_k][fidx_np])
+    return snaps
+
+
 def cmd_train(args: argparse.Namespace) -> int:
     import torch
     import torch.nn.functional as F
@@ -5876,22 +5938,18 @@ def cmd_train(args: argparse.Namespace) -> int:
         pbrs_base_str = str(getattr(args, "pbrs_critic_base", "") or "").strip() or str(args.init_cvfc)
         pbrs_critic = _cad.load_frozen_value_critic(Path(pbrs_critic_pt_str), Path(pbrs_base_str), dev)
         fidx = extract_episode_turn_first_indices(ep_ids_all_np, data["turn"].astype(np.int64, copy=False))
-        snap_keys = (
-            "world_feat",
-            "world_type",
-            "world_mask",
-            "world_hex_qr",
-            "world_rel_packed",
-            "mem_prev",
-            "turn",
-            "diff_id",
-            "world_len",
-            "map_w",
-        )
-        snaps_pbrs = {k: data[k][fidx] for k in snap_keys if k in data}
         pbrs_dw = int(getattr(getattr(pbrs_critic, "encoder", pbrs_critic), "d_world_in", 24))
-        if "world_feat" in snaps_pbrs and int(snaps_pbrs["world_feat"].shape[-1]) > pbrs_dw:
-            snaps_pbrs["world_feat"] = snaps_pbrs["world_feat"][..., :pbrs_dw]
+        snaps_pbrs = build_pbrs_turn_snapshots(
+            data,
+            fidx,
+            wf=wf,
+            wt=wt,
+            wm=wm,
+            wqr=wqr,
+            wrel_p=wrel_p,
+            mp=mp,
+            pbrs_dw=pbrs_dw,
+        )
         wl_p, cl20_p, cl50_p = _vc._predict_all(
             pbrs_critic, snaps_pbrs, device=dev, batch_size=512, use_bf16=use_bf16, return_cap50=True
         )

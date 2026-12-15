@@ -4449,6 +4449,75 @@ def test_bug350_prince_flood_pull_budget_never_starves_non_prince_chunks() -> No
     assert (act_done, reason_done) == ("stop_vm", "decision_budget_cap")
 
 
+def test_bug351_pbrs_snapshots_after_data_pop_bf16_host_and_d32(tmp_path):
+    """Bug #351: PBRS critic snapshot extraction must work after cmd_train pops
+    world/memory arrays from `data` into bfloat16/HostTensor tensors and must
+    slice d_world_in=32 down to pbrs_dw=24 before calling `_predict_all`."""
+    import torch
+    import fc_real_bnw_rl as rl
+    import fc_train_value_critic as vc
+    from civ_ai.civ5.models.pure_civformer import PureCivFormer
+
+    n, l_max, d_w = 12, 64, 32
+    rel_bytes = (l_max * l_max + 3) // 4
+    rng = np.random.default_rng(351)
+    raw_wf = rng.normal(size=(n, l_max, d_w)).astype(np.float32)
+    raw_mp = rng.normal(size=(n, 64)).astype(np.float32)
+    raw_wt = np.zeros((n, l_max), dtype=np.uint8)
+    raw_wm = np.ones((n, l_max), dtype=np.bool_)
+    raw_wqr = np.zeros((n, l_max, 2), dtype=np.int16)
+    raw_wrel = np.zeros((n, rel_bytes), dtype=np.uint8)
+
+    # Simulate cmd_train popping large world arrays out of `data`
+    data = {
+        "turn": np.arange(n, dtype=np.int16),
+        "diff_id": np.full(n, 2, dtype=np.uint8),
+        "world_len": np.full(n, l_max, dtype=np.int16),
+        "map_w": np.full(n, 66, dtype=np.int64),
+    }
+    fidx = np.array([0, 3, 7, 10], dtype=np.int64)
+
+    # Test 1: bfloat16 tensors directly (A100 CUDA path)
+    snaps_bf16 = rl.build_pbrs_turn_snapshots(
+        data,
+        fidx,
+        wf=torch.from_numpy(raw_wf).to(torch.bfloat16),
+        wt=torch.from_numpy(raw_wt),
+        wm=torch.from_numpy(raw_wm),
+        wqr=torch.from_numpy(raw_wqr),
+        wrel_p=torch.from_numpy(raw_wrel),
+        mp=torch.from_numpy(raw_mp).to(torch.bfloat16),
+        pbrs_dw=24,
+    )
+    assert snaps_bf16["world_feat"].shape == (4, l_max, 24)
+    assert snaps_bf16["world_feat"].dtype == np.float32
+    assert snaps_bf16["mem_prev"].shape == (4, 64)
+    assert snaps_bf16["mem_prev"].dtype == np.float32
+
+    # Test 2: _HostTensor + _HostRelations wrapper path (large-batch staging path)
+    snaps_host = rl.build_pbrs_turn_snapshots(
+        data,
+        fidx,
+        wf=rl._HostTensor(torch.from_numpy(raw_wf).to(torch.float16), torch.device("cpu"), dtype=torch.bfloat16),
+        wt=torch.from_numpy(raw_wt),
+        wm=torch.from_numpy(raw_wm),
+        wqr=torch.from_numpy(raw_wqr),
+        wrel_p=rl._HostRelations(torch.from_numpy(raw_wrel), torch.device("cpu")),
+        mp=torch.from_numpy(raw_mp).to(torch.bfloat16),
+        pbrs_dw=24,
+    )
+    assert snaps_host["world_feat"].shape == (4, l_max, 24)
+    assert snaps_host["world_rel_packed"].shape == (4, rel_bytes)
+
+    # Test 3: End-to-end `_predict_all` call with real PureCivFormerValueCritic (d_world_in=24)
+    base = PureCivFormer(d_model=128, n_heads=4, world_layers=4, action_layers=2, d_world_in=24)
+    critic = vc.PureCivFormerValueCritic(base, use_cap_risk_50t=True)
+    wl, cl20, cl50 = vc._predict_all(critic, snaps_bf16, device=torch.device("cpu"), batch_size=2, use_bf16=False, return_cap50=True)
+    assert wl.shape == (4,) and cl20.shape == (4,) and cl50 is not None and cl50.shape == (4,)
+    assert np.all(np.isfinite(wl)) and np.all(np.isfinite(cl20)) and np.all(np.isfinite(cl50))
+
+
+
 
 
 
