@@ -1318,14 +1318,27 @@ def compute_causal_deity_v4_turn_rewards(
             cap_loss_turn=cap_t_int,
             official_win=bool(official_win),
         )
-        for src_deltas in (st_deltas, kd_deltas, sp_ms_deltas):
+        st_paid_in_window = 0.0
+        kd_paid_in_window = 0.0
+        sp_ms_paid_in_window = 0.0
+        for src_kind, src_deltas in (("st", st_deltas), ("kd", kd_deltas), ("sp_ms", sp_ms_deltas)):
             for ev_t, delta_v in src_deltas.items():
-                if truncated and ev_t > uniq_t[-1]:
+                if truncated and (ev_t < uniq_t[0] or ev_t > uniq_t[-1]):
                     continue
                 idx_ev = bisect.bisect_right(uniq_t, int(ev_t)) - 1
                 target_t = uniq_t[idx_ev] if idx_ev >= 0 else uniq_t[0]
                 if truncated or target_t < uniq_t[-1]:
                     event_turn_deltas[target_t] = event_turn_deltas.get(target_t, 0.0) + float(delta_v)
+                if src_kind == "st":
+                    st_paid_in_window += float(delta_v)
+                elif src_kind == "kd":
+                    kd_paid_in_window += float(delta_v)
+                else:
+                    sp_ms_paid_in_window += float(delta_v)
+        if truncated:
+            st_total_paid = st_paid_in_window
+            kd_total_paid = kd_paid_in_window
+            sp_ms_total_paid = sp_ms_paid_in_window
 
         # Causal exact-turn attribution for T50/T100/T150/T200 macro milestones (never dumped onto end_turn!)
         sorted_row_turns = sorted(rows_by_t.keys())

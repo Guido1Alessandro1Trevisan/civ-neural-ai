@@ -2393,3 +2393,34 @@ def test_r6_multi_city_same_turn_drop_credited_on_capture_turn():
     pot_diff_per_city = 0.15 * worker.R6_SHAPING_SCALE * 0.025 * (worker.DEFAULT_GAMMA_TURN ** 1)
     expected_extra_pen = worker.R6_CITY_LOSS_PEN_SCALED + pot_diff_per_city
     assert (r1[11] - r2[11]) == pytest.approx(expected_extra_pen, abs=1e-5)
+
+
+def test_bug330_truncated_window_excludes_pre_and_post_window_events_and_diag() -> None:
+    """Bug #330 regression: truncated windows must neither credit pre-window events onto
+    uniq_t[0] nor report unpaid pre/post-window totals in diag_out."""
+    import fc_online_actor_worker as worker
+
+    diag_pre: dict = {}
+    r_pre = worker.compute_causal_deity_v4_turn_rewards(
+        [10, 11, 12],
+        0.0,
+        combat_kd_by_turn={9: 1},
+        reward_v6_event=True,
+        truncated=True,
+        diag_out=diag_pre,
+    )
+    assert r_pre == {10: 0.0, 11: 0.0, 12: 0.0}
+    assert diag_pre["combat_kd_shaping"] == pytest.approx(0.0, abs=1e-9)
+
+    diag_post: dict = {}
+    r_post = worker.compute_causal_deity_v4_turn_rewards(
+        [10, 11, 12],
+        0.0,
+        combat_kd_by_turn={11: 2, 13: 3},
+        reward_v6_event=True,
+        truncated=True,
+        diag_out=diag_post,
+    )
+    assert r_post[11] == pytest.approx(0.0050, abs=1e-9)
+    assert sum(r_post.values()) == pytest.approx(0.0050, abs=1e-9)
+    assert diag_post["combat_kd_shaping"] == pytest.approx(0.0050, abs=1e-9)

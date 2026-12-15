@@ -676,3 +676,31 @@ def test_bug208_counterfactual_verifier_requires_overall_paired_lift():
     res_good = fc_eval.verify_loss_cause_counterfactual(base_rows, good_intv, target_cause="military_collapse", n_boot=500)
     assert res_good["status"] == fc_eval.LOSS_CAUSE_CONFIDENCE_VERIFIED
     assert res_good["overall_n_flipped_to_win"] == 12 and res_good["overall_n_regressed_to_loss"] == 0
+
+
+def test_bug329_invalid_eval_rows_excluded_from_reward_routing_and_non_circular_auc() -> None:
+    """Bug #329 regression: rc=0 rows with summary_valid=False, cp_leak!=0, missing_audit=True,
+    or loss_cause='infra_error' must be excluded from n_games/WR/routing and counted in infra_friction;
+    also verify non-circular survival AUC removes direct cap_lost terms from fallback proxy."""
+    for bad in (
+        {"summary_valid": False, "cp_leak": 0},
+        {"cp_leak": 1},
+        {"missing_audit": True, "cp_leak": 0},
+        {"loss_cause": "infra_error", "cp_leak": 0},
+    ):
+        row = dict(bad, rc=0, official_win=True)
+        res = fc_eval.compute_reward_quality_and_routing([row])
+        assert res["n_games"] == 0
+        assert res["official_wins"] == 0
+        assert res["primary_win_rate_pct"] == 0.0
+        assert "infra_friction" in res["triggered_audits"]
+        assert res["recommended_track"] == "infra_debug"
+
+    # Non-circular survival AUC must NOT report 1.0 when only cap_lost varies and all other features are identical
+    circ_rows = [
+        {"rc": 0, "cp_leak": 0, "cap_lost": True, "end_turn": 200, "t200_sci": 200.0},
+        {"rc": 0, "cp_leak": 0, "cap_lost": False, "end_turn": 200, "t200_sci": 200.0},
+    ]
+    res_circ = fc_eval.compute_reward_quality_and_routing(circ_rows)
+    assert res_circ["shaping_vs_survival_auc"] == 1.0
+    assert res_circ["shaping_vs_survival_non_circular_auc"] == 0.5

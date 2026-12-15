@@ -3787,7 +3787,24 @@ def compute_reward_quality_and_routing(
     `runs/EXPERIMENT_LEDGER.jsonl` history.
     """
     all_rows = list(rows or ())
-    valid = [r for r in all_rows if int(r.get("rc", 0) or 0) == 0]
+    def _has_cp_leak_err(val: Any) -> bool:
+        if val is None:
+            return False
+        try:
+            return int(val) != 0
+        except (TypeError, ValueError):
+            return True
+
+    def _is_invalid_eval_row(r: Mapping[str, Any]) -> bool:
+        return (
+            int(r.get("rc", 0) or 0) != 0
+            or r.get("summary_valid") is False
+            or str(r.get("loss_cause", "")).strip().lower() == "infra_error"
+            or bool(r.get("missing_audit", False))
+            or _has_cp_leak_err(r.get("cp_leak"))
+        )
+
+    valid = [r for r in all_rows if not _is_invalid_eval_row(r)]
     n = len(valid)
     hist = []
     scoped_history = False
@@ -3814,24 +3831,7 @@ def compute_reward_quality_and_routing(
             # experiment note with win_rate_pct has no identifiable cohort.
             hist = [entry for entry in hist if "primary_win_rate_pct" in entry]
 
-    def _has_cp_leak_err(val: Any) -> bool:
-        if val is None:
-            return False
-        try:
-            return int(val) != 0
-        except (TypeError, ValueError):
-            return True
-
-    infra_error_count = sum(
-        1
-        for r in all_rows
-        if (
-            int(r.get("rc", 0) or 0) != 0
-            or str(r.get("loss_cause", "")).strip().lower() == "infra_error"
-            or bool(r.get("missing_audit", False))
-            or _has_cp_leak_err(r.get("cp_leak"))
-        )
-    )
+    infra_error_count = len(all_rows) - len(valid)
 
     kd_all: List[float] = []
     kd_pangaea: List[float] = []
@@ -3854,6 +3854,7 @@ def compute_reward_quality_and_routing(
     bankrupt_vals: List[float] = []
 
     proxy_scores: List[float] = []
+    proxy_scores_non_circular: List[float] = []
     win_labels: List[bool] = []
     surv_labels: List[bool] = []
 
@@ -3900,7 +3901,13 @@ def compute_reward_quality_and_routing(
         if won:
             official_wins += 1
 
-        proxy_scores.append(_row_episode_proxy_score(r))
+        p_score = _row_episode_proxy_score(r)
+        proxy_scores.append(p_score)
+        # Strip direct cap_lost terms (+0.55 / -1.20 scaled by 0.30) when fallback proxy is used
+        has_explicit_proxy = any(r.get(k) not in (None, "") for k in ("shaping_score", "episode_proxy_score", "proxy_score", "shaping_total"))
+        proxy_scores_non_circular.append(
+            p_score if has_explicit_proxy else round(p_score - 0.30 * (0.55 if survived else -1.20), 6)
+        )
         win_labels.append(won)
         surv_labels.append(survived)
 
@@ -3925,6 +3932,7 @@ def compute_reward_quality_and_routing(
     shaping_cap_saturation_frac = round(float(saturated_count) / float(n), 4) if n > 0 else 0.0
     shaping_vs_outcome_auc = _mann_whitney_auc(proxy_scores, win_labels)
     shaping_vs_survival_auc = _mann_whitney_auc(proxy_scores, surv_labels)
+    shaping_vs_survival_non_circular_auc = _mann_whitney_auc(proxy_scores_non_circular, surv_labels)
 
     primary_win_rate_pct = round(100.0 * float(official_wins) / float(n), 2) if n > 0 else 0.0
     mean_bankrupt_turns = round(statistics.mean(bankrupt_vals), 2) if bankrupt_vals else 0.0
@@ -4026,6 +4034,7 @@ def compute_reward_quality_and_routing(
         "shaping_cap_saturation_frac": shaping_cap_saturation_frac,
         "shaping_vs_outcome_auc": shaping_vs_outcome_auc,
         "shaping_vs_survival_auc": shaping_vs_survival_auc,
+        "shaping_vs_survival_non_circular_auc": shaping_vs_survival_non_circular_auc,
         "triggered_audits": triggered_audits,
         "recommended_track": recommended_track,
     }
