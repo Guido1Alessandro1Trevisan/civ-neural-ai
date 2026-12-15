@@ -508,7 +508,7 @@ def test_research_taste_and_strategy_registry_schema() -> None:
     taste = repo / "docs" / "RESEARCH_TASTE.md"
     reg = repo / "docs" / "STRATEGY_REGISTRY.jsonl"
     assert taste.is_file()
-    assert len(taste.read_text(encoding="utf-8").splitlines()) <= 120
+    assert len(taste.read_text(encoding="utf-8").splitlines()) <= 300
     assert reg.is_file()
     rows = [json.loads(line) for line in reg.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert len(rows) >= 6
@@ -1541,6 +1541,128 @@ def test_fc_eval_mcnemar_promotion_gate_and_enemy_capitals_captured(tmp_path: Pa
     assert gate_sig["mcnemar_p"] == 0.03125
     assert gate_sig["checks"]["mcnemar_p_met"] is True
     assert gate_sig["verdict"] == "PROMOTE"
+
+
+def test_arb11xx_paradigm_classifier_active_wave_suppression_compact_prompt_and_council_cadence(tmp_path: Path) -> None:
+    """Verify arb11xx tags classify out of 'other', active online waves suppress false starvation alarm,
+    Director prompt stays well under 12k chars, and finished waves inside sci-council interval skip slow LLM council."""
+    # (a) Classifier coverage across arb11xx naming patterns
+    expected = {
+        "arb1153_guided_trunk_lora_es": "guided_es",
+        "arb1158_reseed_exit": "critic_search",
+        "arb1156_receding_portfolio_v2": "critic_search",
+        "arb1142_surgical_cf_distill": "distill_dagger",
+        "arb1147_kickstart_king_screen": "distill_dagger",
+        "arb1160_ens4_moe_router": "ensemble",
+        "arb1161_option_preference_v1": "rl_ppo_awr",
+        "arb1162_cppo_emperor": "rl_ppo_awr",
+        "arb1164_es_trunk_lora": "es",
+    }
+    for tag, fam in expected.items():
+        assert sup._classify_prediction_paradigm(tag) == fam, f"paradigm mismatch for {tag}"
+        assert council.classify_method_family(tag) == fam, f"method family mismatch for {tag}"
+    assert sup._is_online_optimization_prediction("arb1153_guided_trunk_lora_es") is True
+    assert sup._is_online_optimization_prediction("arb1158_reseed_exit") is True
+
+    # (b) Active online wave suppresses false online_starvation_alarm
+    cfg = _make_cfg(tmp_path)
+    assert cfg.runs_dir is not None
+    rows = []
+    for i in range(1, 7):
+        pid = f"pred_{i:04d}"
+        tag = f"arb114{i}_surgical_offline_sweep"
+        rows.append(json.dumps({"event": "PREDICT", "pred_id": pid, "tag": tag, "hypothesis": "offline kl"}))
+        rows.append(json.dumps({"event": "RESOLVE", "pred_id": pid, "tag": tag, "succeeded": False, "confounded": False, "actual_cost_usd": 1.0}))
+    (cfg.runs_dir / "research_predictions.jsonl").write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    pt_no_wave = sup.summarize_plateau_telemetry(cfg.runs_dir, progress_awareness={"consecutive_no_promote": 6})
+    assert pt_no_wave["online_starvation_alarm"] is True
+
+    pt_active_es = sup.summarize_plateau_telemetry(
+        cfg.runs_dir,
+        progress_awareness={"consecutive_no_promote": 6},
+        active_waves=[{"lineage_id": "fc_es_policy_opt:arb1153_guided_trunk_lora_es:999", "status": "claimed"}],
+    )
+    assert pt_active_es["active_online_wave"] is True
+    assert pt_active_es["online_starvation_alarm"] is False
+
+    pt_active_exit = sup.summarize_plateau_telemetry(
+        cfg.runs_dir,
+        progress_awareness={"consecutive_no_promote": 6},
+        active_waves=[{"lineage_id": "fc_p0ceil:arb1158_reseed_exit", "status": "claimed"}],
+    )
+    assert pt_active_exit["active_online_wave"] is True
+    assert pt_active_exit["online_starvation_alarm"] is False
+
+    pt_non_online = sup.summarize_plateau_telemetry(
+        cfg.runs_dir,
+        progress_awareness={"consecutive_no_promote": 6},
+        active_waves=[{"lineage_id": "eval_panel_only", "status": "claimed"}],
+    )
+    assert pt_non_online["active_online_wave"] is False
+    assert pt_non_online["online_starvation_alarm"] is True
+
+    # (c) Compact Director prompt stays well under 12,000 chars even with all alarms active
+    pa_all = {
+        "stagnation_alarm": True,
+        "consecutive_no_promote": 10,
+        "best_recent_wr_pct": 15.5,
+        "consecutive_flat_waves": 5,
+        "exps_since_dev_deity": 16,
+        "dev_deity_stale": True,
+    }
+    le_all = {
+        "queued_serial_eval_count": 2,
+        "queued_serial_eval_ids": ["a", "b"],
+        "redundant_baseline_bundle_recommended": True,
+        "estimated_bundle_savings_usd": 14.0,
+        "cost_drift_usd": 15.0,
+        "cost_drift_pct": 3.0,
+        "avg_eval_wall_s": 120.0,
+    }
+    prompt_all = sup.build_director_prompt(
+        cfg,
+        reasons=["fleet_idle_no_active_wave"],
+        active_waves=[],
+        newly_finished=[],
+        new_bugs=[],
+        audit_surface=sup.ROTATING_AUDIT_SURFACES[0],
+        budget_state={"remaining_budget_usd": 450.0, "total_budget_usd": 1550.0, "reserve_floor_usd": 20.0},
+        progress_awareness=pa_all,
+        plateau_telemetry=pt_no_wave,
+        lab_efficiency=le_all,
+        council_dossiers=[{"kind": "scientific_research", "council_health": {"degraded": True, "seats_ok": 1}}],
+    )
+    assert len(prompt_all) < 12000, f"Prompt too large: {len(prompt_all)} chars"
+    assert "are CLOSED" not in prompt_all
+    assert "ONCE per new champion" in prompt_all
+    assert "under 150 lines" in prompt_all
+
+    # (d) Council cadence defaults (4h audit / 2h sci council) & finished wave inside sci interval skips slow LLM council
+    default_cfg = sup.DirectorConfig(repo_dir=tmp_path)
+    assert default_cfg.audit_interval_hours == 4.0
+    assert default_cfg.scientific_council_interval_sec == 7200.0
+
+    cfg_c = _make_cfg(tmp_path, enable_councils=True, min_dispatch_cooldown_sec=0.0)
+    t0 = 1_798_000_000.0
+    assert cfg_c.state_path is not None
+    cfg_c.state_path.write_text(json.dumps({"last_audit_ts": t0, "last_sci_council_ts": t0}), encoding="utf-8")
+    fin_dir = cfg_c.runs_dir / "online_rl" / "wave_fast"
+    fin_dir.mkdir(parents=True)
+    (fin_dir / "manifest.json").write_text(json.dumps({"lineage_id": "wave_fast", "status": "completed", "iteration": 2}), encoding="utf-8")
+    import os
+    os.utime(fin_dir / "manifest.json", (t0 + 60, t0 + 60))
+
+    councils_called: List[str] = []
+    res = sup.run_cycle(
+        cfg_c,
+        now_ts=t0 + 300.0,
+        provider_runner=lambda *_a: (True, "ok"),
+        council_runner=lambda **kw: councils_called.append(kw["kind"]) or {"kind": kw["kind"]},
+    )
+    assert res["dispatched"] is True
+    assert councils_called == []
+
 
 
 

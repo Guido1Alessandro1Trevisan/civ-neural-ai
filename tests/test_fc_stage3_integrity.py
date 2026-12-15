@@ -623,7 +623,7 @@ def test_explained_probe_never_substitutes_for_pass(tmp_path, monkeypatch, retry
     def probe(td, *, seed, turn, map_name, **kw):
         if seed == 5:
             attempts.append(turn)
-        ok = seed != 5 or (retry == "pass" and turn == 40)
+        ok = seed != 5 or (retry == "pass" and turn == 45)
         verdict = "PREFIX_DIFF" if retry == "unexplained" and turn == 49 else "LEGIT_REVEAL"
         return dict(passed=ok, why=None if ok else dict(verdict=verdict), active_major_war=True,
                     visible_city_positive=True, city=[2, 1], map=map_name, t=turn)
@@ -638,8 +638,8 @@ def test_explained_probe_never_substitutes_for_pass(tmp_path, monkeypatch, retry
                                       for i in range(1, 6)])
     assert result["passed"] == (retry == "pass")
     assert len(result["passing_probes"]) == (5 if retry == "pass" else 4)
-    assert attempts == {"pass": [50, 49, 51, 45, 40], "unexplained": [50, 49],
-                        "exhausted": [50, 49, 51, 45, 40, 35]}[retry]
+    assert attempts == {"pass": [50, 49, 51, 45], "unexplained": [50, 49],
+                        "exhausted": [50, 49, 51, 45]}[retry]
 
 
 @pytest.mark.parametrize("newline", [b"\n", b"\r\n"])
@@ -948,15 +948,15 @@ def test_bug219_post_turn_incoming_deal_extends_retry_ladder_and_still_fails_clo
                 "active_major_war": seed == 1, "city": [5, 1 if seed == 1 else 0],
                 "visible_city_positive": seed == 4, "why": None,
             }
-        if mode == "pass_at_t44" and turn == 44:
+        if mode == "pass_at_t44" and turn == 74:
             return {
                 "seed": seed, "map": map_name, "t": turn, "passed": True,
                 "active_major_war": True, "city": [13, 3],
                 "visible_city_positive": False, "why": None,
             }
-        if mode == "unexplained_fails_closed" and turn == 64:
+        if mode == "unexplained_fails_closed" and turn == 74:
             why = {"verdict": "UNEXPLAINED_WORLD_DIFF", "epoch": 381}
-        elif mode == "non_deal_does_not_extend" and turn == 74:
+        elif mode == "non_deal_does_not_extend" and turn == 84:
             why = {"verdict": "LEGIT_REVEAL", "kind": "enemy_unit_presence"}
         else:
             why = {"verdict": "LEGIT_REVEAL", "kind": "post_turn_incoming_deal"}
@@ -988,18 +988,18 @@ def test_bug219_post_turn_incoming_deal_extends_retry_ladder_and_still_fails_clo
     s5_turns = [t for s, t in seen if s == 5]
     if mode == "pass_at_t44":
         assert res["passed"] is True
-        assert s5_turns == [89, 88, 90, 84, 79, 74, 64, 54, 44]
+        assert s5_turns == [89, 88, 90, 84, 74]
     elif mode == "still_exhausted":
         assert res["passed"] is False
-        assert s5_turns == [89, 88, 90, 84, 79, 74, 64, 54, 44]
+        assert s5_turns == [89, 88, 90, 84, 74]
         assert any("no full passing probe on seed 5" in r for r in res["reasons"])
     elif mode == "unexplained_fails_closed":
         assert res["passed"] is False
-        assert s5_turns == [89, 88, 90, 84, 79, 74, 64]
-        assert any("unexplained failure 5@64" in r for r in res["reasons"])
+        assert s5_turns == [89, 88, 90, 84, 74]
+        assert any("unexplained failure 5@74" in r for r in res["reasons"])
     else:
         assert res["passed"] is False
-        assert s5_turns == [89, 88, 90, 84, 79, 74]
+        assert s5_turns == [89, 88, 90, 84]
         assert any("no full passing probe on seed 5" in r for r in res["reasons"])
 
 

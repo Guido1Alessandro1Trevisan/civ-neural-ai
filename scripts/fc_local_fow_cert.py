@@ -9,39 +9,54 @@ Certifies any `(binary, checkpoint, env)` arm locally before cloud launch:
      and recorded choices through the mutation turn (`cp_leak == 0`, `unhandled == 0`).
   3. Automatically classifies any mid-turn divergence via `classify_mid_turn_reveal` —
      ONLY passing probes count toward the >=4 requirement; explained mid-turn reveals
-     automatically retry nearby turns (`t-1`, `t+1`, `t-5`, `t-10`, `t-15`) so the seed still gets
-     a full passing probe.
+     automatically retry nearby turns (`t-1`, `t+1`, `t-5`, plus at most `t-15` for
+     `post_turn_incoming_deal`) so the seed still gets a full passing probe.
   4. Verifies live FP32 C++<->Python log-prob parity `< 5e-5` on 200 decisions.
 """
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import copy
 import csv
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # Allow zero-numpy/zero-torch helper imports in lightweight test envs.
+    np = None  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 for p in (str(REPO_ROOT / "scripts"), str(REPO_ROOT / "src")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from civ_ai.civ5.models.pure_civformer import load_cvfc_binary  # noqa: E402
-from civ_ai.civ5.training.fct1_stream_reader import (  # noqa: E402
-    read_cpp_fct1_stream,
-    verify_live_fct1_logprob_parity,
-)
-import fc_eval  # noqa: E402
+try:
+    from civ_ai.civ5.models.pure_civformer import load_cvfc_binary  # noqa: E402
+    from civ_ai.civ5.training.fct1_stream_reader import (  # noqa: E402
+        read_cpp_fct1_stream,
+        verify_live_fct1_logprob_parity,
+    )
+except ImportError:  # Allow zero-torch helper & cache tests without torch installed.
+    load_cvfc_binary = None  # type: ignore[assignment]
+    read_cpp_fct1_stream = None  # type: ignore[assignment]
+    verify_live_fct1_logprob_parity = None  # type: ignore[assignment]
+
+try:
+    import fc_eval  # noqa: E402
+except ImportError:
+    fc_eval = None  # type: ignore[assignment]
 
 DEFAULT_DB = "/home/guido/civ5-work/data/equal.db"
 DEFAULT_LUA = "/home/guido/civ5-work/data/lua"
@@ -136,6 +151,144 @@ def sha_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+_PROBE_CACHE_SCHEMA_VERSION = 1
+_PROBE_CACHE_LOCK = threading.Lock()
+_PROBE_MEM_CACHE: Dict[Tuple[str, str], Dict[str, Any]] = {}
+_CONTROL_ARM_MARKERS: Tuple[str, ...] = ("_shuf", "_null", "_ctrl", "_perm")
+
+
+def clear_probe_cache() -> None:
+    """Clear the in-process FoW probe result cache."""
+    with _PROBE_CACHE_LOCK:
+        _PROBE_MEM_CACHE.clear()
+
+
+def canonical_env_sha(env_map: Mapping[str, Any]) -> str:
+    """Deterministic SHA256 over the sorted probe environment (plus ensemble member SHAs)."""
+    items = sorted((str(k), str(v)) for k, v in env_map.items())
+    payload: Dict[str, Any] = {"env": items}
+    ens_raw = str(env_map.get("CIV5_FC_ENSEMBLE_WEIGHTS") or "").strip()
+    if ens_raw:
+        ens_hashes: List[Tuple[str, str]] = []
+        for p_str in ens_raw.split(":"):
+            p_str = p_str.strip()
+            if not p_str:
+                continue
+            p = Path(p_str)
+            ens_hashes.append((p_str, sha_file(p) if p.is_file() else ""))
+        payload["ensemble_member_shas"] = ens_hashes
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def probe_cache_key(
+    *,
+    binary_sha: str,
+    checkpoint_sha: str,
+    env_sha: str,
+    seed: int,
+    map_name: str,
+    turn: int,
+) -> str:
+    """Strict content-addressed cache key for a single FoW mutation probe."""
+    payload = {
+        "v": _PROBE_CACHE_SCHEMA_VERSION,
+        "binary_sha": str(binary_sha),
+        "checkpoint_sha": str(checkpoint_sha),
+        "env_sha": str(env_sha),
+        "seed": int(seed),
+        "map_name": str(map_name),
+        "turn": int(turn),
+    }
+    raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _load_cached_probe(cache_dir: Path, key: str) -> Optional[Dict[str, Any]]:
+    mem_k = (str(cache_dir), key)
+    with _PROBE_CACHE_LOCK:
+        hit = _PROBE_MEM_CACHE.get(mem_k)
+        if hit is not None:
+            return copy.deepcopy(hit)
+    path = cache_dir / f"{key}.json"
+    if not path.is_file():
+        return None
+    try:
+        blob = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(blob, dict)
+            or blob.get("schema_version") != _PROBE_CACHE_SCHEMA_VERSION
+            or blob.get("cache_key") != key
+            or not isinstance(blob.get("result"), dict)
+            or not isinstance(blob["result"].get("passed"), bool)
+        ):
+            return None
+        res = blob["result"]
+    except Exception:
+        return None
+    with _PROBE_CACHE_LOCK:
+        _PROBE_MEM_CACHE[mem_k] = copy.deepcopy(res)
+    return copy.deepcopy(res)
+
+
+def _store_cached_probe(cache_dir: Path, key: str, result: Dict[str, Any]) -> None:
+    if not isinstance(result, dict) or not isinstance(result.get("passed"), bool):
+        return
+    mem_k = (str(cache_dir), key)
+    snap = copy.deepcopy(result)
+    with _PROBE_CACHE_LOCK:
+        _PROBE_MEM_CACHE[mem_k] = snap
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        path = cache_dir / f"{key}.json"
+        tmp_path = cache_dir / f".{key}.{os.getpid()}.{threading.get_ident()}.tmp"
+        blob = {
+            "schema_version": _PROBE_CACHE_SCHEMA_VERSION,
+            "cache_key": key,
+            "result": snap,
+        }
+        tmp_path.write_text(json.dumps(blob, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp_path, path)
+    except Exception:
+        pass
+
+
+def should_certify_arm(
+    eval_metrics: Optional[Mapping[str, Any]],
+    *,
+    arm_name: str = "",
+    force: bool = False,
+) -> Tuple[bool, str]:
+    """Return `(True, reason)` iff an offline arm should run expensive local FoW cert.
+
+    Skips control/null/shuffled/permuted arms (`_shuf`, `_null`, `_ctrl`, `_perm`)
+    and non-positive offline-margin arms (`op_margin <= 0.0` or
+    `val_opening_margin_mean <= 0.0`) unless `force=True`.
+    """
+    if force:
+        return True, "forced"
+    name_lc = str(arm_name or "").strip().lower()
+    if name_lc:
+        for marker in _CONTROL_ARM_MARKERS:
+            bare = marker.lstrip("_")
+            if marker in name_lc or name_lc == bare or name_lc.startswith(f"{bare}_") or f"-{bare}" in name_lc:
+                return False, f"control_or_null_arm:{marker}"
+    metrics: Mapping[str, Any] = eval_metrics if isinstance(eval_metrics, Mapping) else {}
+    nested_val = metrics.get("final_val") if isinstance(metrics.get("final_val"), Mapping) else {}
+    for metric_key in ("op_margin", "val_opening_margin_mean"):
+        val = metrics.get(metric_key)
+        if val is None and metric_key in nested_val:
+            val = nested_val.get(metric_key)
+        if val is not None:
+            try:
+                fval = float(val)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(fval) or fval <= 0.0:
+                return False, f"non_positive_{metric_key}:{fval}"
+    return True, "ok"
 
 
 def single_policy_frontier_env(binary: Path, checkpoint: Path) -> Dict[str, str]:
@@ -750,6 +903,57 @@ def run_probe(
     }
 
 
+def _run_probe_cached(
+    td: Path,
+    *,
+    binary: Path,
+    checkpoint: Path,
+    binary_sha: str,
+    checkpoint_sha: str,
+    env_map: Dict[str, str],
+    env_sha: str,
+    seed: int,
+    map_name: str,
+    turn: int,
+    keep_fct1_out: Optional[Path] = None,
+    use_cache: bool = True,
+    cache_dir: Optional[Path] = None,
+) -> Tuple[Dict[str, Any], bool]:
+    """Run `run_probe` with deterministic cross-suite disk+memory caching.
+
+    NEVER serves or stores cached entries when `keep_fct1_out is not None`, so live
+    FP32 parity always reads a freshly generated `.fct1` file.
+    """
+    can_cache = bool(use_cache and keep_fct1_out is None and cache_dir is not None)
+    ckey: Optional[str] = None
+    if can_cache and cache_dir is not None:
+        ckey = probe_cache_key(
+            binary_sha=binary_sha,
+            checkpoint_sha=checkpoint_sha,
+            env_sha=env_sha,
+            seed=seed,
+            map_name=map_name,
+            turn=turn,
+        )
+        cached = _load_cached_probe(cache_dir, ckey)
+        if cached is not None:
+            return cached, True
+
+    res = run_probe(
+        td,
+        binary=binary,
+        checkpoint=checkpoint,
+        env_map=env_map,
+        seed=seed,
+        map_name=map_name,
+        turn=turn,
+        keep_fct1_out=keep_fct1_out,
+    )
+    if can_cache and ckey is not None and cache_dir is not None:
+        _store_cached_probe(cache_dir, ckey, res)
+    return res, False
+
+
 def certify_arm(
     *,
     key: str,
@@ -758,71 +962,120 @@ def certify_arm(
     env_overrides: Dict[str, str],
     out_json: Path,
     probes: Sequence[Tuple[int, str, int]],
+    use_cache: bool = True,
+    cache_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     env_map = dict(BASE_ENV)
     env_map.update(env_overrides)
+    binary_sha = sha_file(binary)
+    checkpoint_sha = sha_file(checkpoint)
+    env_sha = canonical_env_sha(env_map)
+    resolved_cache_dir: Optional[Path] = None
+    if use_cache:
+        resolved_cache_dir = (
+            Path(cache_dir).resolve()
+            if cache_dir is not None
+            else (out_json.parent / ".fow_probe_cache").resolve()
+        )
     passing: List[Dict[str, Any]] = []
     explained: List[Dict[str, Any]] = []
     reasons: List[str] = []
+    cache_hits = 0
 
-    with tempfile.TemporaryDirectory(dir="/dev/shm") as td_str:
+    tmp_base = "/dev/shm" if Path("/dev/shm").is_dir() else None
+    with tempfile.TemporaryDirectory(dir=tmp_base) as td_str:
         td = Path(td_str)
         parity_fct1 = td / "parity_ref.fct1"
 
-        def _exec_one(idx_job: Tuple[int, Tuple[int, str, int]]) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str]]:
+        def _exec_one(
+            idx_job: Tuple[int, Tuple[int, str, int]],
+        ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[str], int]:
             idx, (seed, mp, turn) = idx_job
             p_list: List[Dict[str, Any]] = []
             e_list: List[Dict[str, Any]] = []
             r_list: List[str] = []
+            hits = 0
             keep_f = parity_fct1 if idx == len(probes) - 1 else None
             try:
-                res = run_probe(td, binary=binary, checkpoint=checkpoint, env_map=env_map, seed=seed, map_name=mp, turn=turn, keep_fct1_out=keep_f)
+                res, hit = _run_probe_cached(
+                    td,
+                    binary=binary,
+                    checkpoint=checkpoint,
+                    binary_sha=binary_sha,
+                    checkpoint_sha=checkpoint_sha,
+                    env_map=env_map,
+                    env_sha=env_sha,
+                    seed=seed,
+                    map_name=mp,
+                    turn=turn,
+                    keep_fct1_out=keep_f,
+                    use_cache=use_cache,
+                    cache_dir=resolved_cache_dir,
+                )
+                if hit:
+                    hits += 1
             except Exception as exc:
                 msg = f"probe_exception {seed}@{turn}: {type(exc).__name__}: {exc}"
                 print(f"[fow-cert:{key}] {msg}", flush=True)
                 r_list.append(msg)
-                return p_list, e_list, r_list
-            print(f"[fow-cert:{key}] {seed} {mp} T{turn} passed={res['passed']} war={res['active_major_war']} city={res['city']} vis_pos={res['visible_city_positive']} why={res['why']}", flush=True)
+                return p_list, e_list, r_list, hits
+            tag = " [CACHE_HIT]" if hit else ""
+            print(f"[fow-cert:{key}] {seed} {mp} T{turn}{tag} passed={res['passed']} war={res['active_major_war']} city={res['city']} vis_pos={res['visible_city_positive']} why={res['why']}", flush=True)
             if res["passed"]:
                 p_list.append(res)
-            elif res.get("why", {}).get("verdict") == "LEGIT_REVEAL":
+            elif (res.get("why") or {}).get("verdict") == "LEGIT_REVEAL":
                 e_list.append(res)
-                # Retry neighboring turn so this seed still gets a full passing probe.
-                # For post-turn rival incoming deals (Seat 0's entire turn T was bit-identical,
-                # then a rival at war reacted to its own mutated city during the rival's turn),
-                # prolonged wars can span >15 turns; extend the search further back ONLY when
-                # every attempt on this seed so far is post_turn_incoming_deal. Still requires
-                # a 100% bit-exact passing probe and fails closed on any unexplained diff.
-                retry_turns = list(dict.fromkeys((
-                    turn - 1, turn + 1, max(15, turn - 5),
-                    max(15, turn - 10), max(15, turn - 15),
-                )))
-                all_post_turn_deal = (res.get("why", {}).get("kind") == "post_turn_incoming_deal")
+                # Retry up to 3 high-yield neighboring turns (t-1, t+1, max(15, t-5)),
+                # plus at most 1 extra turn (max(15, t-15)) ONLY when every attempt so far
+                # is post_turn_incoming_deal. Still requires a 100% bit-exact passing probe
+                # and fails closed immediately on any unexplained diff.
+                retry_turns = [
+                    t for t in dict.fromkeys((turn - 1, turn + 1, max(15, turn - 5)))
+                    if t >= 1 and t != turn
+                ]
+                all_post_turn_deal = ((res.get("why") or {}).get("kind") == "post_turn_incoming_deal")
                 idx_r = 0
                 extended = False
                 while idx_r < len(retry_turns):
                     alt_t = retry_turns[idx_r]
                     idx_r += 1
                     try:
-                        res2 = run_probe(td, binary=binary, checkpoint=checkpoint, env_map=env_map, seed=seed, map_name=mp, turn=alt_t)
+                        res2, hit2 = _run_probe_cached(
+                            td,
+                            binary=binary,
+                            checkpoint=checkpoint,
+                            binary_sha=binary_sha,
+                            checkpoint_sha=checkpoint_sha,
+                            env_map=env_map,
+                            env_sha=env_sha,
+                            seed=seed,
+                            map_name=mp,
+                            turn=alt_t,
+                            keep_fct1_out=None,
+                            use_cache=use_cache,
+                            cache_dir=resolved_cache_dir,
+                        )
+                        if hit2:
+                            hits += 1
                     except Exception as exc:
                         msg = f"retry_exception {seed}@{alt_t}: {type(exc).__name__}: {exc}"
                         print(f"[fow-cert:{key}] {msg}", flush=True)
                         r_list.append(msg)
                         break
-                    print(f"[fow-cert:{key}] retry {seed} {mp} T{alt_t} passed={res2['passed']} war={res2['active_major_war']} city={res2['city']} vis_pos={res2['visible_city_positive']}", flush=True)
+                    tag2 = " [CACHE_HIT]" if hit2 else ""
+                    print(f"[fow-cert:{key}] retry {seed} {mp} T{alt_t}{tag2} passed={res2['passed']} war={res2['active_major_war']} city={res2['city']} vis_pos={res2['visible_city_positive']}", flush=True)
                     if res2["passed"]:
                         p_list.append(res2)
                         break
-                    elif res2.get("why", {}).get("verdict") == "LEGIT_REVEAL":
+                    elif (res2.get("why") or {}).get("verdict") == "LEGIT_REVEAL":
                         e_list.append(res2)
-                        if res2.get("why", {}).get("kind") != "post_turn_incoming_deal":
+                        if (res2.get("why") or {}).get("kind") != "post_turn_incoming_deal":
                             all_post_turn_deal = False
                         if idx_r == len(retry_turns) and all_post_turn_deal and not extended:
                             extended = True
-                            for extra_t in (max(15, turn - 25), max(15, turn - 35), max(15, turn - 45)):
-                                if extra_t != turn and extra_t not in retry_turns:
-                                    retry_turns.append(extra_t)
+                            extra_t = max(15, turn - 15)
+                            if extra_t >= 1 and extra_t != turn and extra_t not in retry_turns:
+                                retry_turns.append(extra_t)
                     else:
                         r_list.append(f"unexplained failure {seed}@{alt_t}: {res2.get('why')}")
                         break
@@ -830,14 +1083,15 @@ def certify_arm(
                     r_list.append(f"no full passing probe on seed {seed}")
             else:
                 r_list.append(f"unexplained failure {seed}@{turn}: {res.get('why')}")
-            return p_list, e_list, r_list
+            return p_list, e_list, r_list, hits
 
         cert_workers = min(4, max(2, os.cpu_count() or 2))
         with concurrent.futures.ThreadPoolExecutor(max_workers=cert_workers) as ex:
-            for p_l, e_l, r_l in ex.map(_exec_one, list(enumerate(probes))):
+            for p_l, e_l, r_l, h_cnt in ex.map(_exec_one, list(enumerate(probes))):
                 passing.extend(p_l)
                 explained.extend(e_l)
                 reasons.extend(r_l)
+                cache_hits += h_cnt
 
         needs_single_parity = bool(
             env_map.get("CIV5_FC_ENSEMBLE_WEIGHTS")
@@ -877,10 +1131,14 @@ def certify_arm(
                 reasons.append(f"parity_single game failed: {s_info}")
                 par = {"n_checked": 0, "max_abs_diff": 1.0, "feat_dtype": "error"}
             else:
+                if load_cvfc_binary is None or verify_live_fct1_logprob_parity is None:
+                    raise RuntimeError("torch/civ_ai parity dependencies unavailable")
                 par = verify_live_fct1_logprob_parity(
                     single_fct1, load_cvfc_binary(str(checkpoint)), temperature=0.0, max_decisions=200
                 )
         elif parity_fct1.is_file():
+            if load_cvfc_binary is None or verify_live_fct1_logprob_parity is None:
+                raise RuntimeError("torch/civ_ai parity dependencies unavailable")
             par = verify_live_fct1_logprob_parity(
                 parity_fct1, load_cvfc_binary(str(checkpoint)), temperature=0.0, max_decisions=200
             )
@@ -911,17 +1169,18 @@ def certify_arm(
         "passed": len(reasons) == 0,
         "reasons": reasons,
         "failure_mode": diagnose_cert_failure_mode(reasons),
-        "engine_sha256": sha_file(binary),
-        "checkpoint_sha256": sha_file(checkpoint),
+        "engine_sha256": binary_sha,
+        "checkpoint_sha256": checkpoint_sha,
         "ensemble_sha256": ens_sha,
         "env": env_map,
         "parity": par,
+        "cache_hits": int(cache_hits),
         "passing_probes": passing,
         "explained_mid_turn_reveals": explained,
     }
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(cert, indent=2) + "\n", encoding="utf-8")
-    print(f"[fow-cert:{key}] FINAL passed={cert['passed']} reasons={reasons} parity_max={par.get('max_abs_diff')}", flush=True)
+    print(f"[fow-cert:{key}] FINAL passed={cert['passed']} reasons={reasons} parity_max={par.get('max_abs_diff')} cache_hits={cache_hits}", flush=True)
     return cert
 
 
@@ -939,6 +1198,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--extra-probe", action="append", default=[], help="Optional extra seed:Map:turn probe (e.g. 1000438:Pangaea:210)")
     ap.add_argument("--ensemble-weights", default="", help="Optional colon-separated extra .cvfc ensemble member paths")
     ap.add_argument("--ensemble-mode", default="prob", choices=["prob", "logit"], help="Ensemble combination mode")
+    ap.add_argument("--cache-dir", default="", help="Optional directory for cross-suite FoW probe cache")
+    ap.add_argument("--no-cache", action="store_true", help="Disable cross-suite FoW probe cache")
     ap.add_argument("--out-json", required=True)
     args = ap.parse_args(argv)
 
@@ -968,6 +1229,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         env_overrides=env_ov,
         out_json=Path(args.out_json).resolve(),
         probes=probes,
+        use_cache=not args.no_cache,
+        cache_dir=Path(args.cache_dir).resolve() if str(args.cache_dir).strip() else None,
     )
     return 0 if cert["passed"] else 2
 

@@ -19,6 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -70,16 +71,13 @@ METHOD_ROI_FAMILIES: Tuple[str, ...] = (
 )
 
 HYPERBAND_RUNG_PROTOCOL = (
-    "HYPERBAND RUNGS (Mandatory Multi-Fidelity Escalation — Never Jump Straight to Expensive Sweeps):\n"
-    "  - Rung 0 ($0 shard screen / causal loss triage): local zero-cost checks, FoW cert, `scripts/fc_causal_loss_triage.py` on champion losses, and holdout shard screening.\n"
-    "  - Rung 1 ($0.45 GPU or 180-360g smoke): cheap GPU burst (with shuffled-reward causal null check) or 180-360g paired Spot CPU smoke screen.\n"
-    "  - Rung 2 (720-1080g paired confirm w/ anytime-valid futility stop): matched-seed confirmation using `fc_eval_fleet.py --sequential-futility --min-futility-pairs 180` (halts ONLY on provable statistical futility `cs_upper_pp < 0`, never on noisy 2pp dips).\n"
-    "  - Rung 3 (2,160g+ promotion w/ multiple-testing audit): full promotion & sealed Deity validation with `--n-hypotheses K` Bonferroni/Holm multiple-testing adjustment.\n"
-    "RETIRE-CONFIG-NOT-FAMILY RULE:\n"
-    "  - Retire specific failed configurations on empirical evidence, NEVER permanently outlaw an entire algorithm family "
-    "(e.g., Guided ES rescues `trunk_lora` after isotropic ES stalled; Pure-Critic Tight-KL AWR rescued offline AWR after loose-KL AWR failed).\n"
-    "CAUSAL FAILURE INVESTIGATION ON PLATEAU:\n"
-    "  - When `plateau_pivot_required=True`, REQUIRE diagnosing champion losses via `scripts/fc_causal_loss_triage.py` (Rung 0 causal loss triage) BEFORE launching another blind parameter sweep."
+    "HYPERBAND RUNGS (Multi-Fidelity Escalation):\n"
+    "  - Rung 0 ($0 shard screen / causal loss triage): FoW cert, holdout shard screen, `scripts/fc_causal_loss_triage.py` (ONCE per new champion, not every turn).\n"
+    "  - Rung 1 ($0.45 GPU or 180-360g smoke): cheap GPU burst (w/ shuffled-reward null check) or 180-360g paired Spot CPU screen.\n"
+    "  - Rung 2 (720-1080g paired confirm w/ anytime-valid futility stop): `fc_eval_fleet.py --sequential-futility --min-futility-pairs 180` (halt only on `cs_upper_pp < 0`).\n"
+    "  - Rung 3 (2,160g+ promotion w/ multiple-testing audit): full promotion + sealed Deity w/ `--n-hypotheses K`.\n"
+    "RETIRE-CONFIG-NOT-FAMILY RULE: Retire failed configs on evidence, NEVER permanently ban an algorithm family "
+    "(e.g., Guided ES rescued `trunk_lora`; Pure-Critic Tight-KL AWR rescued offline AWR)."
 )
 
 V17_ENGINE_CAPABILITY_TRUTH_TABLE: str = (
@@ -120,25 +118,32 @@ def classify_method_family(tag: str, hypothesis: str = "") -> str:
     t = str(tag or "").strip().lower()
     h = str(hypothesis or "").strip().lower()
     blob = f"{t} {h}".strip()
-    if any(tok in t for tok in ("guided_es", "guided-es", "ges_", "surrogate_es", "critic_guided_es", "grad_guided_es", "guided_lora")) or "guided es" in h:
+    has_exit_tok = bool(re.search(r"(?:^|[_\-\s])exit(?:[_\-\d]|$)", t))
+    has_moe_tok = bool(re.search(r"(?:^|[_\-\s])moe(?:[_\-\d]|$)", t))
+    has_es_tok = bool(re.search(r"(?:^|[_\-\s])es(?:[_\-\d]|$)", t))
+    if (
+        any(tok in t for tok in ("guided_es", "guided-es", "ges_", "surrogate_es", "critic_guided_es", "grad_guided_es", "guided_lora", "guided_trunk"))
+        or ("guided" in t and not has_exit_tok and not any(tok in t for tok in ("search", "mcts", "receding")))
+        or "guided es" in h
+    ):
         return "guided_es"
     if any(tok in blob for tok in ("causal_triage", "loss_triage", "causal_loss_triage", "failure_triage", "forensic_triage")):
         return "causal_triage"
     if any(tok in blob for tok in ("deity_curriculum", "backwards_curriculum", "deity_curr", "deity_bridge", "deity_stage", "curriculum")):
         return "deity_curriculum"
-    if any(tok in t for tok in ("distill", "dagger", "behavior_cloning", "bc_")) and not any(
-        tok in t for tok in ("_es", "crn_es", "lm_ma_es", "1wave_es", "head_v", "trunk_lora")
+    if any(tok in t for tok in ("distill", "dagger", "behavior_cloning", "bc_", "surgical", "kickstart")) and not (
+        has_es_tok or any(tok in t for tok in ("_es", "crn_es", "lm_ma_es", "1wave_es", "head_v", "trunk_lora"))
     ):
         return "distill_dagger"
-    if any(tok in blob for tok in ("ens2", "ens3", "ensemble", "soup", "qd_ens", "diverse_ens", "quality_diversity")):
+    if has_moe_tok or any(tok in blob for tok in ("ens2", "ens3", "ens4", "ensemble", "soup", "qd_ens", "diverse_ens", "quality_diversity")):
         return "ensemble"
-    if any(tok in blob for tok in ("ismcts", "mcts", "value_critic", "critic_search", "counterfactual", "tactsearch", "lookahead", "tree_search")):
+    if has_exit_tok or any(tok in blob for tok in ("ismcts", "mcts", "value_critic", "critic_search", "counterfactual", "tactsearch", "lookahead", "tree_search", "receding", "portfolio", "expert_iter")):
         return "critic_search"
-    if any(tok in blob for tok in ("ppo", "cispo", "awr", "grpo", "bptt", "online_rl", "pure_critic_awr", "tight_kl")):
+    if any(tok in blob for tok in ("ppo", "cppo", "cispo", "awr", "grpo", "bptt", "online_rl", "pure_critic_awr", "tight_kl", "option_preference")):
         return "rl_ppo_awr"
-    if any(tok in t for tok in ("_es", "crn_es", "lmmes", "lm_ma_es", "cma_es", "trunk_lora", "bridge_v", "head_v", "1wave_es", "policy_opt", "es_climb")):
+    if has_es_tok or any(tok in t for tok in ("_es", "crn_es", "lmmes", "lm_ma_es", "cma_es", "trunk_lora", "bridge_v", "head_v", "1wave_es", "policy_opt", "es_climb")):
         return "es"
-    if any(tok in t for tok in ("distill", "dagger")):
+    if any(tok in t for tok in ("distill", "dagger", "surgical", "kickstart")):
         return "distill_dagger"
     return "other"
 
@@ -284,30 +289,23 @@ def format_method_roi_and_hyperband_block(
     ranked = list(roi_ledger.get("ranked_families") or METHOD_ROI_FAMILIES)
     lines = [
         "=== EMPIRICAL METHOD-ROI ALLOCATOR & HYPERBAND RUNG PROTOCOL ===",
-        f"Resolved ledger summary: total_resolved={roi_ledger.get('total_resolved', 0)}, "
-        f"total_spend=${roi_ledger.get('total_spend_usd', 0.0)}, "
-        f"top_ucb_families={list(roi_ledger.get('top_recommended_families') or ranked[:3])}",
-        "Per-Family Empirical ROI & UCB Priority (higher ucb_priority_score = better verified gain/$ or info-value; NO family is permanently banned):",
+        f"Ledger: n={roi_ledger.get('total_resolved', 0)}, spend=${roi_ledger.get('total_spend_usd', 0.0)}, "
+        f"top_ucb={list(roi_ledger.get('top_recommended_families') or ranked[:3])}",
     ]
     for fam in ranked:
         m = fams.get(fam)
         if not isinstance(m, Mapping):
             continue
         lines.append(
-            f"  - {fam:17s} | ucb={float(m.get('ucb_priority_score', 0.0)):.3f} | "
-            f"runs={int(m.get('n_runs', 0))} (ok={int(m.get('n_succeeded', 0))}, "
-            f"fals={int(m.get('n_falsified', 0))}, conf={int(m.get('n_confounded', 0))}) | "
-            f"succ_rate={100.0 * float(m.get('success_rate', 0.0)):4.1f}% | "
-            f"spend=${float(m.get('total_spend_usd', 0.0)):6.2f} (avg=${float(m.get('avg_cost_usd', 0.0)):5.2f}) | "
-            f"status={m.get('status_hint', 'active')}"
+            f"  - {fam}: ucb={float(m.get('ucb_priority_score', 0.0)):.3f} "
+            f"n={int(m.get('n_runs', 0))}({int(m.get('n_succeeded', 0))}ok/{int(m.get('n_falsified', 0))}f/{int(m.get('n_confounded', 0))}c) "
+            f"${float(m.get('total_spend_usd', 0.0)):.0f}(avg ${float(m.get('avg_cost_usd', 0.0)):.1f}) [{m.get('status_hint', 'active')}]"
         )
     lines.append(HYPERBAND_RUNG_PROTOCOL)
     if plateau_pivot_required:
         lines.append(
             "!!! MANDATORY PLATEAU CAUSAL TRIAGE GATE (plateau_pivot_required=True): "
-            "BEFORE launching another blind parameter sweep, run `scripts/fc_causal_loss_triage.py` (Rung 0) on champion losses "
-            "to identify the dominant causal failure mode (early defense, mid-game science stall, late-game space conversion, etc.) "
-            "and target the highest-UCB under-explored or high-ROI family! !!!"
+            "Run `scripts/fc_causal_loss_triage.py` (Rung 0) ONCE per new champion before blind sweeps, then target highest-UCB families."
         )
     return "\n".join(lines)
 

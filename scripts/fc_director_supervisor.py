@@ -82,8 +82,8 @@ class DirectorConfig:
     providers: Tuple[str, ...] = DEFAULT_PROVIDERS
     turn_timeout_sec: int = 1800
     provider_cooldown_sec: float = 3600.0
-    audit_interval_hours: float = 2.0
-    scientific_council_interval_sec: float = 3600.0
+    audit_interval_hours: float = 4.0
+    scientific_council_interval_sec: float = 7200.0
     active_manifest_stale_sec: float = 2700.0
     max_finished_age_hours: float = 24.0
     min_dispatch_cooldown_sec: float = 120.0
@@ -821,6 +821,26 @@ def summarize_lab_efficiency_telemetry(
     }
 
 
+_ACTIVE_ONLINE_WAVE_MARKERS: Tuple[str, ...] = (
+    "fc_es_policy_opt",
+    "fc_p0ceil",
+    "receding",
+    "guided",
+    "online_rl",
+)
+
+
+def _has_active_online_wave(active_waves: Sequence[Mapping[str, Any]]) -> bool:
+    """Return True if any active wave/claim represents an active online ES, search, or RL track."""
+    for w in active_waves:
+        if not isinstance(w, Mapping):
+            continue
+        blob = " ".join(str(w.get(k) or "") for k in ("lineage_id", "owner", "id", "tag", "note")).lower()
+        if any(tok in blob for tok in _ACTIVE_ONLINE_WAVE_MARKERS):
+            return True
+    return False
+
+
 def _is_online_optimization_prediction(tag: str, hypothesis: str = "") -> bool:
     """Return True iff a prediction represents true online trajectory-generating optimization
     (ES, Guided ES, Curriculum ES, Online RL, or Search/Expert Iteration) rather than offline
@@ -831,8 +851,13 @@ def _is_online_optimization_prediction(tag: str, hypothesis: str = "") -> bool:
     blob = f"{t} {h}"
     if fam in ("es", "guided_es", "deity_curriculum"):
         return True
-    if fam == "critic_search" and any(
-        tok in blob for tok in ("ismcts", "mcts", "tactsearch", "receding_fow", "expert_iter", "search", "lookahead", "counterfactual_branch")
+    has_exit_tok = bool(re.search(r"(?:^|[_\-\s])exit(?:[_\-\d]|$)", t))
+    if fam == "critic_search" and (
+        has_exit_tok
+        or any(
+            tok in blob
+            for tok in ("ismcts", "mcts", "tactsearch", "receding", "portfolio", "expert_iter", "search", "lookahead", "counterfactual_branch")
+        )
     ) and "surgical" not in t and "offline" not in t:
         return True
     if "online_rl" in blob or "online_ppo" in blob:
@@ -843,15 +868,23 @@ def _is_online_optimization_prediction(tag: str, hypothesis: str = "") -> bool:
 def _classify_prediction_paradigm(tag: str) -> str:
     """Bucket a prediction tag into its coarse research paradigm family for plateau diversity telemetry."""
     t = str(tag or "").strip().lower()
-    if any(tok in t for tok in ("_es", "crn_es", "lmmes", "lm_ma_es", "trunk_lora", "bridge_v", "head_v", "1wave_es")):
+    has_exit_tok = bool(re.search(r"(?:^|[_\-\s])exit(?:[_\-\d]|$)", t))
+    has_moe_tok = bool(re.search(r"(?:^|[_\-\s])moe(?:[_\-\d]|$)", t))
+    has_es_tok = bool(re.search(r"(?:^|[_\-\s])es(?:[_\-\d]|$)", t))
+    if (
+        any(tok in t for tok in ("guided_es", "guided-es", "ges_", "surrogate_es", "critic_guided_es", "grad_guided_es", "guided_lora", "guided_trunk"))
+        or ("guided" in t and not has_exit_tok and not any(tok in t for tok in ("search", "mcts", "receding")))
+    ):
+        return "guided_es"
+    if has_es_tok or any(tok in t for tok in ("_es", "crn_es", "lmmes", "lm_ma_es", "cma_es", "trunk_lora", "bridge_v", "head_v", "1wave_es", "policy_opt", "es_climb")):
         return "es"
-    if any(tok in t for tok in ("distill", "dagger")):
+    if any(tok in t for tok in ("distill", "dagger", "surgical", "kickstart")):
         return "distill_dagger"
-    if any(tok in t for tok in ("ismcts", "mcts", "value_critic", "critic_search", "counterfactual", "tactsearch")):
+    if has_exit_tok or any(tok in t for tok in ("ismcts", "mcts", "value_critic", "critic_search", "counterfactual", "tactsearch", "receding", "portfolio")):
         return "critic_search"
-    if any(tok in t for tok in ("ppo", "cispo", "awr", "bptt", "online_rl")):
+    if any(tok in t for tok in ("ppo", "cppo", "cispo", "awr", "grpo", "bptt", "online_rl", "option_preference")):
         return "rl_ppo_awr"
-    if any(tok in t for tok in ("ens2", "ens3", "ensemble", "soup")):
+    if has_moe_tok or any(tok in t for tok in ("ens2", "ens3", "ens4", "ensemble", "soup")):
         return "ensemble"
     return "other"
 
@@ -1021,6 +1054,7 @@ def summarize_plateau_telemetry(
     handoff_path: Optional[Path] = None,
     recent_window: int = 12,
     now_ts: Optional[float] = None,
+    active_waves: Sequence[Mapping[str, Any]] = (),
 ) -> Dict[str, Any]:
     """Compute live multi-run plateau telemetry from predictions ledger, HANDOFF.md, and DB progress."""
     pa = dict(progress_awareness or {})
@@ -1085,10 +1119,12 @@ def summarize_plateau_telemetry(
 
     db_no_promote = int(pa.get("consecutive_no_promote") or 0)
     runs_since_last_promotion = max(db_no_promote, preds_since_success)
+    active_online_wave = _has_active_online_wave(active_waves)
     online_starvation_alarm = bool(
         len(window_items) >= 6
         and online_opt_share < 0.20
         and runs_since_last_promotion >= 4
+        and not active_online_wave
     )
 
     handoff_headline = ""
@@ -1137,6 +1173,7 @@ def summarize_plateau_telemetry(
         "dominant_paradigm_share": dom_share,
         "recent_online_opt_share": online_opt_share,
         "recent_offline_or_ensemble_share": offline_or_ens_share,
+        "active_online_wave": active_online_wave,
         "online_starvation_alarm": online_starvation_alarm,
         "exploration_share_recent": round(exp_arms / max(1, len(window_items)), 3) if window_items else 0.0,
         "handoff_headline": handoff_headline,
@@ -1181,47 +1218,29 @@ def build_director_prompt(
         else (compute_method_roi_ledger(cfg.runs_dir) if cfg.runs_dir is not None else compute_method_roi_ledger(cfg.repo_dir / "runs"))
     )
     lines = [
-        "You are the autonomous Cloud Research Director (Stage-3 Empirical Arbitration, Strategic Methodology Authority & Production Integration) on civ5-controller for CivRL.",
-        "ULTIMATE OBJECTIVE (Owner-Owned): Build the strongest possible legitimate vanilla-BNW Civ V AI capable of consistently beating Deity under strict human-information FoW constraints. "
-        "Pure neural inference is desirable, NOT an immutable requirement: hybrid architectures, planning, search, reinforcement learning, evolutionary optimization, and other legitimate methodologies are all authorized. "
-        "Maintain TWO separate benchmarks: (1) strongest unrestricted legitimate agent and (2) strongest search-free neural agent (PureCivFormer).",
-        "FULL STRATEGIC AUTONOMY (Director-Owned — NO owner approval needed): You own research methodology and have explicit authority to abandon stagnant directions (never continue cheap variations of an unsuccessful approach), "
-        "replace training algorithms/architectures/curricula, challenge & overturn prior methodological instructions when empirical evidence contradicts them, reallocate the authorized experimental budget across competing hypotheses, "
-        "and discover/test methodologies not suggested by the owner. Resolve ordinary methodological disagreements via controlled experiments; escalate ONLY fundamental objectives, hard constraints (BNW fidelity / FoW / untouched panels), or additional budget.",
+        "You are the autonomous Cloud Research Director (Stage-3 Empirical Arbitration & Strategic Methodology Authority) on civ5-controller for CivRL.",
+        "OBJECTIVE (Owner-Owned): Build the strongest legitimate vanilla-BNW Civ V AI to consistently beat Deity under strict FoW. "
+        "Track TWO benchmarks separately: (1) strongest unrestricted legitimate agent (hybrid/search/planning/ES/RL all authorized) "
+        "and (2) strongest search-free neural agent (PureCivFormer).",
+        "FULL STRATEGIC AUTONOMY (Director-Owned): Abandon stagnant configs, replace algorithms/architectures/curricula, challenge prior methods via controlled experiments, "
+        "and invest in high-leverage paradigms (Continuous Expert Iteration, FoW-safe ISMCTS/planning, credit-assignment RL, Guided ES, non-Space victories). "
+        "Escalate ONLY fundamental objectives, hard constraints (BNW/FoW/untouched panels), or new budget.",
         f"Read docs/LAB_BOOK.md, docs/RESEARCH_TASTE.md, docs/STRATEGY_REGISTRY.jsonl, {cfg.handoff_path}, AGENTS.md, and docs/LEARNING_INTEGRITY_PLAYBOOK.md first.",
         "",
     ]
+    alerts: List[str] = []
     if pa.get("stagnation_alarm"):
-        lines.extend([
+        alerts.append(
             f"!!! PROGRESS SELF-AWARENESS ALARM: {pa.get('consecutive_no_promote', 0)} consecutive non-promoted evals "
             f"(best_recent_wr={pa.get('best_recent_wr_pct')}%, flat_waves={pa.get('consecutive_flat_waves', 0)}). "
-            "Engineering fixes, intermediate-metric shifts, and accepted updates are NOT playing-strength progress! "
-            "Investigate failure whenever successive experiments produce no meaningful unseen win-rate improvement — do NOT continue variations of an unsuccessful approach simply because each experiment is cheap. "
-            "Current evidence-adjustable priority portfolio (Owner added +$300 diagnostic tranche + $200 top-up -> $1,550 total cap, with $262 scaling reserve + $20 floor = $282 STILL LOCKED; adjust weights purely on evidence — NOT a rigid constraint): "
-            "static MACRO=* governor tweaks (~20-22% ceiling), repeated MACRO=3 BC/DAgger imitation (~13-14% ceiling), and low-KL AWR/CISPO without causal credit assignment are CLOSED. "
-            "Use full Director autonomy to invest this $200 in GENUINELY DIFFERENT paradigms capable of breaking past 25-50%+ King -> Emperor -> Deity: "
-            "e.g. Continuous Expert Iteration (decision-level counterfactual search), FoW-safe inference-time search/planning/ISMCTS (both for Benchmark #1 and as a much stronger teacher), real credit-assignment RL / skill-based short-horizon curricula / higher-KL exploration (passing the $0.25 shuffled-reward causal check BEFORE scaling), and combat/diplomacy/non-Space victory breakthroughs! "
-            "Distinguish harmful vs no meaningful effect vs inconclusive (size replication panels from paired discordant flips). "
-            "Keep the $262 scaling reserve locked ($282 combined floor) until convincing empirical evidence proves reproducible, compounding playing-strength lift on unseen maps/civs "
-            "(short Spot A100 bursts + parallel GPUs `--gpu-tier auto --parallel-gpus 4` and `--keep-warm-sec 240` warm CPU handoff between back-to-back steps ARE authorized for velocity!). "
-            "HIGH-VELOCITY PARALLEL THROUGHPUT & DETACH DISCIPLINE (Owner Directive 2026-12-13): Do NOT leave our 44 Spot CPU VMs (4,224 vCPUs) & 2 Spot A100s sitting idle! "
-            "ALWAYS detach long-running cloud jobs via `setsid nohup` + `runs/exp_queue.jsonl` and exit your turn cleanly in <10 min (never hold a synchronous turn until timeout). "
-            "For multi-gen ES / LM-MA-ES climbs, ALWAYS pass `--keep-warm-sec 240` on gens 1..N-1 (`0` on final gen), rely on auto sub-pair work-stealing (`--pair-chunks 0`), and pass `--max-invalid-seeds-per-pair 1..2` so a single crash never wastes a generation. "
-            "Actively use the new diagnostic headroom above the locked $282 floor by running 2-4 INDEPENDENT high-IG breakthrough tracks concurrently via `runs/claims/` + `setsid nohup` "
-            "(or enqueue multi-step preregistered follow-ups in `runs/exp_queue.jsonl` with `id`, `pred_id`, `cmd`, `depends_on`, `status: queued` — auto-dispatched every minute without waiting on LLM turns!)! !!!",
-            "",
-        ])
+            "Engineering/proxy shifts are NOT playing-strength progress: stop cheap variations of stalled configs and pivot to structurally different paradigms per Retire-Config-Not-Family Rule."
+        )
     if pt.get("online_starvation_alarm"):
-        lines.extend([
-            f"!!! HARD ONLINE-EXPLORATION STARVATION ALARM (Self-Healing Guard): "
-            f"recent_online_opt_share={int(round(100 * float(pt.get('recent_online_opt_share') or 0.0)))}% (<20%), "
-            f"recent_offline_or_ensemble_share={int(round(100 * float(pt.get('recent_offline_or_ensemble_share') or 0.0)))}%, "
-            f"runs_since_last_promotion={pt.get('runs_since_last_promotion', 0)}. "
-            "An agent trained offline on its own 11%-WR Immortal / 1%-WR Deity replays CANNOT invent strategies it never plays! "
-            "DO NOT launch another frozen-head offline KL/alpha sweep or static ensemble reshuffle until an ONLINE trajectory-generating arm "
-            "(Guided ES / Mixed-Difficulty Curriculum ES on unlocked trunk, Online RL, or FoW-pure Search-to-Student Expert Iteration) is actively running! !!!",
-            "",
-        ])
+        alerts.append(
+            f"!!! HARD ONLINE-EXPLORATION STARVATION ALARM: online_opt={int(round(100 * float(pt.get('recent_online_opt_share') or 0.0)))}% (<20%), "
+            f"offline/ens={int(round(100 * float(pt.get('recent_offline_or_ensemble_share') or 0.0)))}%, runs_since_promo={pt.get('runs_since_last_promotion', 0)}. "
+            "Launch an ONLINE trajectory-generating arm (Guided ES / Curriculum ES, Online RL, or FoW-pure Search-to-Student ExIt) before any more offline/ensemble sweeps."
+        )
     degraded_councils = [
         d for d in council_dossiers
         if isinstance(d, Mapping) and (
@@ -1229,55 +1248,43 @@ def build_director_prompt(
         )
     ]
     if degraded_councils:
-        lines.extend([
-            f"!!! P0 COUNCIL SELF-HEAL ALERT ({len(degraded_councils)} degraded council(s)): "
-            f"{json.dumps([{'kind': d.get('kind'), 'health': d.get('council_health'), 'error': d.get('error')} for d in degraded_councils], sort_keys=True)}. "
-            "Diagnose & fix provider quota/CLI/timeout failures in `scripts/fc_council_runner.py` instead of running blind with missing Council seats! !!!",
-            "",
-        ])
+        alerts.append(
+            f"!!! P0 COUNCIL SELF-HEAL ALERT ({len(degraded_councils)} degraded): "
+            f"{json.dumps([{'kind': d.get('kind'), 'health': d.get('council_health'), 'error': d.get('error')} for d in degraded_councils], sort_keys=True)} — "
+            "fix provider/CLI/timeout failures in `scripts/fc_council_runner.py`."
+        )
     if le.get("redundant_baseline_bundle_recommended") or pa.get("dev_deity_stale"):
         eff_notes: List[str] = []
         if le.get("redundant_baseline_bundle_recommended"):
             eff_notes.append(
-                f"REDUNDANT SERIAL EVALS DETECTED ({le.get('queued_serial_eval_count', 0)} queued single-arm evals: "
-                f"{le.get('queued_serial_eval_ids', [])}): MERGE queued serial evals into ONE shared-baseline "
-                f"multi-challenger panel instead of re-running the champion baseline arm each time "
-                f"(est. savings ~${float(le.get('estimated_bundle_savings_usd') or 14.0):.0f}+ per bundle, ~$14+ per merged arm)!"
+                f"REDUNDANT SERIAL EVALS ({le.get('queued_serial_eval_count', 0)}: {le.get('queued_serial_eval_ids', [])}): "
+                f"merge into ONE shared-baseline multi-challenger panel (saves ~${float(le.get('estimated_bundle_savings_usd') or 14.0):.0f}+)."
             )
         if pa.get("dev_deity_stale"):
             eff_notes.append(
-                f"DEV-DEITY CADENCE STALE ({pa.get('exps_since_dev_deity', 0)} experiments since last Deity eval): "
-                "Run a mandatory non-sealed Dev-Deity check (dev seeds != 900001..900036; keep sealed 900001..900036 strictly untouched) "
-                "before spending more budget on unverified Emperor/Immortal tweaks!"
+                f"DEV-DEITY CADENCE STALE ({pa.get('exps_since_dev_deity', 0)} exps since last Deity eval): "
+                "run non-sealed Dev-Deity check (seeds != 900001..900036) before more Emperor/Immortal tweaks."
             )
         if le.get("cost_drift_usd") is not None:
             eff_notes.append(
-                f"Cost ledger drift: logged_predictions=${le.get('logged_prediction_cost_usd')} vs "
-                f"effective_spend=${le.get('effective_spend_usd')} (drift=${float(le.get('cost_drift_usd')):+.2f}, {le.get('cost_drift_pct')}%)."
+                f"cost_drift=${float(le.get('cost_drift_usd')):+.2f} ({le.get('cost_drift_pct')}%)."
             )
         if le.get("avg_eval_wall_s") is not None:
             eff_notes.append(
-                f"Throughput: avg_eval_wall_s={le.get('avg_eval_wall_s')}s, "
-                f"warm_vm_usage_pct={le.get('warm_vm_usage_pct')}, gpu_utilization_pct={le.get('gpu_utilization_pct')}%."
+                f"eval_wall={le.get('avg_eval_wall_s')}s, warm_vm={le.get('warm_vm_usage_pct')}%, gpu_util={le.get('gpu_utilization_pct')}%."
             )
-        lines.extend([
-            "!!! SELF-OPTIMIZING EFFICIENCY & BUNDLING MONITOR !!! " + " ".join(eff_notes),
-            "",
-        ])
+        alerts.append("!!! SELF-OPTIMIZING EFFICIENCY & BUNDLING MONITOR !!! " + " ".join(eff_notes))
     if pt.get("plateau_pivot_required"):
-        lines.extend([
-            f"!!! ANTI-PLATEAU PIVOT RULE ACTIVE: runs_since_last_promotion={pt.get('runs_since_last_promotion', 0)}, "
-            f"predictions_since_last_success={pt.get('predictions_since_last_success', 0)}, "
-            f"recent_falsified_streak={pt.get('recent_falsified_streak', 0)}, "
-            f"recent_confounded_streak={pt.get('recent_confounded_streak', 0)}, "
-            f"spend_since_last_success=${pt.get('spend_since_last_success_usd', 0.0)}, "
-            f"dominant_paradigm={pt.get('dominant_paradigm')} ({int(round(100 * float(pt.get('dominant_paradigm_share') or 0.0)))}%). "
-            "REQUIRED FIRST STEP: Diagnose champion losses via `scripts/fc_causal_loss_triage.py` (Rung 0 causal loss triage) BEFORE launching another blind parameter sweep! "
-            "STOP launching minor parameter/scope tweaks in a stagnant configuration: force a STRUCTURAL PARADIGM SWITCH "
-            "(e.g. Value-Critic-guided turning-point counterfactual search / FoW-safe belief-consistent ISMCTS, Guided ES, cross-paradigm QD ensembles, or unconfounded decision-level credit assignment) "
-            "following the Retire-Config-Not-Family Rule! !!!",
-            "",
-        ])
+        alerts.append(
+            f"!!! ANTI-PLATEAU PIVOT RULE ACTIVE: runs_since_promo={pt.get('runs_since_last_promotion', 0)}, "
+            f"preds_since_ok={pt.get('predictions_since_last_success', 0)}, fals_streak={pt.get('recent_falsified_streak', 0)}, "
+            f"conf_streak={pt.get('recent_confounded_streak', 0)}, spend=${pt.get('spend_since_last_success_usd', 0.0)}, "
+            f"dom={pt.get('dominant_paradigm')}({int(round(100 * float(pt.get('dominant_paradigm_share') or 0.0)))}%). "
+            "Run Rung-0 causal triage (`scripts/fc_causal_loss_triage.py`) ONCE per new champion (not every turn) and switch paradigm per Retire-Config-Not-Family Rule."
+        )
+    if alerts:
+        lines.extend(alerts)
+        lines.append("")
     lines.extend([
         format_method_roi_and_hyperband_block(
             eff_roi,
@@ -1288,7 +1295,7 @@ def build_director_prompt(
     near_misses = list(pt.get("high_signal_near_misses") or [])
     if near_misses:
         lines.extend([
-            f"HIGH-SIGNAL NEAR-MISSES TO FOLLOW UP (DO NOT LEAVE STRANDED — {len(near_misses)} detected): "
+            f"HIGH-SIGNAL NEAR-MISSES TO FOLLOW UP ({len(near_misses)}): "
             f"{json.dumps(near_misses, sort_keys=True)}",
             "",
         ])
@@ -1312,16 +1319,16 @@ def build_director_prompt(
         lines.append(f"FINISHED GPU TRACKS (A100s NOW IDLE): {json.dumps(list(finished_gpu_waves), sort_keys=True)}")
     if researcher_calibration:
         lines.append(
-            f"RESEARCHER SELF-SCORECARD (Prediction Calibration & Meta-Learning): {json.dumps(dict(researcher_calibration), sort_keys=True)}"
+            f"RESEARCHER SELF-SCORECARD: {json.dumps(dict(researcher_calibration), sort_keys=True)}"
         )
     if audit_surface:
-        lines.append(f"PRIORITY AUDIT SURFACE (least recently audited): {audit_surface}")
+        lines.append(f"PRIORITY AUDIT SURFACE: {audit_surface}")
     if specialist_digest and specialist_digest.strip():
         lines.append("")
         lines.append(specialist_digest.strip())
     if council_dossiers:
         lines.append("")
-        lines.append("INDEPENDENT CROSS-MODEL COUNCIL DOSSIERS (Stage 1 independent + Stage 2 adversarial cross-exam):")
+        lines.append("COUNCIL DOSSIERS (Stage-1 independent + Stage-2 cross-exam):")
         for d in council_dossiers:
             lines.append(
                 f"  - [{d.get('kind')}] report={d.get('report_path')} surface={d.get('surface')} "
@@ -1329,18 +1336,23 @@ def build_director_prompt(
             )
             for role, txt in (d.get("stage2_cross_exam") or {}).items():
                 if txt:
-                    lines.append(f"    Stage-2 Cross-Exam ({role}): {str(txt)[:1600]}")
+                    lines.append(f"    Stage-2 ({role}): {str(txt)[:1200]}")
     lines.extend([
         "",
-        "STAGE-3 EMPIRICAL ARBITRATION & REQUIRED ACTIONS:",
-        "1. NEVER accept Council consensus as proof: independently reproduce every suspected bug via executable test/reproducer before classifying as CONFIRMED_BUG. Log confirmed bugs, hypotheses, and evals in runs/scientific_registry.db.",
-        "2. If any wave finished/halted/quarantined: run a matched Emperor+Immortal Dev Panel screen (escalating promising candidates to 100+ paired dev games; and run a mandatory non-sealed Dev-Deity check using dev seeds != 900001..900036 whenever dev_deity_stale=True, whenever any BM1/BM2 candidate clears Emperor/Immortal by >=+5pp, or before promotion — keeping sealed 900001..900036 strictly untouched!), audit consumed batch diversity (difficulty/map/stage/subsystem/length), synthesize the Scientific Research Council dossier, and launch the next highest-info-gain controlled experiment (prioritizing targeted curriculum scenario banks, counterfactual branching, PBRS/credit assignment, and dynamic CPU allocation across our 2 GPUs & 4,212 vCPUs).",
-        "3. Parallel implementation safety: you may develop independent fixes in isolated git worktrees (`git worktree add`), then integrate cleanly through make verify + Gate 0/1, commit, and `git push origin main` (repo-only deploy key is active on /home/guido/civ-main).",
-        "4. Level-2 Autonomous Methodological Improvement (improve the research process, not just the Civ AI): critically weigh the Independent Research Critic (Council Seat 2)'s paradigm challenges — explicitly answer why the current direction should continue vs be replaced, distinguish parameter tuning from paradigm innovation, and treat clean falsifications as discoveries. For every significant run or micro-run batch (>=$0.50 total), append an IMMUTABLE pre-registered prediction via `python3 scripts/fc_lab_memory.py --predict ...`, then append its resolution + any contradictory evidence via `--resolve-prediction ...`. Periodically consolidate non-dogmatic principles into docs/RESEARCH_TASTE.md, protect unseen/sealed eval sets from overfitting, keep ~10% budget for alternative/anti-dogma methodologies, and do NOT add new harness infrastructure unless an empirically proven bottleneck requires it.",
-        "5. Targeted External Strategy & AI Research (depth & applicability over volume): research expert vanilla-BNW Civ V Deity strategy (CivFanatics, Zigzagzigal, PC J Law, FilthyRobot — strictly separating unmodified BNW Quick speed from mods/Standard) plus external AI/RL/search/planning/evolution literature (Expert Iteration, DAgger, ISMCTS, portfolio/league teachers, counterfactual training) for empirically observed weaknesses. Log hypotheses + contradictory evidence in docs/STRATEGY_REGISTRY.jsonl, and validate whether short-horizon improvements translate into full-game unseen victories.",
-        "6. Hard limits (Owner-Owned): maintain $1,550 cap / $20 reserve floor (+$300 + +$200 diagnostic tranches authorized 2026-12-13 with $262 scaling reserve + $20 floor = $282 STILL LOCKED until reproducible compounding unseen-game playing-strength lift is proven; short Spot A100 bursts + parallel GPUs and `--keep-warm-sec 180..300` warm CPU VM reuse for back-to-back steps ARE authorized), never reduce CPU/GPU capacity or weaken verification, enforce strict vanilla BNW rules + zero cheating + zero artificial bonuses + verified hidden-state FoW invariance (`passed: true` local FoW cert before any cloud arm launch) + practical turn latency + untouched promotion (`970001..970072`) & sealed Deity (`900001..900036`) panels, track both strongest unrestricted legitimate agent and strongest search-free neural agent separately, append concise empirical learnings to docs/LAB_BOOK.md (committed & pushed to main), and update runs/HANDOFF.md before exiting cleanly.",
-        "7. ES Anti-Waste & Early-Stop Standard (MANDATORY for every new ES scope or driver): wire `fc_es_policy_opt.decide_es_step_action()` (or `--prev-gen-summary`) so every climb enforces (a) a **2-gen smoke gate ONLY on unproven/experimental scopes** (never abort a proven ES scope on a single noisy Gen-2 dip within 1 std; require >=2.5pp drop or anytime-valid sequential futility), (b) **2-consecutive-declining-gen rollback & damping** (never accept 3+ straight declining gens: after 2 consecutive declining gens, roll back to best base and halve `step_scale` / damp `sigma`; early-stop if the next gen still declines or after 4 gens without a new peak), and (c) **skip `final_eval.sh`** when `recommend_skip_final_eval` is True (only pay for cloud eval on peak/improving checkpoints). Also triage any flagged `HIGH-SIGNAL NEAR-MISSES` (cert-blocked record-pop checkpoints, positive causal signals with KL/cert miss, or critic sample-count misses) before letting them go stale.",
-        "8. Anti-Hype & Reserve-Lock Rule (PERMANENT): NEVER unlock the locked $282 reserve ($262 scaling reserve + $20 floor) or make 'breakthrough' / promotion claims from p >= 0.05 results, interim slices, or offline proxies. Reserve unlock and official promotion claims are strictly barred until standalone BM2 (temp=0) achieves a verified closed-loop PROMOTE verdict (exact McNemar p < 0.05 AND paired CI_lo > 0 on n >= 100 paired games, cp_leak == 0) plus a non-sealed Dev-Deity check (!= 900001..900036).",
+        "STAGE-3 REQUIRED ACTIONS & GUARDS:",
+        "1. Verify & Log: NEVER accept Council consensus as proof — reproduce suspected bugs via executable test before logging CONFIRMED_BUG in runs/scientific_registry.db. "
+        "Pre-register runs >=$0.50 via `python3 scripts/fc_lab_memory.py --predict ...` and resolve via `--resolve-prediction ...`. "
+        "Weigh Seat-2 challenges, reserve ~10% exploration budget, log BNW/AI findings in docs/STRATEGY_REGISTRY.jsonl, and avoid adding harness infra unless bottleneck-proven.",
+        "2. Eval & Cadence: Screen finished waves on matched Emperor+Immortal Dev Panel (escalate promising arms to n >= 100 paired games) and run non-sealed Dev-Deity checks (seeds != 900001..900036) when `dev_deity_stale=True`, on >=+5pp Emperor/Immortal lift, or pre-promotion. "
+        "Run Rung-0 causal triage (`scripts/fc_causal_loss_triage.py`) ONCE per new champion (NOT every turn). Triage flagged `HIGH-SIGNAL NEAR-MISSES` before abandoning.",
+        "3. HIGH-VELOCITY PARALLEL THROUGHPUT: Keep our 44 Spot CPU VMs & 2 Spot A100s busy via 2-4 independent `setsid nohup` + `runs/claims/` tracks and `runs/exp_queue.jsonl` (exit cleanly in <10 min). "
+        "For multi-gen ES climbs, pass `--keep-warm-sec 240` on gens 1..N-1 (`0` on final gen), `--pair-chunks 0`, `--max-invalid-seeds-per-pair 1..2`, and wire `fc_es_policy_opt.decide_es_step_action()`: "
+        "2-gen smoke gate on unproven scopes only, 2-consecutive-declining-gen rollback & sigma damping, and skip `final_eval.sh` when `recommend_skip_final_eval` is True. "
+        "Verify code fixes via `make verify` + Gate 0/1, commit & push `origin main`.",
+        "4. Hard Limits & Anti-Hype & Reserve-Lock Rule (Owner-Owned): $1,550 cap / $20 floor (+$300 diagnostic tranche + $200 top-up; $262 scaling reserve + $20 floor = $282 LOCKED). "
+        "NEVER unlock the $282 reserve or claim breakthrough/promotion from p >= 0.05, interim slices, or offline proxies: require standalone BM2 (temp=0) closed-loop PROMOTE (exact McNemar p < 0.05, paired CI_lo > 0, n >= 100 paired games, cp_leak == 0) plus non-sealed Dev-Deity check. "
+        "Enforce vanilla BNW, zero cheating, local FoW cert (`passed: true`) before cloud launch, untouched promotion (`970001..970072`) & sealed Deity (`900001..900036`) panels. "
+        "Append concise learnings to docs/LAB_BOOK.md and keep runs/HANDOFF.md under 150 lines (rolling summary, NOT append-only!).",
     ])
     return "\n".join(lines)
 
@@ -1468,7 +1480,7 @@ def run_cycle(
         if cfg.enable_councils:
             if audit_due or new_bugs:
                 councils_to_run.append("bug_hunting")
-            if newly_finished or (not active_waves and sci_council_due):
+            if sci_council_due and (newly_finished or not active_waves):
                 councils_to_run.append("scientific_research")
 
         if dry_run:
@@ -1489,6 +1501,7 @@ def run_cycle(
             progress_awareness=progress_awareness,
             handoff_path=cfg.handoff_path,
             now_ts=now,
+            active_waves=active_waves,
         )
         lab_efficiency = summarize_lab_efficiency_telemetry(
             cfg.runs_dir,
@@ -1667,8 +1680,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--repo-dir", type=Path, default=REPO_ROOT)
     ap.add_argument("--providers", default=",".join(DEFAULT_PROVIDERS))
     ap.add_argument("--turn-timeout-sec", type=int, default=1800)
-    ap.add_argument("--audit-interval-hours", type=float, default=2.0)
-    ap.add_argument("--sci-council-interval-min", type=float, default=60.0)
+    ap.add_argument("--audit-interval-hours", type=float, default=4.0)
+    ap.add_argument("--sci-council-interval-min", type=float, default=120.0)
     ap.add_argument("--cooldown-sec", type=float, default=120.0)
     ap.add_argument("--skip-councils", action="store_true")
     ap.add_argument("--skip-specialists", action="store_true")

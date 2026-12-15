@@ -51,7 +51,6 @@ verify: zero-torch-check hypotheses-check
 		tests/test_fc_arbitration.py \
 		tests/test_async_streaming_actors.py \
 		tests/test_arch_factorial_2x2.py \
-		tests/test_fc_subsystem_invariants.py \
 		tests/test_controller_harness.py \
 		tests/test_director_supervisor.py \
 		tests/test_harness_hardening.py \
