@@ -963,6 +963,7 @@ def run_receding_horizon_game(
     use_v26_env: bool = False,
     reseed_verify: bool = False,
     reseed_gate_commits: bool = False,
+    search_until_turn: int = 0,
     late_horizon: int = 0,
     score_mode: str = "legacy",
     record_ei_reseed: bool = False,
@@ -1014,6 +1015,8 @@ def run_receding_horizon_game(
     reseed_gated_fallbacks = 0
     slot_pick_counts: Dict[str, int] = {}
     ei_buckets: Dict[str, List[Dict[str, Any]]] = {k: [] for k in DEFAULT_EI_RESEED_BUCKETS}
+    if search_until_turn < 0:
+        raise ValueError("search_until_turn must be nonnegative")
     n_cands = len(portfolio_specs) if portfolio_specs else len(temps)
     anchor_ckpt = str(portfolio_specs[0]["checkpoint"]) if portfolio_specs else str(checkpoint)
 
@@ -1081,7 +1084,11 @@ def run_receding_horizon_game(
                 return ci, res, so
 
             cand_results: List[Tuple[int, Dict[str, Any], Path]] = []
-            if n_cands == 1:
+            # Keep reload boundaries identical to the control. Never search a
+            # segment that crosses the intervention cutoff. Keep n_cands fixed
+            # so the continuation cannot enter the independent k1 anchor bank.
+            search_active = not search_until_turn or target_turn <= search_until_turn
+            if n_cands == 1 or not search_active:
                 cand_results.append(_eval_cand(0))
             else:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=min(inner_workers, n_cands)) as ex:
@@ -1221,6 +1228,7 @@ def run_receding_horizon_game(
                 "step_horizon": int(step),
                 "best_ci": best_ci,
                 "raw_best_ci": raw_best_ci,
+                "candidates_run": len(cand_results),
                 "best_slot": best_slot_name,
                 "best_score": float(best_r["fow_score"]),
                 "greedy_score": float(cand_results[0][1]["fow_score"]),
@@ -1324,6 +1332,7 @@ def run_receding_horizon_game(
             "reseed_retained": int(reseed_retained),
             "reseed_margin_sum": round(float(reseed_margin_sum), 3),
             "reseed_gate_commits": bool(reseed_gate_commits),
+            "search_until_turn": search_until_turn,
             "reseed_gated_fallbacks": int(reseed_gated_fallbacks),
             "score_mode": str(score_mode),
             "horizon": int(horizon),
@@ -1572,6 +1581,7 @@ def run_worker(args: argparse.Namespace) -> None:
                 use_v26_env=use_v26_env,
                 reseed_verify=reseed_verify and is_multi,
                 reseed_gate_commits=reseed_gate_commits and is_multi,
+                search_until_turn=int(getattr(args, "search_until_turn", 0)),
                 late_horizon=late_horizon,
                 score_mode=score_mode,
                 record_ei_reseed=rec_ei,
@@ -1839,6 +1849,7 @@ def launch_fleet(args: argparse.Namespace) -> int:
                     f"--db-path {fleet.DEFAULT_DB} --lua-root {fleet.DEFAULT_LUA} "
                     f"--seeds-per-map {int(args.seeds_per_map)} --ctrl-seeds-per-map {int(args.ctrl_seeds_per_map)} "
                     f"--horizon {int(args.horizon)} --late-horizon {int(getattr(args, 'late_horizon', 0) or 0)} "
+                    f"--search-until-turn {int(getattr(args, 'search_until_turn', 0))} "
                     f"--score-mode {str(getattr(args, 'score_mode', 'legacy') or 'legacy')} "
                     f"--seed-base {int(args.seed_base)} --record-train-base {int(args.record_train_base)} --record-train-per-map {int(args.record_train_per_map)} "
                     f"--plan-strength {float(args.plan_strength):.2f} "
@@ -1895,6 +1906,7 @@ def launch_fleet(args: argparse.Namespace) -> int:
             summary["score_mode"] = str(getattr(args, "score_mode", "legacy") or "legacy")
             summary["horizon"] = int(args.horizon)
             summary["late_horizon"] = int(getattr(args, "late_horizon", 0) or 0)
+            summary["search_until_turn"] = int(getattr(args, "search_until_turn", 0))
             summary["reseed_gate_commits"] = bool(getattr(args, "reseed_gate_commits", False))
             if merged_train:
                 summary["merged_train_rows"] = merged_train
@@ -1942,6 +1954,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--opp-handicap", default="HANDICAP_KING", help="Opponent handicap (e.g. HANDICAP_EMPEROR or HANDICAP_EMPEROR:16,HANDICAP_IMMORTAL:8)")
     ap.add_argument("--use-v26-env", action="store_true", help="Enforce canonical v26 pure-neural engine env (Bug #312 guard)")
     ap.add_argument("--reseed-verify", action="store_true", help="Verify non-greedy receding segments under independent --reseed RNG")
+    ap.add_argument("--search-until-turn", type=int, default=0,
+                    help="Search only segments ending by this turn, then run slot zero alone (0 means unlimited)")
     ap.add_argument("--reseed-gate-commits", action="store_true",
                     help="Only commit non-greedy receding picks when reseed_margin > 0; otherwise fall back to slot-0 anchor (mandatory for Iter-2+ runs)")
     ap.add_argument("--record-ei-reseed", action="store_true", help="Record 31-key .npz shards for reseed-verified positive, same-save rejected greedy, and k1 control")

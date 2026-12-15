@@ -292,3 +292,33 @@ def test_live_receding_ei_reseed_record_and_merge(tmp_path: Path) -> None:
         assert "cf_group_id" in z.files
         assert len(np.unique(z["decision_id"])) == n_merged
         assert np.all(z["diff_id"] == 2)
+
+
+@pytest.mark.parametrize("cutoff, widths", [(0, [2, 2, 2]), (125, [2, 1, 1]), (160, [2, 1, 1])])
+def test_search_cutoff_keeps_reload_schedule_and_separate_control(monkeypatch, cutoff, widths):
+    calls = []
+    def rollout(*, save_out, save_turn, reseed=False, load_save=None, **kwargs):
+        branch = "cand_01" in (load_save if reseed else save_out).name
+        if not reseed:
+            calls.append((save_turn, branch))
+            save_out.touch()
+        return dict(ok=True, rc=0, cp_leak=0, end_turn=save_turn, fow_score=float(branch),
+                    official_win=False, game_over=False, _recs=[{}])
+
+    monkeypatch.setattr(p0, "run_segment_rollout", rollout)
+    args = p0.build_arg_parser().parse_args([
+        "--exp", "receding-search", "--out-dir", "out", "--search-until-turn", str(cutoff)])
+    res = p0.run_receding_horizon_game(
+        seed=1739002, map_name="Pangaea.lua", arm="receding_fow_k6", temps=(0., .25),
+        horizon=125, late_horizon=40, max_turns=205, binary="/bin/true", db_path="/dev/null",
+        lua_root="/tmp", lua_flags=[], checkpoint="/dev/null", inner_workers=1,
+        reseed_verify=True, reseed_gate_commits=True, record_ei_reseed=True,
+        search_until_turn=args.search_until_turn, score_mode="stage_aware")
+    assert res["ok"] and res["search_until_turn"] == cutoff
+    assert [s["candidates_run"] for s in res["seg_trace"]] == widths
+    assert calls == [(t, bool(i)) for t, w in zip((125, 165, 205), widths) for i in range(w)]
+    assert res["seg_trace"][0]["best_ci"] == 1
+    assert not res["_ei_recs"].get("ei_ctrl_k1")
+    if cutoff:
+        assert [s["best_ci"] for s in res["seg_trace"][1:]] == [0, 0]
+        assert len(res["_ei_recs"]["ei_reseed_pos"]) == 1
