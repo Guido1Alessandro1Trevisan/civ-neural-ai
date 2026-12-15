@@ -416,6 +416,54 @@ def _hex_distance(world: Any, a: Sequence[int], b: Sequence[int]) -> int:
     return min(max(abs(dq + dx), abs(dr), abs(dq + dx + dr)) for dx in offsets)
 
 
+def _align_kept_rows(big: Any, small: Any, keep: Sequence[int], nb: int) -> Optional[List[int]]:
+    """Return an aligned row-index list into `big` matching `small[:nb]`, or None.
+
+    First checks exact in-order alignment. If only `type_id == 8` (enemy unit) rows are
+    permuted due to frozen v17 `std::sort` equal-priority tie-swaps (Bug #335), returns the
+    strict 1-to-1 bijection ONLY when every non-enemy row stays at its exact index with
+    bit-identical `(type_id, hex_qr, feat)`, every kept enemy row matches a unique `small`
+    enemy row with bit-identical `(hex_qr, feat)`, and `rel_id` matches bit-identically.
+    """
+    keep_list = list(keep)
+    if (
+        np.array_equal(big.type_id[keep_list], small.type_id[:nb])
+        and np.array_equal(big.hex_qr[keep_list], small.hex_qr[:nb])
+        and (
+            not (hasattr(big, "rel_id") and np.ndim(big.rel_id) == 2)
+            or np.array_equal(big.rel_id[np.ix_(keep_list, keep_list)], small.rel_id[:nb, :nb])
+        )
+    ):
+        return keep_list
+
+    if not np.array_equal(big.type_id[keep_list], small.type_id[:nb]):
+        return None
+    non_en = [i for i in range(nb) if int(small.type_id[i]) != _TOK_ENEMY_UNIT]
+    if not all(
+        np.array_equal(big.hex_qr[keep_list[i]], small.hex_qr[i])
+        and np.array_equal(big.feat[keep_list[i]], small.feat[i])
+        for i in non_en
+    ):
+        return None
+    en_slots = [i for i in range(nb) if int(small.type_id[i]) == _TOK_ENEMY_UNIT]
+    buckets: Dict[Tuple[int, int, bytes], List[int]] = {}
+    for i in en_slots:
+        r_big = keep_list[i]
+        sig = (int(big.hex_qr[r_big, 0]), int(big.hex_qr[r_big, 1]), big.feat[r_big].tobytes())
+        buckets.setdefault(sig, []).append(r_big)
+    aligned = list(keep_list)
+    for i in en_slots:
+        sig = (int(small.hex_qr[i, 0]), int(small.hex_qr[i, 1]), small.feat[i].tobytes())
+        cand_rows = buckets.get(sig)
+        if not cand_rows:
+            return None
+        aligned[i] = cand_rows.pop(0)
+    if hasattr(big, "rel_id") and np.ndim(big.rel_id) == 2:
+        if not np.array_equal(big.rel_id[np.ix_(aligned, aligned)], small.rel_id[:nb, :nb]):
+            return None
+    return aligned
+
+
 def _find_extra_enemy_rows(
     big: Any, small: Any, na: int, nb: int, seen: set, own: Sequence[Tuple[int, int]]
 ) -> Optional[List[int]]:
@@ -423,7 +471,8 @@ def _find_extra_enemy_rows(
 
     Returns dropped row indices in `big` only when every dropped row is a newly sighted
     enemy unit (`type_id == 8`, hex not in `seen`, hex distance <= 3 from an own unit/city)
-    and the remaining rows match `small` identically in `type_id`, `hex_qr`, and `rel_id`.
+    and the remaining rows match `small` identically in `type_id`, `hex_qr`, and `rel_id`
+    (allowing strictly bit-identical equal-priority `type_id == 8` tie-swaps, Bug #335).
     """
     from collections import Counter
     from itertools import combinations, product
@@ -453,15 +502,8 @@ def _find_extra_enemy_rows(
         drop = sorted(r for grp in choice_groups for r in grp)
         drop_set = set(drop)
         keep = [r for r in range(na) if r not in drop_set]
-        if not (
-            np.array_equal(big.type_id[keep], small.type_id[:nb])
-            and np.array_equal(big.hex_qr[keep], small.hex_qr[:nb])
-        ):
-            continue
-        if hasattr(big, "rel_id") and np.ndim(big.rel_id) == 2:
-            if not np.array_equal(big.rel_id[np.ix_(keep, keep)], small.rel_id[:nb, :nb]):
-                continue
-        return drop
+        if _align_kept_rows(big, small, keep, nb) is not None:
+            return drop
     return None
 
 
@@ -519,7 +561,10 @@ def _classify_token_presence(a: Any, b: Any, prefix: Sequence[Any], seen: set) -
     if drop is not None:
         drop_set = set(drop)
         keep = [r for r in range(na) if r not in drop_set]
-        diff = big.feat[keep] != small.feat[:nb]
+        aligned = _align_kept_rows(big, small, keep, nb)
+        if aligned is None:
+            aligned = keep
+        diff = big.feat[aligned] != small.feat[:nb]
         dropped_hexes = [tuple(int(v) for v in big.hex_qr[r]) for r in drop]
         if diff.any():
             # After removing the extra enemy units, `_find_extra_enemy_rows` has already

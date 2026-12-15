@@ -182,7 +182,7 @@ def build_macro_plan_arm_env(
     return env
 
 
-VALID_SCORE_MODES: Tuple[str, ...] = ("legacy", "stage_aware")
+VALID_SCORE_MODES: Tuple[str, ...] = ("legacy", "stage_aware", "critic_v1")
 
 
 def compute_fow_horizon_score(
@@ -227,6 +227,27 @@ def compute_fow_horizon_score(
         score += 12.0 * float(row.get("ss_parts_added", 0) or 0)
         score -= 0.5 * float(row.get("bankrupt_turns", 0) or 0)
         score -= 0.15 * float(row.get("unhappy_turns", 0) or 0)
+        return round(float(score), 4)
+
+    if mode == "critic_v1":
+        # Strictly FoW-legal pure-neural Value + 50T/20T Cap-Risk Critic scoring
+        # (with hard terminal dominance so real wins/survivals always dominate critic estimates).
+        if row.get("official_win"):
+            return 1000.0
+        if row.get("dead"):
+            return -500.0
+        if row.get("cap_lost"):
+            return -220.0
+        wl = row.get("critic_win_logit")
+        p50 = row.get("critic_p_cap50")
+        p20 = row.get("critic_p_cap20")
+        if wl is None or p50 is None or p20 is None:
+            return -1e9
+        wl_c = max(-12.0, min(12.0, float(wl)))
+        p50_c = max(0.0, min(1.0, float(p50)))
+        p20_c = max(0.0, min(1.0, float(p20)))
+        cities_lost = float(row.get("cities_lost", 0) or 0)
+        score = 10.0 * wl_c - 35.0 * p50_c - 25.0 * p20_c - 15.0 * cities_lost
         return round(float(score), 4)
 
     # stage_aware mode
@@ -461,6 +482,7 @@ def run_segment_rollout(
     unit_order_keep_prob: float = 0.25,
     diff_id: int = 1,
     score_mode: str = "legacy",
+    critic_scorer: Optional[Any] = None,
 ) -> Dict[str, Any]:
     t0 = time.monotonic()
     shm_root = Path("/dev/shm") if Path("/dev/shm").is_dir() else Path(tempfile.gettempdir())
@@ -479,7 +501,8 @@ def run_segment_rollout(
         run_env = dict(env)
         run_env["CIV5_DB_PATH"] = str(db_l)
         run_env["CIV5_FC_AUDIT_PATH"] = str(aud)
-        if record_fct1:
+        need_critic_fct1 = str(score_mode or "").strip().lower() == "critic_v1"
+        if record_fct1 or need_critic_fct1:
             run_env["CIV5_FC_FCT1_PATH"] = str(fct1)
             run_env["CIV5_FC_RECORD_SEAT0_ONLY"] = "1"
 
@@ -727,6 +750,13 @@ def run_segment_rollout(
                 rec["decision_id"] = int(ep_id * 1_000_000 + idx_r)
             row["_recs"] = raw_recs
             row["n_recs"] = len(raw_recs)
+        if need_critic_fct1 and row["ok"] and not (official_win or dead or cap_lost):
+            if critic_scorer is None:
+                raise ValueError("score_mode='critic_v1' requires a loaded critic_scorer (--critic-npz)")
+            if fct1.is_file() and fct1.stat().st_size > 0:
+                c_out = critic_scorer.score_fct1_last_world(fct1, diff_id=int(diff_id))
+                if c_out:
+                    row.update(c_out)
         row["fow_score"] = compute_fow_horizon_score(row, score_mode=score_mode)
         return row
     finally:
@@ -976,10 +1006,13 @@ def run_receding_horizon_game(
     record_ei_reseed: bool = False,
     unit_order_keep_prob: float = 1.0,
     portfolio_specs: Optional[Sequence[Mapping[str, Any]]] = None,
+    critic_scorer: Optional[Any] = None,
 ) -> Dict[str, Any]:
     score_mode = str(score_mode or "legacy").strip().lower()
     if score_mode not in VALID_SCORE_MODES:
         raise ValueError(f"Unsupported score_mode: {score_mode!r} (expected one of {VALID_SCORE_MODES})")
+    if score_mode == "critic_v1" and critic_scorer is None:
+        raise ValueError("score_mode='critic_v1' requires critic_scorer (--critic-npz)")
     t0 = time.monotonic()
     diff_id = _handicap_to_diff_id(opp_handicap)
     v26_env: Dict[str, str] = {}
@@ -1087,6 +1120,7 @@ def run_receding_horizon_game(
                     unit_order_keep_prob=float(unit_order_keep_prob),
                     diff_id=diff_id,
                     score_mode=score_mode,
+                    critic_scorer=critic_scorer,
                 )
                 return ci, res, so
 
@@ -1149,7 +1183,9 @@ def run_receding_horizon_game(
                     save_out=None,
                     reseed=True,
                     timeout_sec=180.0,
+                    diff_id=diff_id,
                     score_mode=score_mode,
+                    critic_scorer=critic_scorer,
                 )
                 rs_greedy = run_segment_rollout(
                     env=rs_env,
@@ -1164,7 +1200,9 @@ def run_receding_horizon_game(
                     save_out=None,
                     reseed=True,
                     timeout_sec=180.0,
+                    diff_id=diff_id,
                     score_mode=score_mode,
+                    critic_scorer=critic_scorer,
                 )
                 if (
                     rs_best.get("ok")
@@ -1529,6 +1567,14 @@ def run_worker(args: argparse.Namespace) -> None:
         reseed_gate_commits = bool(getattr(args, "reseed_gate_commits", False))
         late_horizon = int(getattr(args, "late_horizon", 0) or 0)
         score_mode = str(getattr(args, "score_mode", "legacy") or "legacy").strip().lower()
+        critic_npz_raw = str(getattr(args, "critic_npz", "") or "").strip()
+        critic_scorer = None
+        if score_mode == "critic_v1":
+            if not critic_npz_raw or not Path(critic_npz_raw).is_file():
+                raise ValueError(f"--score-mode critic_v1 requires an existing --critic-npz file (got {critic_npz_raw!r})")
+            from civ_ai.civ5.models.numpy_value_critic import NumPyValueCritic
+
+            critic_scorer = NumPyValueCritic.from_npz(Path(critic_npz_raw))
         record_ei_reseed = bool(getattr(args, "record_ei_reseed", False))
         unit_keep_prob = float(getattr(args, "unit_keep_prob", 1.0))
         portfolio_cfg_raw = str(getattr(args, "portfolio_config", "") or "").strip()
@@ -1594,6 +1640,7 @@ def run_worker(args: argparse.Namespace) -> None:
                 record_ei_reseed=rec_ei,
                 unit_order_keep_prob=unit_keep_prob,
                 portfolio_specs=p_specs,
+                critic_scorer=critic_scorer,
             )
 
         if my_jobs_s:
@@ -1846,6 +1893,14 @@ def launch_fleet(args: argparse.Namespace) -> int:
                         f"--portfolio-config {rr}/weights/portfolio_remote.json "
                         f"{'--include-single-k6-baseline ' if getattr(args, 'include_single_k6_baseline', False) else ''}"
                     )
+                critic_flag = ""
+                critic_npz_arg = str(getattr(args, "critic_npz", "") or "").strip()
+                if critic_npz_arg:
+                    critic_lp = Path(critic_npz_arg).resolve()
+                    if not critic_lp.is_file():
+                        raise FileNotFoundError(f"--critic-npz not found: {critic_lp}")
+                    fleet._scp_to([critic_lp], ip, f"{rr}/weights")
+                    critic_flag = f"--critic-npz {rr}/weights/{critic_lp.name} "
                 remote_cmd = (
                     f"cd {rr} && PYTHONPATH={rr}/scripts:{rr}/src "
                     f"LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libmimalloc.so.2 "
@@ -1858,6 +1913,7 @@ def launch_fleet(args: argparse.Namespace) -> int:
                     f"--horizon {int(args.horizon)} --late-horizon {int(getattr(args, 'late_horizon', 0) or 0)} "
                     f"--search-until-turn {int(getattr(args, 'search_until_turn', 0))} "
                     f"--score-mode {str(getattr(args, 'score_mode', 'legacy') or 'legacy')} "
+                    f"{critic_flag}"
                     f"--seed-base {int(args.seed_base)} --record-train-base {int(args.record_train_base)} --record-train-per-map {int(args.record_train_per_map)} "
                     f"--plan-strength {float(args.plan_strength):.2f} "
                     f"--opp-handicap {str(getattr(args, 'opp_handicap', 'HANDICAP_KING'))} "
@@ -1951,7 +2007,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--late-horizon", type=int, default=0,
                     help="Optional longer receding horizon (e.g. 40 turns) once cur_turn >= 125; 0 uses --horizon throughout")
     ap.add_argument("--score-mode", choices=list(VALID_SCORE_MODES), default="legacy",
-                    help="FoW receding-horizon scoring mode (legacy or stage_aware)")
+                    help="FoW receding-horizon scoring mode (legacy, stage_aware, or critic_v1)")
+    ap.add_argument("--critic-npz", default="",
+                    help="Pure-NumPy Value+CapRisk critic .npz bundle (required for --score-mode critic_v1)")
     ap.add_argument("--vms", type=int, default=12)
     ap.add_argument("--workers", type=int, default=48)
     ap.add_argument("--shard-idx", type=int, default=0)

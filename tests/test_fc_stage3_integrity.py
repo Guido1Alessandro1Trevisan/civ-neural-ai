@@ -1025,6 +1025,88 @@ def test_bug334_unit_plus_rival_contact_and_unit_hop_fail_closed(monkeypatch, ca
             assert got["kind"] == expected_kind
 
 
+@pytest.mark.parametrize(
+    "case,ok",
+    [
+        ("valid_enemy_tie_swap_plus_2_new_nearby", True),
+        ("reject_enemy_feat_diff_on_swapped", False),
+        ("reject_non_enemy_token_reordered", False),
+        ("reject_rel_id_mismatch_after_align", False),
+        ("reject_extra_enemy_seen_before", False),
+        ("reject_extra_enemy_too_far", False),
+    ],
+)
+def test_bug335_v17_enemy_sort_tie_swap_fail_closed(monkeypatch, case, ok):
+    """Bug #335 regression: frozen v17 unstable std::sort can swap equal-priority kept enemy-unit
+    rows when 1..4 newly-sighted nearby enemy units shift array length (960030@91 ep523).
+    Must accept ONLY bit-identical kept (hex_qr, feat, rel_id) bijection and fail closed on any drift."""
+    def world(epoch, rows, *, rel_override=None):
+        n = len(rows)
+        w = SimpleNamespace(
+            seat=0, turn=91, world_epoch_id=epoch, n_active=n,
+            mask=np.zeros(12, dtype=np.uint8), type_id=np.zeros(12, dtype=np.uint8),
+            hex_qr=np.full((12, 2), -1, dtype=np.int16), feat=np.zeros((12, 24), dtype=np.float32),
+            rel_id=np.zeros((12, 12), dtype=np.uint8), mem=np.zeros(4, dtype=np.float32),
+            plan_probs=np.full(10, 0.1, dtype=np.float32),
+        )
+        for i, (t, h, f0, f1) in enumerate(rows):
+            w.mask[i], w.type_id[i], w.hex_qr[i] = 1, t, h
+            w.feat[i, 0] = f0
+            w.feat[i, 1] = f1
+        for i in range(n):
+            for j in range(n):
+                ti, tj = int(w.type_id[i]), int(w.type_id[j])
+                w.rel_id[i, j] = 1 if (ti in (3, 7) and tj == 8) or (tj in (3, 7) and ti == 8) else 0
+        if rel_override is not None:
+            ri, rj, rv = rel_override
+            w.rel_id[ri, rj] = rv
+        return w
+
+    d = SimpleNamespace(seat=0, turn=91, world_epoch_id=1, sub_id=11, chosen_idx=0)
+    pre_rows = [(0, (-1, -1), 0.1, 0.0), (7, (37, 23), 0.2, 0.0), (8, (24, 13), 0.5, 0.1), (8, (26, 13), 0.5, 0.2)]
+    if case == "reject_extra_enemy_seen_before":
+        pre_rows = pre_rows + [(8, (36, 23), 0.7, 0.3)]
+    w_pre = world(1, pre_rows)
+
+    rows_small = [
+        (0, (-1, -1), 0.1, 0.0),
+        (7, (37, 23), 0.2, 0.0),
+        (7, (30, 20), 0.3, 0.0),
+        (8, (24, 13), 0.5, 0.1),
+        (8, (26, 13), 0.5, 0.2),
+    ]
+    extra_hx = (50, 50) if case == "reject_extra_enemy_too_far" else (37, 22)
+    en1_f1 = 0.99 if case == "reject_enemy_feat_diff_on_swapped" else 0.1
+    if case == "reject_non_enemy_token_reordered":
+        rows_big = [
+            (0, (-1, -1), 0.1, 0.0),
+            (7, (30, 20), 0.3, 0.0),
+            (7, (37, 23), 0.2, 0.0),
+            (8, (26, 13), 0.5, 0.2),
+            (8, (24, 13), 0.5, 0.1),
+            (8, extra_hx, 0.8, 0.4),
+            (8, (36, 23), 0.7, 0.3),
+        ]
+    else:
+        rows_big = [
+            (0, (-1, -1), 0.1, 0.0),
+            (7, (37, 23), 0.2, 0.0),
+            (7, (30, 20), 0.3, 0.0),
+            (8, (26, 13), 0.5, 0.2),
+            (8, (24, 13), 0.5, en1_f1),
+            (8, extra_hx, 0.8, 0.4),
+            (8, (36, 23), 0.7, 0.3),
+        ]
+    w_a = world(2, rows_small)
+    w_b = world(2, rows_big, rel_override=(1, 3, 3) if case == "reject_rel_id_mismatch_after_align" else None)
+    a = SimpleNamespace(worlds=[copy.deepcopy(w_pre), w_a], decisions=[copy.deepcopy(d)])
+    b = SimpleNamespace(worlds=[copy.deepcopy(w_pre), w_b], decisions=[copy.deepcopy(d)])
+    monkeypatch.setattr(cert, "read_cpp_fct1_stream", lambda p, **kw: {"a": a, "b": b}[p])
+    for x, y in (("a", "b"), ("b", "a")):
+        got = cert._classify_mid_turn_reveal(x, y, 91)
+        assert (got["verdict"] == "LEGIT_REVEAL") == ok, (case, x, y, got)
+
+
 @pytest.mark.parametrize("mode", ["pass_at_t44", "still_exhausted", "unexplained_fails_closed", "non_deal_does_not_extend"])
 def test_bug219_post_turn_incoming_deal_extends_retry_ladder_and_still_fails_closed(tmp_path, monkeypatch, mode):
     """Bug #219: prolonged-war post_turn_incoming_deal extends retry window (t-25, t-35, t-45)
