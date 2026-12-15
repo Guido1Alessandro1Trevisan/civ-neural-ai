@@ -175,14 +175,15 @@ def test_apollo_without_ss_conversion_routes_to_endgame_conversion() -> None:
 
 
 def test_saturated_shaping_routes_to_methodology_research_audit() -> None:
-    """(c.1) >25% games hitting K/D cap, bankruptcy cap, or t200_sci >= 280 triggers methodology_research_audit."""
+    """(c.1) >25% games hitting R6 K/D cap (>=40), bankruptcy cap (>=200), or t200_sci >= 850 triggers audit."""
     rows: List[Dict[str, Any]] = []
     maps = ("Pangaea.lua", "Continents.lua", "Archipelago.lua")
     for i in range(12):
-        # 4/12 = 33.3% > 25% saturated via all 3 saturation channels
+        # 4/12 = 33.3% > 25% saturated via all 3 R6 saturation channels;
+        # mid-range R6 values (bkr=150, t200_sci=420) must NOT falsely trigger saturation.
         kd_net = 42 if i == 0 else (-41 if i == 1 else 2)
-        bkr = 130 if i == 2 else 10
-        sci = 295.0 if i == 3 else 200.0
+        bkr = 205 if i == 2 else (150 if i == 4 else 10)
+        sci = 860.0 if i == 3 else (420.0 if i == 5 else 200.0)
         rows.append(
             _make_row(
                 seed=830001 + i,
@@ -201,6 +202,31 @@ def test_saturated_shaping_routes_to_methodology_research_audit() -> None:
     assert res["shaping_cap_saturation_frac"] == pytest.approx(4 / 12, abs=1e-4)
     assert "shaping_cap_saturation" in res["triggered_audits"]
     assert res["recommended_track"] == "methodology_research_audit"
+
+
+def test_r6_midrange_science_and_bankruptcy_do_not_falsely_saturate() -> None:
+    """Regression: R6 two-tier science (300..849) and bkr (125..199) must not trigger false saturation."""
+    rows: List[Dict[str, Any]] = []
+    maps = ("Pangaea.lua", "Continents.lua", "Archipelago.lua")
+    for i in range(12):
+        rows.append(
+            _make_row(
+                seed=835001 + i,
+                map_name=maps[i % 3],
+                official_win=(i < 4),
+                cap_lost=False,
+                combat_kd_ratio=1.2,
+                kd_net=15,
+                bankrupt_turns=150 if i < 6 else 20,
+                t200_sci=520.0,
+                shaping_score=0.80 if i < 4 else 0.20,
+                ss_parts_added=2,
+            )
+        )
+    res = fc_eval.compute_reward_quality_and_routing(rows)
+    assert res["shaping_cap_saturation_frac"] == 0.0
+    assert "shaping_cap_saturation" not in res["triggered_audits"]
+    assert res["recommended_track"] == "scale_up"
 
 
 def test_inverted_shaping_auc_routes_to_methodology_research_audit() -> None:

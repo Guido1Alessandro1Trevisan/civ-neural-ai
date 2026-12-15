@@ -2368,3 +2368,28 @@ def test_exit_unadjusted_window_sampling_is_rejected(monkeypatch):
 
     monkeypatch.setattr(ex, "bptt_sampling_weights", lambda pairs, w, limit: w)
     assert "exit_balance" in gate.run_gate()["failed_checks"]
+
+
+def test_r6_multi_city_same_turn_drop_credited_on_capture_turn():
+    """Regression (Reward Integrity Audit): losing 2 non-capital cities on the same turn must pay
+    -2 * R6_CITY_LOSS_PEN_SCALED (-0.08) on that exact turn rather than leaking -0.04 to end_turn."""
+    import fc_online_actor_worker as worker
+
+    turns = [1, 10, 11, 12, 20]
+    base_row = {
+        "cities": 4, "population": 20, "science": 30, "production": 20,
+        "techs": 10, "workers": 2, "military_might": 100, "improved_plots": 6,
+        "alive": 1, "gold": 100, "gold_per_turn": 5, "happiness": 5,
+    }
+    rows_drop1 = {t: dict(base_row, cities=(3 if t >= 11 else 4)) for t in turns}
+    rows_drop2 = {t: dict(base_row, cities=(2 if t >= 11 else 4)) for t in turns}
+    r1 = worker.compute_causal_deity_v4_turn_rewards(
+        turns, 0.0, seat_rows=rows_drop1, reward_v6_event=True, truncated=True,
+    )
+    r2 = worker.compute_causal_deity_v4_turn_rewards(
+        turns, 0.0, seat_rows=rows_drop2, reward_v6_event=True, truncated=True,
+    )
+    # On T11, dropping 2 cities vs 1 city must differ by the extra -0.04 city-loss penalty (plus potential delta).
+    pot_diff_per_city = 0.15 * worker.R6_SHAPING_SCALE * 0.025 * (worker.DEFAULT_GAMMA_TURN ** 1)
+    expected_extra_pen = worker.R6_CITY_LOSS_PEN_SCALED + pot_diff_per_city
+    assert (r1[11] - r2[11]) == pytest.approx(expected_extra_pen, abs=1e-5)

@@ -3892,7 +3892,8 @@ def compute_reward_quality_and_routing(
         bankrupt_vals.append(bkr)
         t200_sci = _row_t200_sci(r)
         kd_net = _row_kd_net(r)
-        if abs(kd_net) >= 40.0 or bkr >= 125.0 or t200_sci >= 280.0:
+        # Match actual R6 shaping caps: |kd_net|>=40, bkr>=200 (125+75 tail), t200_sci>=850 (300+550 two-tier)
+        if abs(kd_net) >= 40.0 or bkr >= 200.0 or t200_sci >= 850.0:
             saturated_count += 1
 
         won = bool(r.get("official_win", False))

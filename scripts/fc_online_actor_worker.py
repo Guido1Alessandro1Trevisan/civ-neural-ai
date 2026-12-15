@@ -1427,10 +1427,15 @@ def compute_causal_deity_v4_turn_rewards(
                 if c_raw >= 0.0:
                     cities_t = int(round(c_raw))
                     if prev_cities is not None and cities_t < prev_cities:
-                        # Avoid double-penalizing the capital itself on cap_pen_turn when only 1 city fell
+                        # Avoid double-penalizing the capital itself on cap_pen_turn when only 1 city fell,
+                        # while crediting every simultaneous non-capital city drop on the exact capture turn.
                         drop_n = prev_cities - cities_t
-                        if (t_val != cap_pen_turn or drop_n >= 2) and city_loss_pen_paid < R6_CITY_LOSS_PEN_CAP_SCALED:
-                            step_pen = min(R6_CITY_LOSS_PEN_SCALED, R6_CITY_LOSS_PEN_CAP_SCALED - city_loss_pen_paid)
+                        noncap_drop = drop_n - (1 if t_val == cap_pen_turn else 0)
+                        if noncap_drop > 0 and city_loss_pen_paid < R6_CITY_LOSS_PEN_CAP_SCALED:
+                            step_pen = min(
+                                R6_CITY_LOSS_PEN_SCALED * float(noncap_drop),
+                                R6_CITY_LOSS_PEN_CAP_SCALED - city_loss_pen_paid,
+                            )
                             r_t -= step_pen
                             city_loss_pen_paid += step_pen
                     prev_cities = cities_t
