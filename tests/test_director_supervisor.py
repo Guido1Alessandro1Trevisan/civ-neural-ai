@@ -1341,5 +1341,208 @@ def test_online_starvation_alarm_and_council_self_heal(tmp_path: Path) -> None:
     assert pt2["online_starvation_alarm"] is False
 
 
+def test_dev_deity_staleness_tracker_detects_15_exp_gap_and_resets(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path)
+    assert cfg.registry_db is not None
+    mem.init_db(cfg.registry_db)
+
+    # Fewer than 15 experiments in DB -> dev_deity_stale must remain False
+    for i in range(10):
+        mem.record_experiment(
+            tag=f"emp_exp_{i}",
+            win_rate_pct=18.0,
+            verdict="NO-PROMOTE",
+            config={"difficulty": "emperor", "total_games": 100},
+            db_path=cfg.registry_db,
+        )
+    pa_early = sup.summarize_progress_self_awareness(cfg.registry_db)
+    assert pa_early["exps_since_dev_deity"] == 10
+    assert pa_early["dev_deity_stale"] is False
+
+    # Reaching 15 non-Deity experiments trips dev_deity_stale=True
+    for i in range(5):
+        mem.record_experiment(
+            tag=f"imm_exp_{i}",
+            win_rate_pct=12.0,
+            verdict="NO-PROMOTE",
+            config={"difficulty": "immortal", "total_games": 100},
+            db_path=cfg.registry_db,
+        )
+    pa_stale = sup.summarize_progress_self_awareness(cfg.registry_db)
+    assert pa_stale["exps_since_dev_deity"] == 15
+    assert pa_stale["dev_deity_stale"] is True
+
+    # Logging a Dev-Deity experiment resets the staleness counter cleanly
+    mem.record_experiment(
+        tag="arb1201_dev_deity_check",
+        win_rate_pct=4.0,
+        verdict="TESTED",
+        config={"difficulty": "deity", "total_games": 36},
+        db_path=cfg.registry_db,
+    )
+    pa_fresh = sup.summarize_progress_self_awareness(cfg.registry_db)
+    assert pa_fresh["exps_since_dev_deity"] == 0
+    assert pa_fresh["dev_deity_stale"] is False
+    assert pa_fresh["last_dev_deity_tag"] == "arb1201_dev_deity_check"
+
+    # 15 more non-Deity experiments re-triggers dev_deity_stale=True
+    for i in range(15):
+        mem.record_experiment(
+            tag=f"post_deity_emp_{i}",
+            win_rate_pct=19.0,
+            verdict="NO-PROMOTE",
+            config={"difficulty": "emperor", "total_games": 100},
+            db_path=cfg.registry_db,
+        )
+    pa_stale2 = sup.summarize_progress_self_awareness(cfg.registry_db)
+    assert pa_stale2["exps_since_dev_deity"] == 15
+    assert pa_stale2["dev_deity_stale"] is True
+    assert pa_stale2["last_dev_deity_tag"] == "arb1201_dev_deity_check"
+
+
+def test_lab_efficiency_telemetry_bundling_and_anti_hype_prompt_injection(tmp_path: Path) -> None:
+    cfg = _make_cfg(tmp_path)
+    assert cfg.runs_dir is not None
+
+    # 2 queued serial single-arm evals + 1 bundled multi-challenger eval + 1 completed eval
+    queue_rows = [
+        {
+            "id": "eval_arm_a",
+            "pred_id": "pred_a",
+            "status": "queued",
+            "cmd": "python3 scripts/fc_eval_fleet.py --checkpoint a.cvfc --champion base.cvfc --keep-warm-sec 240",
+        },
+        {
+            "id": "eval_arm_b",
+            "pred_id": "pred_b",
+            "status": "pending",
+            "cmd": "python3 scripts/fc_eval_fleet.py --checkpoint b.cvfc --champion base.cvfc",
+        },
+        {
+            "id": "eval_bundled_ok",
+            "pred_id": "pred_c",
+            "status": "queued",
+            "cmd": "python3 scripts/fc_eval_fleet.py --challengers a.cvfc,b.cvfc --champion base.cvfc",
+        },
+        {
+            "id": "eval_done",
+            "pred_id": "pred_d",
+            "status": "completed",
+            "cmd": "python3 scripts/fc_eval_fleet.py --checkpoint d.cvfc --champion base.cvfc",
+        },
+    ]
+    (cfg.runs_dir / "exp_queue.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in queue_rows) + "\n", encoding="utf-8"
+    )
+    (cfg.runs_dir / "research_predictions.jsonl").write_text(
+        "\n".join([
+            json.dumps({"event": "PREDICT", "pred_id": "p1", "tag": "t1"}),
+            json.dumps({"event": "RESOLVE", "pred_id": "p1", "tag": "t1", "succeeded": False, "actual_cost_usd": 10.0}),
+            json.dumps({"event": "PREDICT", "pred_id": "p2", "tag": "t2"}),
+            json.dumps({"event": "RESOLVE", "pred_id": "p2", "tag": "t2", "succeeded": False, "actual_cost_usd": 15.0}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    eval_dir = cfg.runs_dir / "eval_sample"
+    eval_dir.mkdir(parents=True)
+    (eval_dir / "eval_summary.json").write_text(json.dumps({"wall_s": 120.0}), encoding="utf-8")
+
+    le = sup.summarize_lab_efficiency_telemetry(cfg.runs_dir, {"effective_spend_usd": 40.0})
+    assert le["queued_serial_eval_count"] == 2
+    assert le["queued_serial_eval_ids"] == ["eval_arm_a", "eval_arm_b"]
+    assert le["redundant_baseline_bundle_recommended"] is True
+    assert le["estimated_bundle_savings_usd"] == 14.0
+    assert le["logged_prediction_cost_usd"] == 25.0
+    assert le["cost_drift_usd"] == 15.0
+    assert le["avg_eval_wall_s"] == 120.0
+    assert le["warm_vm_jobs_recent"] == 1
+
+    prompt = sup.build_director_prompt(
+        cfg,
+        reasons=["fleet_idle_no_active_wave"],
+        active_waves=[],
+        newly_finished=[],
+        new_bugs=[],
+        audit_surface=None,
+        budget_state={"remaining_budget_usd": 420.0, "effective_spend_usd": 40.0},
+        progress_awareness={"stagnation_alarm": False, "exps_since_dev_deity": 16, "dev_deity_stale": True},
+        lab_efficiency=le,
+    )
+    assert "!!! SELF-OPTIMIZING EFFICIENCY & BUNDLING MONITOR !!!" in prompt
+    assert "shared-baseline" in prompt
+    assert "DEV-DEITY CADENCE STALE" in prompt
+    assert "Emperor+Immortal" in prompt
+    assert "36-seed King Dev Panel" not in prompt
+    assert "Anti-Hype & Reserve-Lock Rule" in prompt
+    assert "$282" in prompt
+    assert "p < 0.05" in prompt
+    assert "n >= 100" in prompt
+
+
+def test_fc_eval_mcnemar_promotion_gate_and_enemy_capitals_captured(tmp_path: Path) -> None:
+    import fc_eval  # noqa: PLC0415
+
+    # 1. Verify post-game enemy_capitals_captured extraction from events.csv
+    ev_csv = tmp_path / "events.csv"
+    ev_csv.write_text(
+        "turn,type,a,b,detail\n"
+        "120,city_captured,0,2,city=Paris capital=1 orig_cap=1 orig_owner=2\n"
+        "135,city_captured,0,2,city=Washington capital=1 orig_cap=1 orig_owner=0 recapture=1\n"
+        "150,city_captured,0,2,city=Lyon capital=0 orig_owner=2\n"
+        "165,city_captured,1,3,city=Berlin capital=1 orig_cap=1 orig_owner=3\n",
+        encoding="utf-8",
+    )
+    parsed = fc_eval.parse_events_csv(ev_csv, seat=0)
+    assert parsed["cities_captured"] == 3
+    assert parsed["enemy_capitals_captured"] == 1
+
+    # 2. Verify evaluate_promotion_gate records mcnemar_p and rejects borderline p >= 0.05 (5-0 -> p=0.0625)
+    def _row(seed: int, won: bool) -> dict:
+        return {
+            "difficulty": "king",
+            "seed": seed,
+            "seat": 0,
+            "rc": 0,
+            "cp_leak": 0,
+            "missing_audit": False,
+            "neural_ownership_pct": 100,
+            "unhandled": 0,
+            "summary_valid": True,
+            "official_ended": True,
+            "official_win": won,
+            "non_time_win": won,
+            "bankrupt_turns": 10,
+            "map": "Pangaea",
+            "engine_hash": "eng",
+            "db_hash": "db",
+            "lua_hash": "lua",
+            "major_civs": {"0": "A", "1": "B"},
+            "major_leaders": {"0": "X", "1": "Y"},
+            "seat_civ": "A",
+            "seat_leader": "X",
+        }
+
+    champ = [_row(1000 + i, False) for i in range(36)]
+    chall_5_0 = [_row(1000 + i, i < 5) for i in range(36)]
+    gate_borderline = fc_eval.evaluate_promotion_gate(
+        chall_5_0, champ, target_difficulty="king", n_boot=500, rng_seed=42
+    )
+    assert gate_borderline["mcnemar_p"] == 0.0625
+    assert gate_borderline["checks"]["mcnemar_p"] == 0.0625
+    assert gate_borderline["checks"]["mcnemar_p_met"] is False
+    assert gate_borderline["verdict"] == "NO-PROMOTE"
+    assert any("MCNEMAR_P_NOT_SIGNIFICANT" in r for r in gate_borderline["reasons"])
+
+    # 6-0 discordant flips -> exact two-sided McNemar p = 0.03125 < 0.05 -> PROMOTE
+    chall_6_0 = [_row(1000 + i, i < 6) for i in range(36)]
+    gate_sig = fc_eval.evaluate_promotion_gate(
+        chall_6_0, champ, target_difficulty="king", n_boot=500, rng_seed=42
+    )
+    assert gate_sig["mcnemar_p"] == 0.03125
+    assert gate_sig["checks"]["mcnemar_p_met"] is True
+    assert gate_sig["verdict"] == "PROMOTE"
+
+
+
 
 

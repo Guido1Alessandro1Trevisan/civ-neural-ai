@@ -30,15 +30,25 @@ import threading
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
-import numpy as np
-import torch
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - zero-numpy fallback for pure fitness/CLI/env tests
+    np = None  # type: ignore[assignment]
+try:
+    import torch
+except ImportError:  # pragma: no cover - zero-torch fallback for pure fitness/CLI/env tests
+    torch = None  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 for p in (str(REPO_ROOT / "scripts"), str(REPO_ROOT / "src")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from civ_ai.civ5.models.pure_civformer import export_cvfc_binary, load_cvfc_binary  # noqa: E402
+try:
+    from civ_ai.civ5.models.pure_civformer import export_cvfc_binary, load_cvfc_binary  # noqa: E402
+except ImportError:  # pragma: no cover - zero-torch import fallback
+    export_cvfc_binary = None  # type: ignore[assignment]
+    load_cvfc_binary = None  # type: ignore[assignment]
 import fc_eval  # noqa: E402
 import fc_eval_fleet  # noqa: E402
 import fc_fleet_catalog  # noqa: E402
@@ -151,7 +161,14 @@ ES_TRUNK_LORA_NAMES: Tuple[str, ...] = (
 )
 
 ES_PARAM_SCOPES: Tuple[str, ...] = ("head", "bridge", "trunk_lora")
-ES_FITNESS_MODES: Tuple[str, ...] = ("v1", "v2_tempo", "v3_deity_tempo", "v4_deity_balanced", "v5_diverse_victory")
+ES_FITNESS_MODES: Tuple[str, ...] = (
+    "v1",
+    "v2_tempo",
+    "v3_deity_tempo",
+    "v4_deity_balanced",
+    "v5_diverse_victory",
+    "v6_domination",
+)
 
 
 def resolve_es_param_groups(
@@ -178,13 +195,24 @@ def resolve_es_param_groups(
     return full, lora
 
 
-def _extract_snapshot_sci(row: Mapping[str, Any], snap_key: str, fallback_key: str) -> float:
+def _extract_snapshot_metric(
+    row: Mapping[str, Any],
+    snap_key: str,
+    field: str,
+    fallback_key: Optional[str] = None,
+) -> float:
     snaps = row.get("snapshots")
     if isinstance(snaps, Mapping):
         snap = snaps.get(snap_key)
-        if isinstance(snap, Mapping) and snap.get("sci") is not None:
-            return float(snap.get("sci") or 0.0)
-    return float(row.get(fallback_key) or 0.0)
+        if isinstance(snap, Mapping) and snap.get(field) is not None:
+            return float(snap.get(field) or 0.0)
+    if fallback_key:
+        return float(row.get(fallback_key) or 0.0)
+    return 0.0
+
+
+def _extract_snapshot_sci(row: Mapping[str, Any], snap_key: str, fallback_key: str) -> float:
+    return _extract_snapshot_metric(row, snap_key, "sci", fallback_key)
 
 
 def compute_es_fitness(row: Mapping[str, Any], fitness_mode: str = "v1") -> float:
@@ -212,6 +240,14 @@ def compute_es_fitness(row: Mapping[str, Any], fitness_mode: str = "v1") -> floa
         non-Space victories (`DOM`/`DIPLO`/`CULT`) and `+0.80 * min(1.0, net_cities_cap / 2.0)`
         strictly gated on `not cap_lost and kd_shrunk >= 0.75`, preserving strict win
         dominance (`>= 13.6` vs `<= 10.8`).
+      - `v6_domination`: specialist Domination ES fitness preserving `v4` survival, K/D
+        (`kd_shrunk`, `nav_kd_norm`), and solvency/happiness/embark penalties (`pen`), while
+        replacing Space/NC/Plastics clocks with conquest progress (`enemy_capitals_captured` up
+        to 5 capitals + `net_cities_cap` gated on `not cap_lost and kd_shrunk >= 0.75`, zero
+        conquest reward when `cap_lost=True`) plus modest early military/tech tempo and a `+5.0`
+        Domination win bonus (`win_term = 15*win + 5*dom_win + 3*nt_win*max(0,(330-end_t)/100)`).
+        Strictly win-dominated: any kept-capital official win (`>= 15.8`) and even adversarial
+        `cap_lost=True` win (`>= 13.6`) strictly beat the supremum loss (`<= 10.681 < 11.0`).
     """
     win = 1.0 if row.get("official_win") else 0.0
     nt_win = 1.0 if row.get("non_time_win") else 0.0
@@ -227,6 +263,55 @@ def compute_es_fitness(row: Mapping[str, Any], fitness_mode: str = "v1") -> floa
     unh = float(row.get("unhappy_turns") or 0.0)
 
     mode = str(fitness_mode or "v1").strip().lower()
+    if mode == "v6_domination":
+        vtype = str(row.get("victory_type") or "").strip().upper()
+        dom_win = 1.0 if (win > 0.0 and vtype in ("DOM", "DOMINATION")) else 0.0
+        win_term = 15.0 * win + 5.0 * dom_win + 3.0 * nt_win * max(0.0, (330.0 - end_t) / 100.0)
+        alive_t = max(20.0, min(cap_t, 330.0) if cap_lost else min(end_t, 330.0))
+        bkr_rate = min(1.0, max(0.0, bkr) / alive_t)
+        unh_rate = min(1.0, max(0.0, unh) / alive_t)
+        emb_losses = float(row.get("units_lost_embarked") or 0.0)
+        kd_shrunk = max(0.0, kills) / (max(0.0, losses) + 4.0)
+        nav_k = max(0.0, float(row.get("units_killed_naval") or 0.0))
+        nav_l = max(0.0, float(row.get("units_lost_naval") or 0.0))
+        nav_kd_norm = (
+            min(1.0, (nav_k / (nav_l + 2.0)) / 1.50)
+            if (nav_k + nav_l) > 0.0
+            else min(1.0, kd_shrunk / 1.25)
+        )
+        t100_sci = _extract_snapshot_sci(row, "t100", "t100_sci")
+        t150_sci = _extract_snapshot_sci(row, "t150", "t150_sci")
+        t100_mil = _extract_snapshot_metric(row, "t100", "military_units", "t100_military_units")
+        t150_mil = _extract_snapshot_metric(row, "t150", "military_units", "t150_military_units")
+        # Modest early military/tech tempo + v4 K/D protection (max tempo = 1.90;
+        # zero Space/NC/Plastics clocks so ES invests in armies and conquest).
+        tempo = (
+            0.50 * min(1.0, kd_shrunk / 1.25)
+            + 0.30 * nav_kd_norm
+            + 0.25 * min(1.0, max(0.0, t100_sci) / 90.0)
+            + 0.25 * min(1.0, max(0.0, t150_sci) / 220.0)
+            + 0.20 * min(1.0, max(0.0, t100_mil) / 12.0)
+            + 0.20 * min(1.0, max(0.0, t150_mil) / 18.0)
+            + 0.20 * min(1.0, max(0.0, kills) / 30.0)
+        )
+        pen = 0.45 * bkr_rate + 0.55 * unh_rate + 0.40 * min(1.0, max(0.0, emb_losses) / 12.0)
+        if not cap_lost:
+            body = 2.2 * (1.0 + 0.45 * tempo) + tempo - pen
+            enemy_caps = max(0.0, float(row.get("enemy_capitals_captured") or 0.0))
+            cities_cap = max(0.0, float(row.get("cities_captured") or 0.0))
+            cities_lost = max(0.0, float(row.get("cities_lost") or 0.0))
+            net_cities_cap = max(0.0, cities_cap - cities_lost)
+            enemy_cap_bonus = 3.50 * min(1.0, enemy_caps / 5.0)
+            net_city_bonus = (
+                1.20 * min(1.0, net_cities_cap / 4.0)
+                if kd_shrunk >= 0.75
+                else 0.0
+            )
+            conquest_bonus = enemy_cap_bonus + net_city_bonus
+        else:
+            body = 1.1 * (min(max(0.0, cap_t), 330.0) / 330.0) + 0.60 * tempo - pen
+            conquest_bonus = 0.0
+        return float(win_term + body + conquest_bonus)
     if mode in ("v4_deity_balanced", "v5_diverse_victory"):
         win_term = 15.0 * win + 3.0 * nt_win * max(0.0, (330.0 - end_t) / 100.0)
         alive_t = max(20.0, min(cap_t, 330.0) if cap_lost else min(end_t, 330.0))
@@ -2315,6 +2400,56 @@ def _vm_vcpu_sort_key(vm: Mapping[str, Any]) -> int:
     return int(vcpus or 0)
 
 
+def resolve_es_rollout_env(
+    args: argparse.Namespace,
+    *,
+    base_env: Optional[Mapping[str, str]] = None,
+) -> Tuple[Dict[str, str], float, str, float]:
+    """Resolve and fail-closed validate ES rollout `(engine_env, eval_temp, plan_sub_mask, macro_eps)`.
+
+    Merges `--plan-sub-mask` (when non-empty) and `--macro-eps` (when non-zero) into the
+    forwarded engine env, validates bitmask syntax, and enforces
+    `fc_eval_fleet.validate_engine_env_contract(engine_env, temp=eval_temp)` before any VM boots.
+    """
+    raw_temp = getattr(args, "eval_temp", 0.0)
+    eval_temp = 0.0 if raw_temp is None else float(raw_temp)
+    if (not math.isfinite(eval_temp)) or eval_temp < 0.0:
+        raise ValueError(f"Invalid --eval-temp={raw_temp!r}: must be a finite float >= 0.0.")
+
+    plan_sub_mask = str(getattr(args, "plan_sub_mask", "") or "").strip()
+    raw_eps = getattr(args, "macro_eps", 0.0)
+    macro_eps = 0.0 if raw_eps is None else float(raw_eps)
+    if not math.isfinite(macro_eps):
+        raise ValueError(f"Invalid --macro-eps={raw_eps!r}: must be a finite float in [0.0, 0.25].")
+
+    engine_env = dict(
+        fc_eval_fleet.collect_forwarded_engine_env()
+        if base_env is None
+        else fc_eval_fleet.collect_forwarded_engine_env(base_env)
+    )
+    if plan_sub_mask:
+        engine_env["CIV5_FC_PLAN_SUB_MASK"] = plan_sub_mask
+    if macro_eps != 0.0:
+        engine_env["CIV5_FC_MACRO_EPS"] = f"{macro_eps:.6g}"
+
+    eff_mask = str(engine_env.get("CIV5_FC_PLAN_SUB_MASK", "") or "").strip()
+    if eff_mask:
+        try:
+            mask_val = int(eff_mask, 0)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid CIV5_FC_PLAN_SUB_MASK={eff_mask!r}: must be a uint32 integer or hex bitmask (e.g. 0x1400)."
+            ) from exc
+        if mask_val < 0 or mask_val > 0xFFFFFFFF:
+            raise ValueError(
+                f"Invalid CIV5_FC_PLAN_SUB_MASK={eff_mask!r}: bitmask must be in [0, 0xFFFFFFFF]."
+            )
+
+    fc_eval_fleet.validate_engine_env_contract(engine_env, temp=eval_temp)
+    eff_eps = float(engine_env["CIV5_FC_MACRO_EPS"]) if engine_env.get("CIV5_FC_MACRO_EPS") else 0.0
+    return engine_env, eval_temp, eff_mask, eff_eps
+
+
 def _run_pair_on_vm(
     vm: Dict[str, Any],
     *,
@@ -2346,7 +2481,7 @@ def _run_pair_on_vm(
     remote_out = f"{rr}/out_pair_{pair_idx:02d}{suffix}"
     remote_work_fallback = f"/tmp/fc_es_work_{pair_idx:02d}{suffix}"
     remote_work_shm = f"/dev/shm/fc_es_work_{pair_idx:02d}{suffix}_$$"
-    engine_env = fc_eval_fleet.collect_forwarded_engine_env()
+    engine_env, eval_temp, _eff_mask, _eff_eps = resolve_es_rollout_env(args)
     env_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in engine_env.items())
     py_entry = f"PYTHONPATH={rr}/src python3 {rr}/scripts/fc_eval.py"
     if env_prefix:
@@ -2370,7 +2505,7 @@ def _run_pair_on_vm(
             f"--n-seeds {n_seeds}",
             f"--turns {args.turns}",
             f"--timeout {game_timeout}",
-            "--temp 0.0",
+            f"--temp {float(eval_temp):.4f}",
             "--feat-schema 2",
             f"--workers {eff_workers}",
             '--work-dir "$FC_WORK_DIR"',
@@ -2403,7 +2538,7 @@ def _run_pair_on_vm(
                 f"--n-seeds {seg_n}",
                 f"--turns {args.turns}",
                 f"--timeout {seg_timeout}",
-                "--temp 0.0",
+                f"--temp {float(eval_temp):.4f}",
                 "--feat-schema 2",
                 f"--workers {eff_workers}",
                 '--work-dir "$FC_WORK_DIR"',
@@ -2442,7 +2577,7 @@ def _run_pair_on_vm(
                     f"--n-seeds {seg_n}",
                     f"--turns {args.turns}",
                     f"--timeout {seg_timeout}",
-                    "--temp 0.0",
+                    f"--temp {float(eval_temp):.4f}",
                     "--feat-schema 2",
                     f"--workers {seg_w}",
                     f'--work-dir "$FC_WORK_DIR/seg_{seg_i}"',
@@ -2507,6 +2642,7 @@ def _run_pair_on_vm(
 def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
     fc_eval_fleet.assert_no_stop_on_seat0_dead()
     validate_es_generation_seed_plan(args)
+    _rollout_env, eval_temp, eff_plan_sub_mask, eff_macro_eps = resolve_es_rollout_env(args)
     difficulty_mix = parse_difficulty_mix(getattr(args, "difficulty_mix", ""))
     if difficulty_mix:
         # Validate seeds_per_pair >= len(difficulty_mix) before claiming VMs or exporting checkpoints.
@@ -2636,6 +2772,12 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
         provenance["fitness_mode"] = fitness_mode
     if small_tensor_mult != 1.0:
         provenance["small_tensor_mult"] = small_tensor_mult
+    if eval_temp != 0.0:
+        provenance["eval_temp"] = round(float(eval_temp), 6)
+    if eff_plan_sub_mask:
+        provenance["plan_sub_mask"] = eff_plan_sub_mask
+    if eff_macro_eps != 0.0:
+        provenance["macro_eps"] = round(float(eff_macro_eps), 6)
     if guided_basis is not None and ges_dim > 0:
         provenance["ges"] = {
             "alpha": round(float(eff_ges_alpha), 6),
@@ -3040,6 +3182,9 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
         "lora_rank": lora_rank if lora_names else 0,
         "trunk_sigma_mult": trunk_sigma_mult if lora_names else 0.0,
         "fitness_mode": fitness_mode,
+        "eval_temp": round(float(eval_temp), 6),
+        "plan_sub_mask": eff_plan_sub_mask,
+        "macro_eps": round(float(eff_macro_eps), 6),
         "sigma": float(args.sigma),
         "step_scale": float(args.step_scale),
         "seed_start": int(args.seed_start),
@@ -3105,7 +3250,7 @@ def run_es_generation(args: argparse.Namespace) -> Dict[str, Any]:
     return summary
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Antithetic CRN-ES optimizer for PureCivFormer (.cvfc)")
     ap.add_argument("--base-checkpoint", required=True)
     ap.add_argument("--binary", required=True)
@@ -3123,6 +3268,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--turns", type=int, default=330)
     ap.add_argument("--game-timeout", type=int, default=0,
                     help="Per-game timeout sec forwarded to fc_eval.py (0 = auto: 1500 for immortal/deity, 900 else)")
+    ap.add_argument("--eval-temp", type=float, default=0.0,
+                    help="Sampling temperature for ES rollouts; must be >0 when --macro-eps > 0")
+    ap.add_argument("--plan-sub-mask", type=str, default="",
+                    help="Optional CIV5_FC_PLAN_SUB_MASK bitmask e.g. 0x1400 for SUB 12+10 war/mil exploration")
+    ap.add_argument("--macro-eps", type=float, default=0.0,
+                    help="Optional CIV5_FC_MACRO_EPS exploration rate (0..0.25) on masked subsystems")
     ap.add_argument("--difficulty", default="king", choices=ES_DIFFICULTIES,
                     help="Opponent difficulty for training openings (neural seat stays Prince)")
     ap.add_argument("--difficulty-mix", default="",
@@ -3160,14 +3311,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--small-tensor-mult", type=float, default=1.0,
                     help="Optional damping multiplier (<1.0, e.g. 0.35) + 0.01 RMS floor on 1D/small biases/norms/temps (default: 1.0 legacy)")
     ap.add_argument("--fitness-mode", default="v1", choices=ES_FITNESS_MODES,
-                    help="ES terminal fitness mode: v1 (default) or v2_tempo (multiplicative survival*tempo for high difficulties)")
+                    help="ES terminal fitness mode: v1 (default), v2_tempo, v3_deity_tempo, v4_deity_balanced, v5_diverse_victory, or v6_domination")
     ap.add_argument("--prev-gen-summary", action="append", default=[],
                     help="Optional prior es_gen_summary.json path(s) (repeatable or comma-separated) for built-in anti-plateau/early-stop trend evaluation")
     ap.add_argument("--rollbacks-in-row", type=int, default=0,
                     help="Prior consecutive rollback count forwarded to trend health decision")
     ap.add_argument("--damp-steps-in-row", type=int, default=0,
                     help="Prior consecutive damping count forwarded to trend health decision")
-    args = ap.parse_args(argv)
+    return ap
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_arg_parser().parse_args(argv)
     run_es_generation(args)
     return 0
 

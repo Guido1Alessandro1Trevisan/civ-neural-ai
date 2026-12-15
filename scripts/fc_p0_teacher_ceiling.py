@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -181,32 +182,124 @@ def build_macro_plan_arm_env(
     return env
 
 
-def compute_fow_horizon_score(row: Mapping[str, Any]) -> float:
-    """Strictly FoW-legal player-visible empire value at a 25T receding-horizon checkpoint.
+VALID_SCORE_MODES: Tuple[str, ...] = ("legacy", "stage_aware")
+
+
+def compute_fow_horizon_score(
+    row: Mapping[str, Any],
+    score_mode: str = "legacy",
+    cur_turn: Optional[int] = None,
+) -> float:
+    """Strictly FoW-legal player-visible empire value at a receding-horizon checkpoint.
 
     Uses ONLY Seat-0's own observable state (win/loss, capital/city integrity, own cities/pop/sci/prod,
-    own military strength/units, own combat kills/losses, own Apollo/SS, own bankruptcy/unhappiness).
-    Zero hidden rival state.
+    own military strength/units, own combat kills/losses, own Apollo/SS, own bankruptcy/unhappiness,
+    and FoW-visible own city HP). Zero hidden rival state.
+
+    `score_mode`:
+      - `"legacy"`: original linear receding-horizon score (default for full backward compatibility).
+      - `"stage_aware"`: log-compresses `net_kd` to prevent skirmish-farming reward hacking,
+        steeply upweights science/techs/Apollo/SS conversion once `turn >= 125`, and applies a
+        FoW-visible siege/homeland-threat penalty when `min_own_city_hp_frac < 0.85` or `cities_lost > 0`.
     """
+    mode = str(score_mode or "legacy").strip().lower()
+    if mode not in VALID_SCORE_MODES:
+        raise ValueError(f"Unsupported score_mode: {score_mode!r} (expected one of {VALID_SCORE_MODES})")
     if not row.get("ok") or int(row.get("cp_leak", 1)) != 0:
         return -1e9
+    if mode == "legacy":
+        score = 0.0
+        if row.get("official_win"):
+            score += 1000.0
+        if row.get("dead"):
+            score -= 500.0
+        if row.get("cap_lost"):
+            score -= 200.0
+        score -= 30.0 * float(row.get("cities_lost", 0) or 0)
+        score += 2.0 * float(row.get("term_cities", 0) or 0)
+        score += 0.35 * float(row.get("term_pop", 0) or 0)
+        score += 0.12 * float(row.get("term_sci", 0) or 0)
+        score += 0.08 * float(row.get("term_prod", 0) or 0)
+        score += 1.5 * float(row.get("net_kd", 0) or 0)
+        score += 0.6 * float(row.get("term_mil_units", 0) or 0)
+        score += 0.01 * float(row.get("term_mil_str", 0) or 0)
+        score += 15.0 * float(row.get("apollo", 0) or 0)
+        score += 12.0 * float(row.get("ss_parts_added", 0) or 0)
+        score -= 0.5 * float(row.get("bankrupt_turns", 0) or 0)
+        score -= 0.15 * float(row.get("unhappy_turns", 0) or 0)
+        return round(float(score), 4)
+
+    # stage_aware mode
+    if cur_turn is not None:
+        turn_val = int(cur_turn)
+    elif row.get("cur_turn") is not None:
+        turn_val = int(row.get("cur_turn") or 0)
+    else:
+        turn_val = int(row.get("end_turn", 0) or 0)
+    is_late = turn_val >= 125
+
     score = 0.0
     if row.get("official_win"):
         score += 1000.0
     if row.get("dead"):
         score -= 500.0
     if row.get("cap_lost"):
-        score -= 200.0
-    score -= 30.0 * float(row.get("cities_lost", 0) or 0)
+        score -= 220.0
+
+    cities_lost = float(row.get("cities_lost", 0) or 0)
+    score -= 45.0 * cities_lost
+
+    # FoW-visible siege / homeland-threat penalty from own visible city HP fraction
+    hp_raw = row.get("min_own_city_hp_frac")
+    if hp_raw is None:
+        hp_raw = row.get("min_own_city_hp")
+    if hp_raw is None:
+        hp_raw = row.get("cap_hp_frac")
+    if hp_raw is None:
+        hp_raw = row.get("cap_hp")
+    if hp_raw is not None:
+        hp_frac = max(0.0, min(1.0, float(hp_raw)))
+        if hp_frac < 0.85:
+            score -= 80.0 * (0.85 - hp_frac)
+            if hp_frac < 0.50:
+                score -= 25.0 * (0.50 - hp_frac)
+
+    net_kd = float(row.get("net_kd", 0) or 0)
+    kd_log = math.copysign(math.log1p(abs(net_kd)), net_kd)
+
+    term_sci = float(row.get("term_sci", 0) or 0)
+    term_prod = float(row.get("term_prod", 0) or 0)
+    term_techs_raw = row.get("term_techs")
+    if term_techs_raw is None and is_late:
+        term_techs_raw = row.get("t200_techs")
+    term_techs = float(term_techs_raw or 0)
+    apollo_raw = row.get("apollo_done")
+    if apollo_raw is None:
+        apollo_raw = row.get("apollo", 0)
+    apollo_done = float(apollo_raw or 0)
+    ss_parts = float(row.get("ss_parts_added", 0) or 0)
+
     score += 2.0 * float(row.get("term_cities", 0) or 0)
     score += 0.35 * float(row.get("term_pop", 0) or 0)
-    score += 0.12 * float(row.get("term_sci", 0) or 0)
-    score += 0.08 * float(row.get("term_prod", 0) or 0)
-    score += 1.5 * float(row.get("net_kd", 0) or 0)
-    score += 0.6 * float(row.get("term_mil_units", 0) or 0)
-    score += 0.01 * float(row.get("term_mil_str", 0) or 0)
-    score += 15.0 * float(row.get("apollo", 0) or 0)
-    score += 12.0 * float(row.get("ss_parts_added", 0) or 0)
+    if is_late:
+        score += 0.35 * term_sci
+        score += 0.10 * term_prod
+        score += 2.5 * term_techs
+        score += 60.0 * apollo_done
+        score += 50.0 * ss_parts
+        score += 2.0 * kd_log
+        score += 0.35 * float(row.get("term_mil_units", 0) or 0)
+        score += 0.005 * float(row.get("term_mil_str", 0) or 0)
+    else:
+        score += 0.15 * term_sci
+        score += 0.08 * term_prod
+        score += 0.8 * term_techs
+        score += 20.0 * apollo_done
+        score += 15.0 * ss_parts
+        score += 4.0 * kd_log
+        score += 0.6 * float(row.get("term_mil_units", 0) or 0)
+        score += 0.01 * float(row.get("term_mil_str", 0) or 0)
+
     score -= 0.5 * float(row.get("bankrupt_turns", 0) or 0)
     score -= 0.15 * float(row.get("unhappy_turns", 0) or 0)
     return round(float(score), 4)
@@ -367,6 +460,7 @@ def run_segment_rollout(
     reseed: bool = False,
     unit_order_keep_prob: float = 0.25,
     diff_id: int = 1,
+    score_mode: str = "legacy",
 ) -> Dict[str, Any]:
     t0 = time.monotonic()
     shm_root = Path("/dev/shm") if Path("/dev/shm").is_dir() else Path(tempfile.gettempdir())
@@ -437,6 +531,8 @@ def run_segment_rollout(
         term_prod = float(term_snap.get("prod", 0.0) or 0.0)
         term_mil_str = int(term_snap.get("mil", 0) or 0)
         term_mil_units = int(term_snap.get("units", 0) or 0)
+        term_techs = int(term_snap.get("techs", 0) or 0)
+        min_own_city_hp_frac: Optional[float] = None
         turn_snaps: Dict[int, Dict[str, Any]] = {}
         true_bkr_turns = 0
         true_bkr_t150 = 0
@@ -464,6 +560,14 @@ def run_segment_rollout(
                     term_prod = float(last_r.get("prod", last_r.get("production", term_prod)) or 0)
                     term_mil_str = int(float(last_r.get("mil", last_r.get("mil_might", term_mil_str)) or 0))
                     term_mil_units = int(float(last_r.get("units", term_mil_units) or 0))
+                    term_techs = int(float(last_r.get("techs", term_techs) or 0))
+                    for _hp_col in ("min_own_city_hp_frac", "min_own_city_hp", "min_city_hp_frac"):
+                        if _hp_col in last_r and last_r[_hp_col] not in ("", None):
+                            try:
+                                min_own_city_hp_frac = round(max(0.0, min(1.0, float(last_r[_hp_col]))), 4)
+                                break
+                            except ValueError:
+                                pass
 
         def _snap_val(t_key: int, *cols: str) -> Optional[float]:
             rr = turn_snaps.get(t_key)
@@ -546,6 +650,7 @@ def run_segment_rollout(
             "true_bankrupt_t150": int(true_bkr_t150),
             "unhappy_turns": unhap,
             "apollo": int(apollo),
+            "apollo_done": int(apollo),
             "ss_parts_added": int(ss_parts_added),
             "t50_gold": _snap_val(50, "gold"),
             "t100_gold": _snap_val(100, "gold"),
@@ -567,10 +672,11 @@ def run_segment_rollout(
             "term_prod": round(term_prod, 2),
             "term_mil_str": term_mil_str,
             "term_mil_units": term_mil_units,
+            "term_techs": int(term_techs),
+            "min_own_city_hp_frac": min_own_city_hp_frac,
             "save_exists": bool(save_out is not None and save_out.is_file()),
             "wall_s": round(time.monotonic() - t0, 2),
         }
-        row["fow_score"] = compute_fow_horizon_score(row)
         if record_fct1 and row["ok"] and fct1.is_file() and fct1.stat().st_size > 0:
             raw_recs = worker_mod.parse_fct1_with_returns(
                 fct1,
@@ -581,6 +687,23 @@ def run_segment_rollout(
                 rng=np.random.default_rng((int(seed) * 97 + int(ep_id_base)) & 0x7FFFFFFF),
                 siege_keep_all=False,
             )
+            if min_own_city_hp_frac is None and raw_recs:
+                last_rec = raw_recs[-1]
+                wf = last_rec.get("world_feat")
+                wt = last_rec.get("world_type")
+                wm = last_rec.get("world_mask")
+                if wf is not None and wt is not None and wm is not None:
+                    wf_arr = np.asarray(wf, dtype=np.float32)
+                    wt_arr = np.asarray(wt)
+                    wm_arr = np.asarray(wm, dtype=bool)
+                    if wf_arr.ndim == 2 and wf_arr.shape[1] > 7:
+                        own_c = wm_arr & (wt_arr == 3)
+                        if bool(np.any(own_c)):
+                            hps = wf_arr[own_c, 7]
+                            finite_hps = hps[np.isfinite(hps)]
+                            if finite_hps.size > 0:
+                                min_own_city_hp_frac = round(float(np.clip(np.min(finite_hps), 0.0, 1.0)), 4)
+                                row["min_own_city_hp_frac"] = min_own_city_hp_frac
             ep_id = int(seed) * 100 + int(ep_id_base)
             for idx_r, rec in enumerate(raw_recs):
                 rec["turn_reward"] = 0.0
@@ -597,6 +720,7 @@ def run_segment_rollout(
                 rec["decision_id"] = int(ep_id * 1_000_000 + idx_r)
             row["_recs"] = raw_recs
             row["n_recs"] = len(raw_recs)
+        row["fow_score"] = compute_fow_horizon_score(row, score_mode=score_mode)
         return row
     finally:
         shutil.rmtree(gdir, ignore_errors=True)
@@ -838,10 +962,16 @@ def run_receding_horizon_game(
     opp_handicap: str = "HANDICAP_KING",
     use_v26_env: bool = False,
     reseed_verify: bool = False,
+    reseed_gate_commits: bool = False,
+    late_horizon: int = 0,
+    score_mode: str = "legacy",
     record_ei_reseed: bool = False,
     unit_order_keep_prob: float = 1.0,
     portfolio_specs: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
+    score_mode = str(score_mode or "legacy").strip().lower()
+    if score_mode not in VALID_SCORE_MODES:
+        raise ValueError(f"Unsupported score_mode: {score_mode!r} (expected one of {VALID_SCORE_MODES})")
     t0 = time.monotonic()
     diff_id = _handicap_to_diff_id(opp_handicap)
     v26_env: Dict[str, str] = {}
@@ -881,6 +1011,7 @@ def run_receding_horizon_game(
     reseed_checked = 0
     reseed_retained = 0
     reseed_margin_sum = 0.0
+    reseed_gated_fallbacks = 0
     slot_pick_counts: Dict[str, int] = {}
     ei_buckets: Dict[str, List[Dict[str, Any]]] = {k: [] for k in DEFAULT_EI_RESEED_BUCKETS}
     n_cands = len(portfolio_specs) if portfolio_specs else len(temps)
@@ -889,7 +1020,8 @@ def run_receding_horizon_game(
     try:
         seg_idx = 0
         while cur_turn < max_turns:
-            step = min(horizon, max_turns - cur_turn)
+            seg_horizon = int(late_horizon) if (int(late_horizon) > 0 and cur_turn >= 125) else int(horizon)
+            step = min(seg_horizon, max_turns - cur_turn)
             target_turn = cur_turn + step
             seg_dir = sdir / f"seg_{seg_idx:02d}"
             seg_dir.mkdir(parents=True, exist_ok=True)
@@ -944,6 +1076,7 @@ def run_receding_horizon_game(
                     ep_id_base=seg_idx * 10 + ci,
                     unit_order_keep_prob=float(unit_order_keep_prob),
                     diff_id=diff_id,
+                    score_mode=score_mode,
                 )
                 return ci, res, so
 
@@ -961,7 +1094,94 @@ def run_receding_horizon_game(
                     "end_turn": cur_turn, "cp_leak": 1, "wall_s": round(time.monotonic() - t0, 2),
                 }
             # Prefer highest FoW score; break ties toward greedy candidate 0
-            best_ci, best_r, best_save = max(valid, key=lambda c: (float(c[1]["fow_score"]), -int(c[0] != 0)))
+            raw_best_ci, raw_best_r, raw_best_save = max(valid, key=lambda c: (float(c[1]["fow_score"]), -int(c[0] != 0)))
+
+            seg_reseed_margin: Optional[float] = None
+            if (
+                reseed_verify
+                and raw_best_ci != 0
+                and raw_best_save.is_file()
+                and cand_results[0][2].is_file()
+                and not raw_best_r.get("game_over")
+                and target_turn < max_turns
+            ):
+                rs_seed = int(seed) + 50000 + seg_idx * 131
+                rs_horizon = int(late_horizon) if (int(late_horizon) > 0 and target_turn >= 125) else int(horizon)
+                rs_step = min(rs_horizon, max_turns - target_turn)
+                rs_env = h10.build_arm_env(
+                    "w7_greedy",
+                    engine_profile=ei.DEFAULT_ENGINE_PROFILE,
+                    db_path=db_path,
+                    lua_path=lua_root,
+                    checkpoint=anchor_ckpt,
+                    audit_path="/dev/null",
+                    seed=rs_seed,
+                    temp=0.0,
+                    rep=0,
+                    opp_handicap=opp_handicap,
+                )
+                if v26_env:
+                    rs_env.update(v26_env)
+                rs_best = run_segment_rollout(
+                    env=rs_env,
+                    seed=rs_seed,
+                    map_name=map_name,
+                    binary=binary,
+                    db_path=db_path,
+                    lua_flags=lua_flags,
+                    turns=rs_step,
+                    load_save=raw_best_save,
+                    save_turn=-1,
+                    save_out=None,
+                    reseed=True,
+                    timeout_sec=180.0,
+                    score_mode=score_mode,
+                )
+                rs_greedy = run_segment_rollout(
+                    env=rs_env,
+                    seed=rs_seed,
+                    map_name=map_name,
+                    binary=binary,
+                    db_path=db_path,
+                    lua_flags=lua_flags,
+                    turns=rs_step,
+                    load_save=cand_results[0][2],
+                    save_turn=-1,
+                    save_out=None,
+                    reseed=True,
+                    timeout_sec=180.0,
+                    score_mode=score_mode,
+                )
+                if (
+                    rs_best.get("ok")
+                    and rs_greedy.get("ok")
+                    and int(rs_best.get("cp_leak", 1)) == 0
+                    and int(rs_greedy.get("cp_leak", 1)) == 0
+                ):
+                    reseed_checked += 1
+                    seg_reseed_margin = round(
+                        float(rs_best["fow_score"]) - float(rs_greedy["fow_score"]), 3
+                    )
+                    reseed_margin_sum += seg_reseed_margin
+                    if float(rs_best["fow_score"]) > float(rs_greedy["fow_score"]):
+                        reseed_retained += 1
+
+            reseed_gated_fallback = False
+            if (
+                reseed_gate_commits
+                and reseed_verify
+                and raw_best_ci != 0
+                and not raw_best_r.get("official_win")
+                and not (seg_reseed_margin is not None and seg_reseed_margin > 0.0)
+                and cand_results[0][1].get("ok")
+                and int(cand_results[0][1].get("cp_leak", 1)) == 0
+            ):
+                best_ci, best_r, best_save = cand_results[0]
+                reseed_gated_fallback = True
+                reseed_gated_fallbacks += 1
+            else:
+                best_ci, best_r, best_save = raw_best_ci, raw_best_r, raw_best_save
+
             if best_ci != 0:
                 non_greedy_picks += 1
             cp_leak_sum += int(best_r.get("cp_leak", 0))
@@ -993,83 +1213,19 @@ def run_receding_horizon_game(
             if best_r.get("t200_techs") is not None and t200_techs is None:
                 t200_techs = best_r["t200_techs"]
 
-            seg_reseed_margin: Optional[float] = None
-            if (
-                reseed_verify
-                and best_ci != 0
-                and best_save.is_file()
-                and cand_results[0][2].is_file()
-                and not best_r.get("game_over")
-                and target_turn < max_turns
-            ):
-                rs_seed = int(seed) + 50000 + seg_idx * 131
-                rs_step = min(horizon, max_turns - target_turn)
-                rs_env = h10.build_arm_env(
-                    "w7_greedy",
-                    engine_profile=ei.DEFAULT_ENGINE_PROFILE,
-                    db_path=db_path,
-                    lua_path=lua_root,
-                    checkpoint=anchor_ckpt,
-                    audit_path="/dev/null",
-                    seed=rs_seed,
-                    temp=0.0,
-                    rep=0,
-                    opp_handicap=opp_handicap,
-                )
-                if v26_env:
-                    rs_env.update(v26_env)
-                rs_best = run_segment_rollout(
-                    env=rs_env,
-                    seed=rs_seed,
-                    map_name=map_name,
-                    binary=binary,
-                    db_path=db_path,
-                    lua_flags=lua_flags,
-                    turns=rs_step,
-                    load_save=best_save,
-                    save_turn=-1,
-                    save_out=None,
-                    reseed=True,
-                    timeout_sec=180.0,
-                )
-                rs_greedy = run_segment_rollout(
-                    env=rs_env,
-                    seed=rs_seed,
-                    map_name=map_name,
-                    binary=binary,
-                    db_path=db_path,
-                    lua_flags=lua_flags,
-                    turns=rs_step,
-                    load_save=cand_results[0][2],
-                    save_turn=-1,
-                    save_out=None,
-                    reseed=True,
-                    timeout_sec=180.0,
-                )
-                if (
-                    rs_best.get("ok")
-                    and rs_greedy.get("ok")
-                    and int(rs_best.get("cp_leak", 1)) == 0
-                    and int(rs_greedy.get("cp_leak", 1)) == 0
-                ):
-                    reseed_checked += 1
-                    seg_reseed_margin = round(
-                        float(rs_best["fow_score"]) - float(rs_greedy["fow_score"]), 3
-                    )
-                    reseed_margin_sum += seg_reseed_margin
-                    if float(rs_best["fow_score"]) > float(rs_greedy["fow_score"]):
-                        reseed_retained += 1
-
             best_slot_name = str(portfolio_specs[best_ci]["name"]) if portfolio_specs else f"t{float(temps[best_ci]):.2f}"
             slot_pick_counts[best_slot_name] = slot_pick_counts.get(best_slot_name, 0) + 1
             seg_trace.append({
                 "seg": seg_idx,
                 "t_end": int(best_r.get("end_turn", target_turn)),
+                "step_horizon": int(step),
                 "best_ci": best_ci,
+                "raw_best_ci": raw_best_ci,
                 "best_slot": best_slot_name,
                 "best_score": float(best_r["fow_score"]),
                 "greedy_score": float(cand_results[0][1]["fow_score"]),
                 "reseed_margin": seg_reseed_margin,
+                "reseed_gated_fallback": bool(reseed_gated_fallback),
                 "term_sci": best_r.get("term_sci"),
                 "term_cities": best_r.get("term_cities"),
             })
@@ -1167,6 +1323,11 @@ def run_receding_horizon_game(
             "reseed_checked": int(reseed_checked),
             "reseed_retained": int(reseed_retained),
             "reseed_margin_sum": round(float(reseed_margin_sum), 3),
+            "reseed_gate_commits": bool(reseed_gate_commits),
+            "reseed_gated_fallbacks": int(reseed_gated_fallbacks),
+            "score_mode": str(score_mode),
+            "horizon": int(horizon),
+            "late_horizon": int(late_horizon),
             "slot_pick_counts": dict(slot_pick_counts),
             "seg_trace": seg_trace,
             "wall_s": round(time.monotonic() - t0, 2),
@@ -1349,12 +1510,15 @@ def run_worker(args: argparse.Namespace) -> None:
         opp_handicap_raw = str(getattr(args, "opp_handicap", "HANDICAP_KING") or "HANDICAP_KING")
         use_v26_env = bool(getattr(args, "use_v26_env", False))
         reseed_verify = bool(getattr(args, "reseed_verify", False))
+        reseed_gate_commits = bool(getattr(args, "reseed_gate_commits", False))
+        late_horizon = int(getattr(args, "late_horizon", 0) or 0)
+        score_mode = str(getattr(args, "score_mode", "legacy") or "legacy").strip().lower()
         record_ei_reseed = bool(getattr(args, "record_ei_reseed", False))
         unit_keep_prob = float(getattr(args, "unit_keep_prob", 1.0))
         portfolio_cfg_raw = str(getattr(args, "portfolio_config", "") or "").strip()
         port_specs = load_portfolio_specs(Path(portfolio_cfg_raw)) if portfolio_cfg_raw else None
         include_single_k6 = bool(getattr(args, "include_single_k6_baseline", False))
-        if record_ei_reseed and not reseed_verify:
+        if (record_ei_reseed or reseed_gate_commits) and not reseed_verify:
             reseed_verify = True
         h_specs = parse_handicap_specs(opp_handicap_raw, int(args.seeds_per_map), seed_base)
         protected = set(range(900001, 900037)) | set(range(970001, 970073))
@@ -1380,7 +1544,9 @@ def run_worker(args: argparse.Namespace) -> None:
         print(
             f"[p0-ceiling shard {si}/{n_sh}] receding-search jobs={len(my_jobs_s)} "
             f"(base={seed_base}, handicap={opp_handicap_raw}, v26={use_v26_env}, "
-            f"reseed_verify={reseed_verify}, record_ei_reseed={record_ei_reseed}, "
+            f"reseed_verify={reseed_verify}, reseed_gate_commits={reseed_gate_commits}, "
+            f"horizon={int(args.horizon)}, late_horizon={late_horizon}, score_mode={score_mode}, "
+            f"record_ei_reseed={record_ei_reseed}, "
             f"portfolio_slots={len(port_specs) if port_specs else 0}, single_k6={include_single_k6})",
             flush=True,
         )
@@ -1405,6 +1571,9 @@ def run_worker(args: argparse.Namespace) -> None:
                 opp_handicap=h_name,
                 use_v26_env=use_v26_env,
                 reseed_verify=reseed_verify and is_multi,
+                reseed_gate_commits=reseed_gate_commits and is_multi,
+                late_horizon=late_horizon,
+                score_mode=score_mode,
                 record_ei_reseed=rec_ei,
                 unit_order_keep_prob=unit_keep_prob,
                 portfolio_specs=p_specs,
@@ -1518,15 +1687,26 @@ def summarize_p0(out_dir: Path, *, baseline_h10_dir: Optional[Path] = None) -> D
         chk = sum(int(r.get("reseed_checked", 0) or 0) for r in rs if r.get("ok"))
         ret = sum(int(r.get("reseed_retained", 0) or 0) for r in rs if r.get("ok"))
         msum = sum(float(r.get("reseed_margin_sum", 0.0) or 0.0) for r in rs if r.get("ok"))
-        if chk > 0:
+        fb = sum(int(r.get("reseed_gated_fallbacks", 0) or 0) for r in rs if r.get("ok"))
+        if chk > 0 or fb > 0:
             reseed_summary[a] = {
                 "reseed_checked": chk,
                 "reseed_retained": ret,
-                "reseed_retention_frac": round(ret / float(chk), 4),
-                "reseed_mean_margin": round(msum / float(chk), 3),
+                "reseed_retention_frac": round(ret / float(chk), 4) if chk > 0 else 0.0,
+                "reseed_mean_margin": round(msum / float(chk), 3) if chk > 0 else 0.0,
+                "reseed_gated_fallbacks": fb,
             }
     if reseed_summary:
         summary["reseed_verification"] = reseed_summary
+    score_modes_seen = sorted({str(r.get("score_mode")) for r in rows if r.get("score_mode")})
+    late_horizons_seen = sorted({int(r.get("late_horizon", 0) or 0) for r in rows if "late_horizon" in r})
+    gate_flags_seen = sorted({bool(r.get("reseed_gate_commits", False)) for r in rows if "reseed_gate_commits" in r})
+    if score_modes_seen or late_horizons_seen or gate_flags_seen:
+        summary["search_provenance"] = {
+            "score_modes": score_modes_seen,
+            "late_horizons": late_horizons_seen,
+            "reseed_gate_commits": gate_flags_seen,
+        }
     diffs = sorted({str(r.get("difficulty") or "") for r in rows if r.get("difficulty")})
     if len(diffs) > 1:
         by_diff: Dict[str, Any] = {}
@@ -1657,12 +1837,15 @@ def launch_fleet(args: argparse.Namespace) -> int:
                     f"--out-dir {rr}/out --binary {info['binary']} "
                     f"--checkpoint {rr}/weights/{ckpt.name} "
                     f"--db-path {fleet.DEFAULT_DB} --lua-root {fleet.DEFAULT_LUA} "
-                    f"--seeds-per-map {int(args.seeds_per_map)} --ctrl-seeds-per-map {int(args.ctrl_seeds_per_map)} --horizon {int(args.horizon)} "
+                    f"--seeds-per-map {int(args.seeds_per_map)} --ctrl-seeds-per-map {int(args.ctrl_seeds_per_map)} "
+                    f"--horizon {int(args.horizon)} --late-horizon {int(getattr(args, 'late_horizon', 0) or 0)} "
+                    f"--score-mode {str(getattr(args, 'score_mode', 'legacy') or 'legacy')} "
                     f"--seed-base {int(args.seed_base)} --record-train-base {int(args.record_train_base)} --record-train-per-map {int(args.record_train_per_map)} "
                     f"--plan-strength {float(args.plan_strength):.2f} "
                     f"--opp-handicap {str(getattr(args, 'opp_handicap', 'HANDICAP_KING'))} "
                     f"{'--use-v26-env ' if getattr(args, 'use_v26_env', False) else ''}"
                     f"{'--reseed-verify ' if getattr(args, 'reseed_verify', False) else ''}"
+                    f"{'--reseed-gate-commits ' if getattr(args, 'reseed_gate_commits', False) else ''}"
                     f"{'--record-ei-reseed ' if getattr(args, 'record_ei_reseed', False) else ''}"
                     f"{port_flag}"
                     f"--unit-keep-prob {float(getattr(args, 'unit_keep_prob', 1.0)):.3f} "
@@ -1709,6 +1892,10 @@ def launch_fleet(args: argparse.Namespace) -> int:
             summary = summarize_p0(out_dir)
             summary["exp"] = args.exp
             summary["seed_base"] = int(args.seed_base)
+            summary["score_mode"] = str(getattr(args, "score_mode", "legacy") or "legacy")
+            summary["horizon"] = int(args.horizon)
+            summary["late_horizon"] = int(getattr(args, "late_horizon", 0) or 0)
+            summary["reseed_gate_commits"] = bool(getattr(args, "reseed_gate_commits", False))
             if merged_train:
                 summary["merged_train_rows"] = merged_train
             summary["shards"] = sh_res
@@ -1725,7 +1912,7 @@ def launch_fleet(args: argparse.Namespace) -> int:
             (out_dir / "teardown.json").write_text(json.dumps(td, indent=2))
 
 
-def main() -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="P0.3 Full-Game Teacher Ceiling Diagnostics")
     ap.add_argument("--mode", choices=["worker", "launch", "summarize"], default="launch")
     ap.add_argument("--exp", choices=["hybrid-subs", "receding-search", "macro-plans", "def-solv", "macro-plan-search"], required=True)
@@ -1742,6 +1929,10 @@ def main() -> int:
     ap.add_argument("--ctrl-seeds-per-map", type=int, default=1,
                     help="Seeds per map for the segmented K=1 greedy control (set equal to --seeds-per-map for a fully paired control).")
     ap.add_argument("--horizon", type=int, default=25)
+    ap.add_argument("--late-horizon", type=int, default=0,
+                    help="Optional longer receding horizon (e.g. 40 turns) once cur_turn >= 125; 0 uses --horizon throughout")
+    ap.add_argument("--score-mode", choices=list(VALID_SCORE_MODES), default="legacy",
+                    help="FoW receding-horizon scoring mode (legacy or stage_aware)")
     ap.add_argument("--vms", type=int, default=12)
     ap.add_argument("--workers", type=int, default=48)
     ap.add_argument("--shard-idx", type=int, default=0)
@@ -1751,11 +1942,18 @@ def main() -> int:
     ap.add_argument("--opp-handicap", default="HANDICAP_KING", help="Opponent handicap (e.g. HANDICAP_EMPEROR or HANDICAP_EMPEROR:16,HANDICAP_IMMORTAL:8)")
     ap.add_argument("--use-v26-env", action="store_true", help="Enforce canonical v26 pure-neural engine env (Bug #312 guard)")
     ap.add_argument("--reseed-verify", action="store_true", help="Verify non-greedy receding segments under independent --reseed RNG")
+    ap.add_argument("--reseed-gate-commits", action="store_true",
+                    help="Only commit non-greedy receding picks when reseed_margin > 0; otherwise fall back to slot-0 anchor (mandatory for Iter-2+ runs)")
     ap.add_argument("--record-ei-reseed", action="store_true", help="Record 31-key .npz shards for reseed-verified positive, same-save rejected greedy, and k1 control")
     ap.add_argument("--unit-keep-prob", type=float, default=1.0, help="Unit-order retention probability when --record-ei-reseed is active (default 1.0)")
     ap.add_argument("--portfolio-config", default="", help="Optional JSON list of multi-policy portfolio candidate slots for receding-search")
     ap.add_argument("--include-single-k6-baseline", action="store_true", help="Also run matched single-policy receding_fow_k6 alongside receding_portfolio_k6")
-    args = ap.parse_args()
+    return ap
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
 
     if args.mode == "worker":
         run_worker(args)

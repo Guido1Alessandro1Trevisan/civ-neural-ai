@@ -84,6 +84,10 @@ REQUIRED_EXIT_KEYS: Tuple[str, ...] = (
     "diff_id",
 )
 
+OPTIONAL_EXIT_KEYS: Tuple[str, ...] = (
+    "official_outcome",
+)
+
 
 def stratified_opening_split(
     source_seeds: np.ndarray,
@@ -138,6 +142,9 @@ def load_exit_npz(path: Path) -> Dict[str, np.ndarray]:
         out: Dict[str, np.ndarray] = {}
         for k in REQUIRED_EXIT_KEYS:
             out[k] = np.asarray(z[k][idx])
+        for k in OPTIONAL_EXIT_KEYS:
+            if k in z.files:
+                out[k] = np.asarray(z[k][idx])
         return out
 
 
@@ -149,7 +156,7 @@ def concat_batches(parts: Sequence[Mapping[str, np.ndarray]]) -> Dict[str, np.nd
     non_empty = [p for p in parts if p and len(p["sub_id"]) > 0]
     if not non_empty:
         return {}
-    keys = list(non_empty[0].keys())
+    keys = [k for k in non_empty[0].keys() if all(k in p for p in non_empty)]
     return {k: np.concatenate([p[k] for p in non_empty], axis=0) for k in keys}
 
 
@@ -162,25 +169,43 @@ def compute_group_balanced_contrastive_weights(
     score_scale: float = 25.0,
     min_mag: float = 0.25,
     max_mag: float = 2.0,
+    official_outcome: Optional[np.ndarray] = None,
+    outcome_gate: bool = False,
+    loss_weight_scale: float = 0.25,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Compute exact group-balanced zero-mean signed weights for matched `(pos, neg)` `cf_group_id` pairs.
 
     For each `cf_group_id` containing both `pos` and `neg` rows:
       - Group magnitude `m_g = clip(log1p(abs_score_g) / log1p(score_scale), min_mag, max_mag)`
+      - If `outcome_gate=True` and `official_outcome` is provided, groups from losing games
+        (`official_outcome <= 0`) have their magnitude scaled by `loss_weight_scale` while
+        preserving exact per-group zero-mean balance (`sum_{i in g} w_i == 0.0`).
       - Every `pos` row gets `+m_g / n_pos_g * n_avg`, every `neg` row gets `-m_g / n_neg_g * n_avg`
         so `sum_{i in g} w_i == 0.0` EXACTLY (zero unconditional positive drift!).
       - If `shuffle_seed is not None`, independently flips each group's sign with probability 0.5
         (exact causal null check).
     """
+    if float(loss_weight_scale) < 0.0:
+        raise ValueError(f"loss_weight_scale must be >= 0.0, got {loss_weight_scale}")
     gids = np.asarray(cf_group_ids, dtype=np.int64)
     scores = np.asarray(cf_scores, dtype=np.float64)
     pos_mask = np.asarray(is_pos, dtype=bool)
+    outcomes: Optional[np.ndarray] = None
+    if official_outcome is not None:
+        outcomes = np.asarray(official_outcome, dtype=np.int64)
+        if len(outcomes) != len(gids):
+            raise ValueError(
+                f"official_outcome length ({len(outcomes)}) must match cf_group_ids ({len(gids)})"
+            )
     weights = np.zeros(len(gids), dtype=np.float32)
 
     uniq_g = np.unique(gids)
     rng = np.random.default_rng(int(shuffle_seed)) if shuffle_seed is not None else None
     n_paired_groups = 0
     n_flipped = 0
+    n_win_groups = 0
+    n_loss_gated_groups = 0
+    gate_active = bool(outcome_gate and outcomes is not None)
     for g in uniq_g.tolist():
         g_idx = np.flatnonzero(gids == g)
         p_idx = g_idx[pos_mask[g_idx]]
@@ -190,6 +215,13 @@ def compute_group_balanced_contrastive_weights(
         n_paired_groups += 1
         abs_s = float(np.median(np.abs(scores[p_idx])))
         mag = float(np.clip(math.log1p(max(0.0, abs_s)) / math.log1p(float(score_scale)), min_mag, max_mag))
+        if gate_active and outcomes is not None:
+            g_outcome = int(np.max(outcomes[p_idx]))
+            if g_outcome <= 0:
+                mag *= float(loss_weight_scale)
+                n_loss_gated_groups += 1
+            else:
+                n_win_groups += 1
         sign = 1.0
         if rng is not None and bool(rng.integers(0, 2) == 1):
             sign = -1.0
@@ -209,6 +241,10 @@ def compute_group_balanced_contrastive_weights(
         "n_groups_total": int(len(uniq_g)),
         "n_paired_groups": int(n_paired_groups),
         "n_flipped_groups": int(n_flipped),
+        "outcome_gate": gate_active,
+        "loss_weight_scale": float(loss_weight_scale),
+        "n_win_groups": int(n_win_groups),
+        "n_loss_gated_groups": int(n_loss_gated_groups),
         "weight_sum": float(np.sum(weights, dtype=np.float64)),
         "weight_mean_abs": float(np.mean(np.abs(weights[nz]))) if np.any(nz) else 0.0,
     }
@@ -379,6 +415,8 @@ def train_reseed_exit(
     anchor_kl_coef: float = 3.0,
     clip_eps: float = 0.25,
     sub_weight_power: float = 0.5,
+    outcome_gate: bool = False,
+    loss_weight_scale: float = 0.25,
     seed: int = 42,
     device_str: str = "auto",
 ) -> Dict[str, Any]:
@@ -439,6 +477,9 @@ def train_reseed_exit(
             tr_main["cf_score"],
             is_pos,
             shuffle_seed=(int(shuffle_seed) if mode == "contrastive_shuffled" else None),
+            official_outcome=tr_main.get("official_outcome"),
+            outcome_gate=bool(outcome_gate),
+            loss_weight_scale=float(loss_weight_scale),
         )
         keep_nz = np.flatnonzero(np.abs(adv_w) > 0.0)
         tr_main = slice_batch(tr_main, keep_nz)
@@ -450,8 +491,16 @@ def train_reseed_exit(
             0.25,
             2.0,
         )
+        if outcome_gate and "official_outcome" in tr_main:
+            oo = np.asarray(tr_main["official_outcome"], dtype=np.int64)
+            raw_mag = np.where(oo <= 0, raw_mag * float(loss_weight_scale), raw_mag)
         adv_w = (raw_mag / max(1e-8, float(np.mean(raw_mag)))).astype(np.float32)
-        weight_stats = {"n_rows": int(len(adv_w)), "weight_mean": float(np.mean(adv_w))}
+        weight_stats = {
+            "n_rows": int(len(adv_w)),
+            "weight_mean": float(np.mean(adv_w)),
+            "outcome_gate": bool(outcome_gate and "official_outcome" in tr_main),
+            "loss_weight_scale": float(loss_weight_scale),
+        }
     else:  # ctrl_k1
         # Match row scale of pos_sft_real via stratified/uniform cap if k1 is larger
         rng_k1 = np.random.default_rng(int(seed) + 17)
@@ -601,6 +650,8 @@ def train_reseed_exit(
             "anchor_kl_coef": float(anchor_kl_coef),
             "clip_eps": float(clip_eps),
             "sub_weight_power": float(sub_weight_power),
+            "outcome_gate": bool(outcome_gate),
+            "loss_weight_scale": float(loss_weight_scale),
             "seed": int(seed),
             "shuffle_seed": int(shuffle_seed),
             "split_seed": int(split_seed),
@@ -619,7 +670,7 @@ def train_reseed_exit(
     return report
 
 
-def main(argv: Optional[Sequence[str]] = None) -> int:
+def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description="Reseed-Verified Contrastive & KL-Anchored ExIt Distillation")
     ap.add_argument("--init-checkpoint", type=Path, required=True)
     ap.add_argument("--pos-npz", type=Path, required=True)
@@ -645,8 +696,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--anchor-kl-coef", type=float, default=3.0)
     ap.add_argument("--clip-eps", type=float, default=0.25)
     ap.add_argument("--sub-weight-power", type=float, default=0.5)
+    ap.add_argument(
+        "--outcome-gate",
+        action="store_true",
+        help="Downweight contrastive groups from losing games (official_outcome <= 0) by --loss-weight-scale while preserving per-group zero-sum",
+    )
+    ap.add_argument(
+        "--loss-weight-scale",
+        type=float,
+        default=0.25,
+        help="Magnitude scale applied to losing-game groups (official_outcome <= 0) when --outcome-gate is active (default 0.25)",
+    )
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
+    return ap
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    ap = build_arg_parser()
     args = ap.parse_args(argv)
 
     rep = train_reseed_exit(
@@ -670,6 +737,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         anchor_kl_coef=args.anchor_kl_coef,
         clip_eps=args.clip_eps,
         sub_weight_power=args.sub_weight_power,
+        outcome_gate=args.outcome_gate,
+        loss_weight_scale=args.loss_weight_scale,
         seed=args.seed,
         device_str=args.device,
     )

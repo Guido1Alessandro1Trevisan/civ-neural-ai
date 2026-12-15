@@ -22,6 +22,7 @@ import dataclasses
 import fcntl
 import json
 import os
+import re
 import shutil
 import signal
 import sqlite3
@@ -511,11 +512,47 @@ def default_provider_runner(
     return True, "ok"
 
 
+def _experiment_mentions_deity(row: Mapping[str, Any]) -> bool:
+    """Return True if an `experiments` row actually evaluated on Deity (ignoring fitness names like v4_deity_balanced)."""
+    diff_col = str(row.get("difficulty") or "").strip().lower()
+    if "deity" in diff_col:
+        return True
+    cfg_diff = ""
+    cfg_raw = str(row.get("config_json") or "")
+    if cfg_raw:
+        try:
+            cfg_obj = json.loads(cfg_raw)
+            if isinstance(cfg_obj, Mapping):
+                cfg_diff = " ".join(
+                    str(cfg_obj.get(k) or "")
+                    for k in ("difficulty", "difficulties", "target_difficulty", "difficulty_mix")
+                ).strip().lower()
+                if "deity" in cfg_diff:
+                    return True
+        except (ValueError, TypeError):
+            pass
+    # If structured difficulty explicitly names a non-Deity difficulty (e.g. emperor/immortal/king),
+    # do NOT let incidental tag/notes text (like "v4_deity_balanced" or "post_deity_emp") reset staleness.
+    if diff_col or cfg_diff:
+        return False
+    tag_clean = str(row.get("tag") or "").lower().replace("deity_balanced", "").replace("deity_tempo", "")
+    return "deity" in tag_clean
+
+
 def summarize_progress_self_awareness(registry_db: Path) -> Dict[str, Any]:
-    """Compute objective playing-strength stagnation metrics from `scientific_registry.db`."""
+    """Compute objective playing-strength stagnation & Dev-Deity staleness metrics from `scientific_registry.db`."""
+    base_out: Dict[str, Any] = {
+        "stagnation_alarm": False,
+        "consecutive_no_promote": 0,
+        "best_fresh_king_wr_pct": None,
+        "exps_since_dev_deity": 0,
+        "dev_deity_stale": False,
+        "total_experiments_checked": 0,
+        "last_dev_deity_tag": None,
+    }
     if not registry_db.is_file():
-        return {"stagnation_alarm": False, "consecutive_no_promote": 0, "best_fresh_king_wr_pct": None}
-    out: Dict[str, Any] = {"stagnation_alarm": False, "consecutive_no_promote": 0, "best_fresh_king_wr_pct": None}
+        return base_out
+    out: Dict[str, Any] = dict(base_out)
     try:
         plan = lab_mem.propose_next_experiments(registry_db)
         out["cohort_stagnation_detected"] = bool(plan.get("stagnation_detected"))
@@ -576,11 +613,212 @@ def summarize_progress_self_awareness(registry_db: Path) -> Dict[str, Any]:
             out["recent_evals_checked"] = len(rows)
             if consec_np >= 3 or out["cohort_stagnation_detected"]:
                 out["stagnation_alarm"] = True
+
+            # Dev-Deity staleness tracker: count recent experiments since last eval mentioning `deity`
+            cols = {
+                str(c["name"]).lower()
+                for c in conn.execute("PRAGMA table_info(experiments)").fetchall()
+            }
+            total_row = conn.execute("SELECT COUNT(*) AS n FROM experiments").fetchone()
+            total_exps = int(total_row["n"]) if total_row is not None else 0
+            diff_sel = ", difficulty" if "difficulty" in cols else ""
+            recent_exps = conn.execute(
+                f"SELECT id, tag, config_json, notes{diff_sel} FROM experiments ORDER BY id DESC LIMIT 200"
+            ).fetchall()
+            exps_since_deity = 0
+            last_deity_tag: Optional[str] = None
+            for er in recent_exps:
+                erd = dict(er)
+                if _experiment_mentions_deity(erd):
+                    last_deity_tag = str(erd.get("tag") or "") or None
+                    break
+                exps_since_deity += 1
+            out["exps_since_dev_deity"] = min(200, exps_since_deity)
+            out["total_experiments_checked"] = total_exps
+            out["last_dev_deity_tag"] = last_deity_tag
+            out["dev_deity_stale"] = bool(total_exps >= 15 and exps_since_deity >= 15)
         finally:
             conn.close()
     except sqlite3.Error:
         pass
     return out
+
+
+def _is_serial_single_arm_eval_job(job: Mapping[str, Any]) -> bool:
+    """Return True if a queued/pending `exp_queue.jsonl` entry looks like a serial single-arm eval."""
+    cmd = str(job.get("cmd") or "").strip()
+    cmd_low = cmd.lower()
+    jid_low = str(job.get("id") or "").strip().lower()
+    if not cmd_low:
+        return False
+    is_eval = (
+        "fc_eval_fleet" in cmd_low
+        or "fc_eval.py" in cmd_low
+        or "--champion" in cmd_low
+        or (
+            "eval" in jid_low
+            and any(tok in cmd_low for tok in ("--checkpoint", "--challenger", "--mode", "eval_"))
+        )
+    )
+    if not is_eval:
+        return False
+    # Exclude already-bundled shared-baseline / multi-challenger panels
+    if any(
+        tok in cmd_low
+        for tok in (
+            "--challengers",
+            "--multi-arm",
+            "--shared-baseline",
+            "multi_challenger",
+            "--extra-challenger",
+        )
+    ):
+        return False
+    ckpts = job.get("checkpoints")
+    if isinstance(ckpts, Sequence) and not isinstance(ckpts, (str, bytes)) and len(ckpts) >= 2:
+        return False
+    return True
+
+
+def summarize_lab_efficiency_telemetry(
+    runs_dir: Path,
+    budget_state: Optional[Mapping[str, Any]] = None,
+    *,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Deterministically audit the lab's speed & dollar efficiency every cycle.
+
+    Checks:
+      1. Queued/pending serial single-arm evals in `runs/exp_queue.jsonl` (`queued_serial_eval_count` >= 2
+         triggers `redundant_baseline_bundle_recommended=True` to merge into ONE shared-baseline panel).
+      2. Logged prediction cost sum (`actual_cost_usd` / `resolved_cost_usd`) vs `effective_spend_usd` drift.
+      3. Recent throughput (`avg_eval_wall_s` from recent `eval_summary.json`, warm-VM usage, GPU utilization).
+    """
+    now = time.time() if now_ts is None else float(now_ts)
+    bs = dict(budget_state or {})
+
+    # 1. Audit runs/exp_queue.jsonl for queued serial single-arm evals & warm-VM flag usage
+    queued_total = 0
+    queued_serial_eval_ids: List[str] = []
+    warm_vm_checked = 0
+    warm_vm_jobs = 0
+    qpath = runs_dir / "exp_queue.jsonl"
+    if qpath.is_file():
+        try:
+            raw_lines = [ln for ln in qpath.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        except OSError:
+            raw_lines = []
+        queue_objs: List[Dict[str, Any]] = []
+        for ln in raw_lines:
+            try:
+                obj = json.loads(ln)
+                if isinstance(obj, dict):
+                    queue_objs.append(obj)
+            except json.JSONDecodeError:
+                continue
+        for job in queue_objs:
+            status = str(job.get("status") or "queued").strip().lower()
+            if status in ("queued", "pending"):
+                queued_total += 1
+                if _is_serial_single_arm_eval_job(job):
+                    queued_serial_eval_ids.append(str(job.get("id") or f"queued_{queued_total}"))
+        for job in queue_objs[-30:]:
+            cmd = str(job.get("cmd") or "")
+            if not cmd:
+                continue
+            warm_vm_checked += 1
+            m_warm = re.search(r"--keep-warm-sec(?:=|\s+)(\d+)", cmd)
+            if m_warm and int(m_warm.group(1)) > 0:
+                warm_vm_jobs += 1
+
+    queued_serial_eval_count = len(queued_serial_eval_ids)
+    redundant_bundle = bool(queued_serial_eval_count >= 2)
+    est_savings_usd = round(max(0, queued_serial_eval_count - 1) * 14.0, 2) if redundant_bundle else 0.0
+    warm_vm_usage_pct: Optional[float] = (
+        round(100.0 * warm_vm_jobs / warm_vm_checked, 1) if warm_vm_checked > 0 else None
+    )
+
+    # 2. Cost drift audit: logged prediction costs vs actual effective_spend_usd
+    _predicts, resolves = _load_prediction_ledger(runs_dir)
+    logged_costs: List[float] = []
+    for r in resolves:
+        cval = r.get("actual_cost_usd")
+        if cval is None:
+            cval = r.get("resolved_cost_usd")
+        if cval is not None:
+            try:
+                logged_costs.append(float(cval))
+            except (TypeError, ValueError):
+                pass
+    logged_pred_cost = round(sum(logged_costs), 2)
+    eff_spend_raw = bs.get("effective_spend_usd")
+    if eff_spend_raw is None:
+        eff_spend_raw = bs.get("spent_usd")
+    eff_spend: Optional[float] = None
+    if eff_spend_raw is not None:
+        try:
+            eff_spend = round(float(eff_spend_raw), 2)
+        except (TypeError, ValueError):
+            eff_spend = None
+    cost_drift_usd: Optional[float] = None
+    cost_drift_pct: Optional[float] = None
+    if eff_spend is not None and logged_costs:
+        cost_drift_usd = round(eff_spend - logged_pred_cost, 2)
+        cost_drift_pct = round(100.0 * cost_drift_usd / max(1.0, abs(eff_spend)), 1)
+
+    # 3. Recent eval throughput (`avg_eval_wall_s`) & live GPU/CPU claim utilization
+    eval_summary_paths: List[Path] = []
+    if runs_dir.is_dir():
+        for pattern in ("*/eval_summary.json", "*/*/eval_summary.json"):
+            try:
+                eval_summary_paths.extend(runs_dir.glob(pattern))
+            except OSError:
+                pass
+    eval_summary_paths.sort(
+        key=lambda p: p.stat().st_mtime if p.is_file() else 0.0,
+        reverse=True,
+    )
+    eval_walls: List[float] = []
+    for sp in eval_summary_paths[:20]:
+        s = _load_json(sp)
+        ws = s.get("wall_s")
+        if isinstance(ws, (int, float)) and not isinstance(ws, bool) and float(ws) > 0.0:
+            eval_walls.append(float(ws))
+    avg_eval_wall_s: Optional[float] = (
+        round(sum(eval_walls) / len(eval_walls), 1) if eval_walls else None
+    )
+
+    gpu_waves = scan_active_gpu_waves(runs_dir, now_ts=now)
+    claims = list_active_claims(runs_dir / "claims", now_ts=now, purge_expired=False)
+    active_gpu_tracks = len(gpu_waves)
+    gpu_capacity = max(2, active_gpu_tracks)
+    gpu_utilization_pct = round(100.0 * active_gpu_tracks / gpu_capacity, 1)
+    active_cpu_claims = sum(
+        1
+        for res in claims
+        if not (str(res).lower() == "gpu" or str(res).lower().startswith(("civ5-rl-learner", "civ5-rl-gpu")))
+    )
+
+    return {
+        "queued_total": queued_total,
+        "queued_serial_eval_count": queued_serial_eval_count,
+        "queued_serial_eval_ids": queued_serial_eval_ids[:10],
+        "redundant_baseline_bundle_recommended": redundant_bundle,
+        "estimated_bundle_savings_usd": est_savings_usd,
+        "logged_prediction_cost_usd": logged_pred_cost,
+        "logged_prediction_cost_count": len(logged_costs),
+        "effective_spend_usd": eff_spend,
+        "cost_drift_usd": cost_drift_usd,
+        "cost_drift_pct": cost_drift_pct,
+        "recent_eval_wall_samples": len(eval_walls),
+        "avg_eval_wall_s": avg_eval_wall_s,
+        "warm_vm_jobs_recent": warm_vm_jobs,
+        "warm_vm_jobs_checked": warm_vm_checked,
+        "warm_vm_usage_pct": warm_vm_usage_pct,
+        "active_gpu_tracks": active_gpu_tracks,
+        "gpu_utilization_pct": gpu_utilization_pct,
+        "active_cpu_claims": active_cpu_claims,
+    }
 
 
 def _is_online_optimization_prediction(tag: str, hypothesis: str = "") -> bool:
@@ -922,11 +1160,21 @@ def build_director_prompt(
     researcher_calibration: Optional[Mapping[str, Any]] = None,
     plateau_telemetry: Optional[Mapping[str, Any]] = None,
     method_roi_ledger: Optional[Mapping[str, Any]] = None,
+    lab_efficiency: Optional[Mapping[str, Any]] = None,
     new_queue_events: Sequence[Dict[str, Any]] = (),
     finished_gpu_waves: Sequence[str] = (),
 ) -> str:
     pa = dict(progress_awareness or {})
     pt = dict(plateau_telemetry or {})
+    le = (
+        dict(lab_efficiency)
+        if lab_efficiency is not None
+        else (
+            summarize_lab_efficiency_telemetry(cfg.runs_dir, budget_state)
+            if cfg.runs_dir is not None
+            else {}
+        )
+    )
     eff_roi = (
         dict(method_roi_ledger)
         if method_roi_ledger is not None
@@ -987,6 +1235,35 @@ def build_director_prompt(
             "Diagnose & fix provider quota/CLI/timeout failures in `scripts/fc_council_runner.py` instead of running blind with missing Council seats! !!!",
             "",
         ])
+    if le.get("redundant_baseline_bundle_recommended") or pa.get("dev_deity_stale"):
+        eff_notes: List[str] = []
+        if le.get("redundant_baseline_bundle_recommended"):
+            eff_notes.append(
+                f"REDUNDANT SERIAL EVALS DETECTED ({le.get('queued_serial_eval_count', 0)} queued single-arm evals: "
+                f"{le.get('queued_serial_eval_ids', [])}): MERGE queued serial evals into ONE shared-baseline "
+                f"multi-challenger panel instead of re-running the champion baseline arm each time "
+                f"(est. savings ~${float(le.get('estimated_bundle_savings_usd') or 14.0):.0f}+ per bundle, ~$14+ per merged arm)!"
+            )
+        if pa.get("dev_deity_stale"):
+            eff_notes.append(
+                f"DEV-DEITY CADENCE STALE ({pa.get('exps_since_dev_deity', 0)} experiments since last Deity eval): "
+                "Run a mandatory non-sealed Dev-Deity check (dev seeds != 900001..900036; keep sealed 900001..900036 strictly untouched) "
+                "before spending more budget on unverified Emperor/Immortal tweaks!"
+            )
+        if le.get("cost_drift_usd") is not None:
+            eff_notes.append(
+                f"Cost ledger drift: logged_predictions=${le.get('logged_prediction_cost_usd')} vs "
+                f"effective_spend=${le.get('effective_spend_usd')} (drift=${float(le.get('cost_drift_usd')):+.2f}, {le.get('cost_drift_pct')}%)."
+            )
+        if le.get("avg_eval_wall_s") is not None:
+            eff_notes.append(
+                f"Throughput: avg_eval_wall_s={le.get('avg_eval_wall_s')}s, "
+                f"warm_vm_usage_pct={le.get('warm_vm_usage_pct')}, gpu_utilization_pct={le.get('gpu_utilization_pct')}%."
+            )
+        lines.extend([
+            "!!! SELF-OPTIMIZING EFFICIENCY & BUNDLING MONITOR !!! " + " ".join(eff_notes),
+            "",
+        ])
     if pt.get("plateau_pivot_required"):
         lines.extend([
             f"!!! ANTI-PLATEAU PIVOT RULE ACTIVE: runs_since_last_promotion={pt.get('runs_since_last_promotion', 0)}, "
@@ -1021,6 +1298,8 @@ def build_director_prompt(
     ])
     if pt:
         lines.append(f"PLATEAU TELEMETRY: {json.dumps(pt, sort_keys=True)}")
+    if le:
+        lines.append(f"LAB EFFICIENCY TELEMETRY: {json.dumps(le, sort_keys=True)}")
     lines.extend([
         f"BUDGET STATE: remaining=${budget_state.get('remaining_budget_usd', 'unknown')} / cap=${budget_state.get('total_budget_usd', 1550.0)} (reserve=${budget_state.get('reserve_floor_usd', 20.0)})",
         f"ACTIVE WAVES ({len(active_waves)}): {json.dumps(list(active_waves), sort_keys=True)}",
@@ -1055,12 +1334,13 @@ def build_director_prompt(
         "",
         "STAGE-3 EMPIRICAL ARBITRATION & REQUIRED ACTIONS:",
         "1. NEVER accept Council consensus as proof: independently reproduce every suspected bug via executable test/reproducer before classifying as CONFIRMED_BUG. Log confirmed bugs, hypotheses, and evals in runs/scientific_registry.db.",
-        "2. If any wave finished/halted/quarantined: run matched 36-seed King Dev Panel screen (escalate promising candidates to 100+ dev games while keeping sealed 900001..900036 untouched!), audit consumed batch diversity (difficulty/map/stage/subsystem/length), synthesize the Scientific Research Council dossier, and launch the next highest-info-gain controlled experiment (prioritizing targeted curriculum scenario banks, counterfactual branching, PBRS/credit assignment, and dynamic CPU allocation across our 2 GPUs & 4,212 vCPUs).",
+        "2. If any wave finished/halted/quarantined: run a matched Emperor+Immortal Dev Panel screen (escalating promising candidates to 100+ paired dev games; and run a mandatory non-sealed Dev-Deity check using dev seeds != 900001..900036 whenever dev_deity_stale=True, whenever any BM1/BM2 candidate clears Emperor/Immortal by >=+5pp, or before promotion — keeping sealed 900001..900036 strictly untouched!), audit consumed batch diversity (difficulty/map/stage/subsystem/length), synthesize the Scientific Research Council dossier, and launch the next highest-info-gain controlled experiment (prioritizing targeted curriculum scenario banks, counterfactual branching, PBRS/credit assignment, and dynamic CPU allocation across our 2 GPUs & 4,212 vCPUs).",
         "3. Parallel implementation safety: you may develop independent fixes in isolated git worktrees (`git worktree add`), then integrate cleanly through make verify + Gate 0/1, commit, and `git push origin main` (repo-only deploy key is active on /home/guido/civ-main).",
         "4. Level-2 Autonomous Methodological Improvement (improve the research process, not just the Civ AI): critically weigh the Independent Research Critic (Council Seat 2)'s paradigm challenges — explicitly answer why the current direction should continue vs be replaced, distinguish parameter tuning from paradigm innovation, and treat clean falsifications as discoveries. For every significant run or micro-run batch (>=$0.50 total), append an IMMUTABLE pre-registered prediction via `python3 scripts/fc_lab_memory.py --predict ...`, then append its resolution + any contradictory evidence via `--resolve-prediction ...`. Periodically consolidate non-dogmatic principles into docs/RESEARCH_TASTE.md, protect unseen/sealed eval sets from overfitting, keep ~10% budget for alternative/anti-dogma methodologies, and do NOT add new harness infrastructure unless an empirically proven bottleneck requires it.",
         "5. Targeted External Strategy & AI Research (depth & applicability over volume): research expert vanilla-BNW Civ V Deity strategy (CivFanatics, Zigzagzigal, PC J Law, FilthyRobot — strictly separating unmodified BNW Quick speed from mods/Standard) plus external AI/RL/search/planning/evolution literature (Expert Iteration, DAgger, ISMCTS, portfolio/league teachers, counterfactual training) for empirically observed weaknesses. Log hypotheses + contradictory evidence in docs/STRATEGY_REGISTRY.jsonl, and validate whether short-horizon improvements translate into full-game unseen victories.",
         "6. Hard limits (Owner-Owned): maintain $1,550 cap / $20 reserve floor (+$300 + +$200 diagnostic tranches authorized 2026-12-13 with $262 scaling reserve + $20 floor = $282 STILL LOCKED until reproducible compounding unseen-game playing-strength lift is proven; short Spot A100 bursts + parallel GPUs and `--keep-warm-sec 180..300` warm CPU VM reuse for back-to-back steps ARE authorized), never reduce CPU/GPU capacity or weaken verification, enforce strict vanilla BNW rules + zero cheating + zero artificial bonuses + verified hidden-state FoW invariance (`passed: true` local FoW cert before any cloud arm launch) + practical turn latency + untouched promotion (`970001..970072`) & sealed Deity (`900001..900036`) panels, track both strongest unrestricted legitimate agent and strongest search-free neural agent separately, append concise empirical learnings to docs/LAB_BOOK.md (committed & pushed to main), and update runs/HANDOFF.md before exiting cleanly.",
         "7. ES Anti-Waste & Early-Stop Standard (MANDATORY for every new ES scope or driver): wire `fc_es_policy_opt.decide_es_step_action()` (or `--prev-gen-summary`) so every climb enforces (a) a **2-gen smoke gate ONLY on unproven/experimental scopes** (never abort a proven ES scope on a single noisy Gen-2 dip within 1 std; require >=2.5pp drop or anytime-valid sequential futility), (b) **2-consecutive-declining-gen rollback & damping** (never accept 3+ straight declining gens: after 2 consecutive declining gens, roll back to best base and halve `step_scale` / damp `sigma`; early-stop if the next gen still declines or after 4 gens without a new peak), and (c) **skip `final_eval.sh`** when `recommend_skip_final_eval` is True (only pay for cloud eval on peak/improving checkpoints). Also triage any flagged `HIGH-SIGNAL NEAR-MISSES` (cert-blocked record-pop checkpoints, positive causal signals with KL/cert miss, or critic sample-count misses) before letting them go stale.",
+        "8. Anti-Hype & Reserve-Lock Rule (PERMANENT): NEVER unlock the locked $282 reserve ($262 scaling reserve + $20 floor) or make 'breakthrough' / promotion claims from p >= 0.05 results, interim slices, or offline proxies. Reserve unlock and official promotion claims are strictly barred until standalone BM2 (temp=0) achieves a verified closed-loop PROMOTE verdict (exact McNemar p < 0.05 AND paired CI_lo > 0 on n >= 100 paired games, cp_leak == 0) plus a non-sealed Dev-Deity check (!= 900001..900036).",
     ])
     return "\n".join(lines)
 
@@ -1210,6 +1490,11 @@ def run_cycle(
             handoff_path=cfg.handoff_path,
             now_ts=now,
         )
+        lab_efficiency = summarize_lab_efficiency_telemetry(
+            cfg.runs_dir,
+            budget_state,
+            now_ts=now,
+        )
         method_roi_ledger = compute_method_roi_ledger(cfg.runs_dir)
         researcher_calibration = lab_mem.summarize_researcher_calibration(db_path=cfg.registry_db)
         council_cycle_idx = int(state.get("council_cycle_idx") or 0)
@@ -1236,6 +1521,7 @@ def run_cycle(
             ctx_summary = (
                 f"reasons={reasons}; progress_awareness={json.dumps(progress_awareness, sort_keys=True)}; "
                 f"plateau_telemetry={json.dumps(plateau_telemetry, sort_keys=True)}; "
+                f"lab_efficiency={json.dumps(lab_efficiency, sort_keys=True)}; "
                 f"method_roi_top={json.dumps(method_roi_ledger.get('top_recommended_families', []), sort_keys=True)}; "
                 f"researcher_calibration={json.dumps(dict(researcher_calibration or {}), sort_keys=True)}; "
                 f"budget_remaining=${budget_state.get('remaining_budget_usd', 'unknown')}; "
@@ -1280,6 +1566,7 @@ def run_cycle(
             researcher_calibration=researcher_calibration,
             plateau_telemetry=plateau_telemetry,
             method_roi_ledger=method_roi_ledger,
+            lab_efficiency=lab_efficiency,
             new_queue_events=new_queue_events,
             finished_gpu_waves=finished_gpu_waves,
         )
@@ -1362,6 +1649,8 @@ def run_cycle(
             "new_queue_events": [e["sig"] for e in new_queue_events],
             "finished_gpu_waves": finished_gpu_waves,
             "plateau_pivot_required": bool(plateau_telemetry.get("plateau_pivot_required")),
+            "dev_deity_stale": bool(progress_awareness.get("dev_deity_stale")),
+            "redundant_baseline_bundle_recommended": bool(lab_efficiency.get("redundant_baseline_bundle_recommended")),
             "near_misses": len(plateau_telemetry.get("high_signal_near_misses") or []),
             "attempts": attempts,
         }

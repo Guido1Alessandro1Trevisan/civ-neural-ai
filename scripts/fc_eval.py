@@ -1109,6 +1109,28 @@ def capital_event_direction(row: Mapping[str, Any], seat: int) -> int:
     return 0
 
 
+def is_enemy_capital_capture(row: Mapping[str, Any], seat: int) -> bool:
+    """Return True when `seat` captures a capital whose original owner is not `seat`."""
+    event = str(row.get("type", row.get("event", ""))).strip().lower()
+    if event not in ("capture", "city_capture", "city_captured"):
+        return False
+    a = int(_fv(row, "a", "player", "winner", default=-1))
+    b = int(_fv(row, "b", "from_player", "old_owner", "loser", default=-1))
+    if a != seat or b == seat:
+        return False
+    detail = str(row.get("detail", row.get("extra", ""))).lower()
+    tokens = set(re.split(r"[|,;\s]+", detail))
+    fields = dict(t.split("=", 1) for t in tokens if "=" in t)
+    if not tokens.intersection({"capital", "cap=1", "capital=1", "orig_cap=1", "is_capital=1"}):
+        return False
+    orig_owner = fields.get("orig_owner", fields.get("original_owner"))
+    if orig_owner is not None:
+        return orig_owner != str(seat)
+    if tokens.intersection({"own_capital", "recapture", "recapture=1", "liberated", "liberated=1"}):
+        return False
+    return True
+
+
 def parse_war_trace(summary_csv: Union[Path, str], events_csv: Union[Path, str], step: int = 10) -> Dict[str, Any]:
     """Compact all-major war trace for offline declaration-hazard audits (post-game analytics only).
 
@@ -1161,6 +1183,7 @@ def parse_events_csv(events_csv: Path, seat: int = 0) -> Dict[str, Any]:
         "seat_dows": int(xray["seat_dows_initiated"]),
         "cities_lost": 0,
         "cities_captured": 0,
+        "enemy_capitals_captured": 0,
         "cap_lost": False,
         "space": {
             "rocketry_turn": xray["rocketry_turn"],
@@ -1208,6 +1231,8 @@ def parse_events_csv(events_csv: Path, seat: int = 0) -> Dict[str, Any]:
             elif etype in ("capture", "city_capture", "city_captured"):
                 if a_id == seat:
                     out["cities_captured"] += 1
+                    if is_enemy_capital_capture(row, seat):
+                        out["enemy_capitals_captured"] += 1
                 if b_id == seat:
                     out["cities_lost"] += 1
                     if capital_event_direction(row, seat) == -1:
@@ -2206,6 +2231,8 @@ def evaluate_promotion_gate(
     max_bankrupt_delta_turns: float = 15.0,
     min_paired_games: int = DEFAULT_MIN_PAIRED_GAMES,
     min_net_wins: int = DEFAULT_MIN_NET_WINS,
+    max_mcnemar_p: float = 0.05,
+    enforce_mcnemar_p: bool = True,
     n_boot: int = 5000,
     rng_seed: int = 42,
     dev_ladder: bool = False,
@@ -2215,9 +2242,11 @@ def evaluate_promotion_gate(
 
     Rules:
       1. `cp_leak == 0` mandatory across ALL attempted games in both arms (fail on any leak or missing audit).
-      2. Predetermined minimum paired sample size (`n_pairs >= min_paired_games`, default 18) AND
+      2. Predetermined minimum paired sample size (`n_pairs >= min_paired_games`, default 18 for dev/unit panels;
+         canonical fleet promotion passes `>= 100` paired games on unseen maps/civs) AND
          paired `gate_metric` (`non_time_win` by default) improvement `delta > 0` AND
          paired 95% CI lower bound (`stats_ci.paired_delta_bootstrap_ci`) `ci_lo > 0` AND
+         exact two-sided McNemar `mcnemar_p < max_mcnemar_p` (default `0.05`, enforced when `enforce_mcnemar_p=True`) AND
          `net_additional_wins (n01 - n10) >= min_net_wins` (default 2; never promote on a single-win fluke!).
       3. Fair Prince noninferiority guard: Fair Prince win-rate drop vs champion <= `max_fair_drop_pp` (5.0pp).
       4. Bankruptcy spiral guard: challenger mean `bankrupt_turns` <= champion mean + `max_bankrupt_delta_turns` (15.0T).
@@ -2288,6 +2317,10 @@ def evaluate_promotion_gate(
         checks["min_net_wins"] = int(min_net_wins)
         checks["net_additional_wins"] = 0
         checks["net_wins_met"] = False
+        checks["max_mcnemar_p"] = float(max_mcnemar_p)
+        checks["enforce_mcnemar_p"] = bool(enforce_mcnemar_p)
+        checks["mcnemar_p"] = None
+        checks["mcnemar_p_met"] = False
         checks["paired_ci_positive"] = False
         checks["fair_noninferior"] = None
         checks["bankrupt_guard"] = None
@@ -2299,6 +2332,7 @@ def evaluate_promotion_gate(
             "certification_tags": ["DEITY_CERTIFIED"] if deity_certified else [],
             "reasons": reasons,
             "checks": checks,
+            "mcnemar_p": None,
             "paired_ci": None,
             "fair_delta_pp": None,
             "bankrupt_delta_turns": None,
@@ -2344,7 +2378,22 @@ def evaluate_promotion_gate(
         net_wins_met = True if effective_metric == "progress_index" else (net_additional_wins >= int(min_net_wins))
         delta_pos = math.isfinite(delta) and (delta > 0.0)
         ci_lo_pos = math.isfinite(ci_lo) and (ci_lo > 0.0)
-        paired_pass = (paired_ci.get("n_seeds", 0) > 0) and min_paired_met and net_wins_met and delta_pos and ci_lo_pos
+        if effective_metric == "progress_index":
+            mcnemar_p: Optional[float] = None
+            mcnemar_met = True
+        else:
+            raw_mcnemar_p = float(exact_mcnemar_pvalue(n01, n10))
+            mcnemar_p = round(raw_mcnemar_p, 6)
+            mcnemar_met = math.isfinite(raw_mcnemar_p) and (raw_mcnemar_p < float(max_mcnemar_p))
+        mcnemar_ok = mcnemar_met if enforce_mcnemar_p else True
+        paired_pass = (
+            (paired_ci.get("n_seeds", 0) > 0)
+            and min_paired_met
+            and net_wins_met
+            and delta_pos
+            and ci_lo_pos
+            and mcnemar_ok
+        )
     else:
         paired_ci = {
             "n_seeds": 0,
@@ -2365,6 +2414,8 @@ def evaluate_promotion_gate(
         net_wins_met = False
         delta_pos = False
         ci_lo_pos = False
+        mcnemar_p = None
+        mcnemar_met = False
         paired_pass = False
         reasons.append("NO_MATCHED_PAIRS")
 
@@ -2374,6 +2425,10 @@ def evaluate_promotion_gate(
     checks["min_net_wins"] = int(min_net_wins)
     checks["net_additional_wins"] = net_additional_wins
     checks["net_wins_met"] = net_wins_met
+    checks["max_mcnemar_p"] = float(max_mcnemar_p)
+    checks["enforce_mcnemar_p"] = bool(enforce_mcnemar_p)
+    checks["mcnemar_p"] = mcnemar_p
+    checks["mcnemar_p_met"] = mcnemar_met
     checks["paired_delta_positive"] = delta_pos
     checks["paired_ci_lo_positive"] = ci_lo_pos
     checks["paired_ci_positive"] = paired_pass
@@ -2390,6 +2445,11 @@ def evaluate_promotion_gate(
         reasons.append(
             f"PAIRED_CI_NOT_POSITIVE(metric={effective_metric}, delta={paired_ci.get('delta')}, "
             f"ci_lo={paired_ci.get('ci_lo')}, n_pairs={n_pairs})"
+        )
+    if matched_gate_pairs and enforce_mcnemar_p and not mcnemar_met:
+        reasons.append(
+            f"MCNEMAR_P_NOT_SIGNIFICANT(mcnemar_p={mcnemar_p}, max={float(max_mcnemar_p):.4f}, "
+            f"n01={n01}, n10={n10})"
         )
 
     # Guard 3: Fair Prince noninferiority (avoid 1-game veto trap at N<=18 in dev_ladder mode;
@@ -2515,6 +2575,7 @@ def evaluate_promotion_gate(
         "certification_tags": ["DEITY_CERTIFIED"] if deity_certified else [],
         "reasons": reasons if reasons else ["ALL_COUNCIL_GUARDS_PASSED"],
         "checks": checks,
+        "mcnemar_p": mcnemar_p,
         "paired_ci": paired_ci,
         "active_signal_prince_king": {
             "challenger": cand_slices["active_signal_prince_king"],
@@ -3172,6 +3233,7 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "major_combat_losses": int(e_info["xray"].get("major_combat_losses", 0) or 0),
             "cities_lost": int(e_info["cities_lost"]),
             "cities_captured": int(e_info["cities_captured"]),
+            "enemy_capitals_captured": int(e_info.get("enemy_capitals_captured", 0) or 0),
             "cap_lost": seat_lost_capital(s_info, e_info),
             "cap_loss_turn": e_info.get("first_capital_loss_turn"),
         }
@@ -3195,6 +3257,7 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "summary_valid": False,
             "cp_leak": -1,
             "missing_audit": True,
+            "enemy_capitals_captured": 0,
             "loss_cause": "infra_error",
             "loss_cause_confidence": LOSS_CAUSE_CONFIDENCE_HYPOTHESIS,
         }
@@ -3313,6 +3376,10 @@ def summarize_arm_rows(rows: Sequence[Mapping[str, Any]]) -> Dict[str, Dict[str,
             "mean_t200_sci": round(statistics.mean(float(r.get("t200_sci", 0)) for r in group), 1),
             "mean_bankrupt_turns": round(statistics.mean(float(r.get("bankrupt_turns", 0)) for r in group), 2),
             "mean_unhappy_turns": round(statistics.mean(float(r.get("unhappy_turns", 0)) for r in group), 2),
+            "enemy_capitals_captured_total": sum(int(r.get("enemy_capitals_captured", 0) or 0) for r in group),
+            "mean_enemy_capitals_captured": round(
+                statistics.mean(float(r.get("enemy_capitals_captured", 0) or 0) for r in group), 2
+            ),
             "space_telemetry_games": space_telem_games,
             "space_telemetry_complete": bool(n > 0 and space_telem_games == n),
             "fct1_recorded_games": fct1_recorded_games,
@@ -4000,8 +4067,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # Promotion gate options
     ap.add_argument("--gate-metric", choices=("non_time_win", "official_win"), default="non_time_win")
     ap.add_argument("--target-difficulty", default="", help="Optional difficulty to filter the primary paired CI gate")
-    ap.add_argument("--min-paired-games", type=int, default=DEFAULT_MIN_PAIRED_GAMES, help="Minimum paired games required before PROMOTE (default 18)")
+    ap.add_argument("--min-paired-games", type=int, default=DEFAULT_MIN_PAIRED_GAMES, help="Minimum paired games required before PROMOTE (default 18; canonical fleet promotion uses >=100)")
     ap.add_argument("--min-net-wins", type=int, default=DEFAULT_MIN_NET_WINS, help="Minimum net additional wins (n01 - n10) required before PROMOTE (default 2)")
+    ap.add_argument("--max-mcnemar-p", type=float, default=0.05, help="Maximum two-sided exact McNemar p-value required before PROMOTE (default 0.05)")
     ap.add_argument(
         "--max-fair-drop-pp",
         type=float,
@@ -4371,6 +4439,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_bankrupt_delta_turns=args.max_bankrupt_delta_turns,
         min_paired_games=args.min_paired_games,
         min_net_wins=args.min_net_wins,
+        max_mcnemar_p=args.max_mcnemar_p,
         dev_ladder=bool(args.dev_ladder),
     )
 

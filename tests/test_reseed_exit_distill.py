@@ -162,3 +162,69 @@ def test_end_to_end_reseed_exit_smoke_and_export(tmp_path: Path) -> None:
     assert isinstance(reloaded, PureCivFormer)
     assert rep_real["final_val"]["val_opening_margin_mean"] > 0.0
     assert len(set(rep_real["train_openings"]) & set(rep_real["val_openings"])) == 0
+
+
+def test_outcome_gated_contrastive_weights_downweights_losses_and_preserves_zero_sum() -> None:
+    # 3 groups with identical cf_score=25 and unequal pos/neg counts:
+    # group 10: official_outcome=+1 (win), 3 pos / 2 neg
+    # group 20: official_outcome=0  (survived loss), 3 pos / 2 neg
+    # group 30: official_outcome=-1 (cap-lost loss), 2 pos / 3 neg
+    gids = np.array([10, 10, 10, 10, 10, 20, 20, 20, 20, 20, 30, 30, 30, 30, 30], dtype=np.int64)
+    is_pos = np.array([1, 1, 1, 0, 0, 1, 1, 1, 0, 0, 1, 1, 0, 0, 0], dtype=bool)
+    scores = np.where(is_pos, 25.0, -25.0).astype(np.float32)
+    outcomes = np.array([1, 1, 1, 1, 1, 0, 0, 0, 0, 0, -1, -1, -1, -1, -1], dtype=np.int8)
+
+    w_base, st_base = red.compute_group_balanced_contrastive_weights(
+        gids, scores, is_pos, official_outcome=outcomes, outcome_gate=False, loss_weight_scale=0.25
+    )
+    assert st_base["outcome_gate"] is False
+    # Without gating, groups 10 and 20 have identical layout and score -> identical weights
+    assert np.allclose(w_base[gids == 10], w_base[gids == 20], atol=1e-6)
+
+    w_gated, st_gated = red.compute_group_balanced_contrastive_weights(
+        gids, scores, is_pos, official_outcome=outcomes, outcome_gate=True, loss_weight_scale=0.25
+    )
+    assert st_gated["outcome_gate"] is True
+    assert st_gated["n_win_groups"] == 1
+    assert st_gated["n_loss_gated_groups"] == 2
+    assert abs(st_gated["weight_sum"]) < 1e-5
+    for g in (10, 20, 30):
+        m = gids == g
+        assert abs(float(np.sum(w_gated[m]))) < 1e-5
+        assert np.all(w_gated[m & is_pos] > 0.0)
+        assert np.all(w_gated[m & (~is_pos)] < 0.0)
+    # Losing group 20 has exact 0.25x the magnitude of winning group 10
+    assert np.allclose(w_gated[gids == 20], 0.25 * w_gated[gids == 10], atol=1e-5)
+    assert np.isclose(
+        float(np.sum(np.abs(w_gated[gids == 30]))),
+        0.25 * float(np.sum(np.abs(w_gated[gids == 10]))),
+        atol=1e-5,
+    )
+
+    # Shuffled + outcome_gate preserves exact per-group zero-sum and exact per-row magnitudes
+    w_shuf, st_shuf = red.compute_group_balanced_contrastive_weights(
+        gids, scores, is_pos, shuffle_seed=1337, official_outcome=outcomes, outcome_gate=True, loss_weight_scale=0.25
+    )
+    assert abs(st_shuf["weight_sum"]) < 1e-5
+    for g in (10, 20, 30):
+        assert abs(float(np.sum(w_shuf[gids == g]))) < 1e-5
+    assert np.allclose(np.abs(w_gated), np.abs(w_shuf), atol=1e-6)
+
+
+def test_reseed_exit_cli_outcome_gate_args() -> None:
+    ap = red.build_arg_parser()
+    base_argv = [
+        "--init-checkpoint", "init.cvfc",
+        "--pos-npz", "pos.npz",
+        "--neg-npz", "neg.npz",
+        "--k1-npz", "k1.npz",
+        "--out-dir", "out",
+        "--mode", "contrastive_real",
+    ]
+    args_def = ap.parse_args(base_argv)
+    assert args_def.outcome_gate is False
+    assert args_def.loss_weight_scale == pytest.approx(0.25)
+
+    args_on = ap.parse_args([*base_argv, "--outcome-gate", "--loss-weight-scale", "0.15"])
+    assert args_on.outcome_gate is True
+    assert args_on.loss_weight_scale == pytest.approx(0.15)
