@@ -129,3 +129,46 @@ def test_macro_plan_search_game_commits_with_reseed_on_loaded_segments(tmp_path,
     assert len(reseed_calls) == 1
     assert reseed_calls[0]["plan"] == "macro_active_solvency"
     assert reseed_calls[0]["load"] is True
+
+
+def test_bug333_empty_player_csv_row_does_not_crash(tmp_path: Path, monkeypatch) -> None:
+    """Regression guard for Bug #333 (arb1210 shard_06): blank/malformed player field in summary.csv
+    must be skipped cleanly instead of raising ValueError."""
+    import subprocess as _sp
+
+    def _fake_run(cmd, **kwargs):
+        sc_idx = cmd.index("--summary") + 1
+        ev_idx = cmd.index("--events") + 1
+        sc_path = Path(cmd[sc_idx])
+        ev_path = Path(cmd[ev_idx])
+        sc_path.write_text(
+            "turn,player,alive,cities,pop,sci,prod,gold,gold_per_turn,mil,units,techs\n"
+            "10,,1,1,2,4,5,10,2,50,1,2\n"
+            "10,0,1,1,2,4,5,10,2,50,1,2\n"
+            "20,bad,1,1,2,4,5,10,2,50,1,2\n"
+            "20,0,1,2,5,9,11,30,4,120,3,5\n",
+            encoding="utf-8",
+        )
+        ev_path.write_text("turn,event,player,detail\n", encoding="utf-8")
+        return _sp.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(p0c.subprocess, "run", _fake_run)
+    monkeypatch.setattr(p0c.fc_eval, "parse_summary_csv", lambda _p, **_kw: {"valid": True, "end_turn": 20, "snapshots": {"terminal": {"alive": True}}})
+    monkeypatch.setattr(p0c.fc_eval, "parse_events_csv", lambda _p, **_kw: {"cap_lost": False, "official_win": False, "kills_total": 0, "losses_total": 0})
+    monkeypatch.setattr(p0c.fc_eval, "parse_audit_json", lambda _p, **_kw: {"cp_leak": 0})
+
+    db_file = tmp_path / "db.sqlite"
+    db_file.write_bytes(b"")
+    res = p0c.run_segment_rollout(
+        env={"CIV5_FULL_CONTROL_MASK": "0"},
+        seed=1805001,
+        map_name="Pangaea.lua",
+        binary="/bin/false",
+        db_path=str(db_file),
+        lua_flags=[],
+        turns=20,
+    )
+    assert res["ok"] is True
+    assert res["term_cities"] == 2
+    assert res["term_sci"] == 9.0
+

@@ -40,10 +40,12 @@ import math
 import resource
 import sys
 import time
+import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
+from numpy.lib import format as npfmt
 import torch
 import torch.nn.functional as F
 
@@ -142,6 +144,145 @@ def _valid_exit_keep_mask(z: Any) -> np.ndarray:
 
 def _rss_gb() -> float:
     return float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss) / (1024.0 * 1024.0)
+
+
+_VARLEN_WORLD_PAD_KEYS: Tuple[str, ...] = ("world_feat", "world_type", "world_mask", "world_hex_qr")
+_VARLEN_CAND_PAD_KEYS: Tuple[str, ...] = ("cand_feat", "cand_verb", "cand_ptr", "cand_rel_qr", "cand_mask")
+
+
+def pad_rel_packed_2bit_batch(rel_packed: np.ndarray, l_src: int, l_dst: int) -> np.ndarray:
+    """Vectorized repack of `(N, ceil(l_src^2/4))` 2-bit relation matrix to `(N, ceil(l_dst^2/4))` (pad code=3)."""
+    p = np.asarray(rel_packed, dtype=np.uint8)
+    if l_src == l_dst or p.shape[0] == 0:
+        return p
+    if l_src <= 0 or l_dst < l_src:
+        raise ValueError(f"Invalid varlen relation pad: l_src={l_src}, l_dst={l_dst}")
+    n = int(p.shape[0])
+    n_src_flat = l_src * l_src
+    unpacked = np.empty((n, int(p.shape[1]) * 4), dtype=np.uint8)
+    unpacked[:, 0::4] = p & 0x03
+    unpacked[:, 1::4] = (p >> 2) & 0x03
+    unpacked[:, 2::4] = (p >> 4) & 0x03
+    unpacked[:, 3::4] = (p >> 6) & 0x03
+    mat_src = unpacked[:, :n_src_flat].reshape(n, l_src, l_src)
+    mat_dst = np.full((n, l_dst, l_dst), 3, dtype=np.uint8)
+    mat_dst[:, :l_src, :l_src] = mat_src
+    flat_dst = mat_dst.reshape(n, -1)
+    n_dst_bytes = (int(flat_dst.shape[1]) + 3) // 4
+    pad_rem = n_dst_bytes * 4 - int(flat_dst.shape[1])
+    if pad_rem > 0:
+        flat_dst = np.concatenate([flat_dst, np.full((n, pad_rem), 3, dtype=np.uint8)], axis=1)
+    flat_dst = flat_dst.reshape(n, n_dst_bytes, 4)
+    return (
+        (flat_dst[:, :, 0] & 0x03)
+        | ((flat_dst[:, :, 1] & 0x03) << 2)
+        | ((flat_dst[:, :, 2] & 0x03) << 4)
+        | ((flat_dst[:, :, 3] & 0x03) << 6)
+    ).astype(np.uint8)
+
+
+def _read_npz_headers(path: Path) -> Dict[str, Tuple[Tuple[int, ...], np.dtype]]:
+    headers: Dict[str, Tuple[Tuple[int, ...], np.dtype]] = {}
+    with zipfile.ZipFile(str(path), "r") as zf:
+        for name in zf.namelist():
+            if not name.endswith(".npy"):
+                continue
+            with zf.open(name, "r") as fp:
+                ver = npfmt.read_magic(fp)
+                if ver == (1, 0):
+                    shape, _, dtype = npfmt.read_array_header_1_0(fp)
+                else:
+                    shape, _, dtype = npfmt.read_array_header_2_0(fp)
+            headers[name[:-4]] = (tuple(int(x) for x in shape), np.dtype(dtype))
+    return headers
+
+
+def merge_varlen_exit_npz_files(
+    src_paths: Sequence[Path],
+    out_path: Path,
+    *,
+    delete_sources: bool = False,
+) -> Dict[str, Any]:
+    """Stream-merge ExIt `.npz` banks key-by-key into a compressed `.npz` with exact varlen `L`/`K` padding.
+
+    Pads `world_feat`/`world_type`/`world_mask`/`world_hex_qr` (fill `-1` for `world_hex_qr`/`cand_ptr`,
+    `0` otherwise) and repacks 2-bit `world_rel_packed` from `L_src` -> `max_L` (fill `0xFF` / code 3),
+    holding only a single key in RAM at a time.
+    """
+    paths = [Path(p) for p in src_paths]
+    if not paths:
+        raise ValueError("merge_varlen_exit_npz_files requires at least one source path")
+    all_hdrs = [_read_npz_headers(p) for p in paths]
+    keys = list(all_hdrs[0].keys())
+    key_set = set(keys)
+    for p, hdr in zip(paths[1:], all_hdrs[1:]):
+        if set(hdr.keys()) != key_set:
+            raise ValueError(f"Key mismatch in {p}: {set(hdr.keys()) ^ key_set}")
+
+    src_rows = [int(h["chosen_idx"][0][0]) for h in all_hdrs]
+    n_total = int(sum(src_rows))
+    src_ls = [int(h["world_feat"][0][1]) if "world_feat" in h and len(h["world_feat"][0]) >= 2 else 0 for h in all_hdrs]
+    target_l = max(src_ls) if src_ls else 0
+    src_ks = [int(h["cand_mask"][0][1]) if "cand_mask" in h and len(h["cand_mask"][0]) >= 2 else 0 for h in all_hdrs]
+    target_k = max(src_ks) if src_ks else 0
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
+    n_win = -1
+    with zipfile.ZipFile(str(tmp_path), "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+        for k in keys:
+            out_dtype = np.result_type(*[h[k][1] for h in all_hdrs])
+            out_shape = list(all_hdrs[0][k][0])
+            out_shape[0] = n_total
+            if k in _VARLEN_WORLD_PAD_KEYS and target_l > 0 and len(out_shape) >= 2:
+                out_shape[1] = target_l
+            elif k in _VARLEN_CAND_PAD_KEYS and target_k > 0 and len(out_shape) >= 2:
+                out_shape[1] = target_k
+            elif k == "world_rel_packed" and target_l > 0 and len(out_shape) == 2:
+                out_shape[1] = (target_l * target_l + 3) // 4
+
+            if k in ("cand_ptr", "world_hex_qr"):
+                out_arr = np.full(tuple(out_shape), -1, dtype=out_dtype)
+            elif k == "world_rel_packed":
+                out_arr = np.full(tuple(out_shape), 0xFF, dtype=out_dtype)
+            else:
+                out_arr = np.zeros(tuple(out_shape), dtype=out_dtype)
+
+            row_off = 0
+            for p, n_s, l_s in zip(paths, src_rows, src_ls):
+                if n_s <= 0:
+                    continue
+                with np.load(str(p), allow_pickle=False) as z:
+                    arr = np.asarray(z[k])
+                row_end = row_off + n_s
+                if k == "world_rel_packed" and target_l > 0 and arr.ndim == 2 and 0 < l_s < target_l:
+                    out_arr[row_off:row_end] = pad_rel_packed_2bit_batch(arr, l_s, target_l)
+                elif arr.ndim >= 2 and arr.shape[1] < out_arr.shape[1]:
+                    out_arr[row_off:row_end, : arr.shape[1]] = arr
+                else:
+                    out_arr[row_off:row_end] = arr
+                del arr
+                row_off = row_end
+
+            if k == "official_outcome":
+                n_win = int(np.sum(out_arr > 0))
+            with zf.open(f"{k}.npy", "w", force_zip64=True) as entry:
+                npfmt.write_array(entry, out_arr, allow_pickle=False)
+            del out_arr
+            gc.collect()
+
+    tmp_path.replace(out_path)
+    if delete_sources:
+        for p in paths:
+            p.unlink(missing_ok=True)
+    return {
+        "rows": n_total,
+        "win_rows": n_win,
+        "target_l": target_l,
+        "target_k": target_k,
+        "size_mb": round(out_path.stat().st_size / (1024.0 * 1024.0), 2),
+    }
 
 
 def load_exit_npz(path: Path) -> Dict[str, np.ndarray]:

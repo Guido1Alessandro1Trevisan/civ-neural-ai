@@ -541,7 +541,14 @@ def run_segment_rollout(
             with open(sc, "r", encoding="utf-8") as fp:
                 last_r = None
                 for rr in _csv.DictReader(fp):
-                    if int(rr.get("player", -1)) == 0:
+                    _p_raw = rr.get("player", -1)
+                    if _p_raw in ("", None):
+                        continue
+                    try:
+                        _p_id = int(float(_p_raw))
+                    except (TypeError, ValueError):
+                        continue
+                    if _p_id == 0:
                         last_r = rr
                         t_i = int(float(rr.get("turn", -1) or -1))
                         g_v = float(rr.get("gold", 0) or 0)

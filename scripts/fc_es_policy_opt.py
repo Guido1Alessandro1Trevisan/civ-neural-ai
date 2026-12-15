@@ -163,6 +163,7 @@ ES_TRUNK_LORA_NAMES: Tuple[str, ...] = (
 ES_PARAM_SCOPES: Tuple[str, ...] = ("head", "bridge", "trunk_lora")
 ES_FITNESS_MODES: Tuple[str, ...] = (
     "official_win",
+    "official_win_survival",
     "v1",
     "v2_tempo",
     "v3_deity_tempo",
@@ -222,6 +223,9 @@ def compute_es_fitness(row: Mapping[str, Any], fitness_mode: str = "v1") -> floa
     Modes:
       - `official_win`: optimize only the terminal result. Matched outcomes cancel
         exactly, including losses with different survival or science scores.
+      - `official_win_survival`: pure-outcome win + capital survival (`1.0*official_win + 0.25*cap_kept`),
+        zero heuristic shaping or saturation caps, strict win dominance (`1.25 > 1.0 > 0.25 > 0.0`)
+        while preserving dense survival gradient on 0%-WR Deity games.
       - `v1`: original linear survival + progress fitness (default).
       - `v2_tempo`: strict win dominance (`>= 11.2` vs `<= 7.9`) + multiplicative
         `survival * (1 + 0.45 * tempo)` eliminating passive-turtle traps on 0%-win
@@ -257,6 +261,10 @@ def compute_es_fitness(row: Mapping[str, Any], fitness_mode: str = "v1") -> floa
         if type(row.get("official_win")) is not bool:
             raise ValueError("official_win fitness requires a boolean terminal result")
         return float(row["official_win"])
+    if mode == "official_win_survival":
+        if type(row.get("official_win")) is not bool or type(row.get("cap_lost")) is not bool:
+            raise ValueError("official_win_survival fitness requires boolean official_win and cap_lost")
+        return float(row["official_win"]) + 0.25 * (0.0 if row["cap_lost"] else 1.0)
     win = 1.0 if row.get("official_win") else 0.0
     nt_win = 1.0 if row.get("non_time_win") else 0.0
     end_t = float(row.get("end_turn") or 330.0)

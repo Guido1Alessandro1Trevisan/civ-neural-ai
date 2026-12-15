@@ -288,3 +288,87 @@ def test_low_ram_stream_split_and_pop_helpers_exact_parity(tmp_path: Path) -> No
     assert len(got_cat) == 0, "pop_slice_batch must free source dict on subset"
     for k in exp_sub:
         np.testing.assert_array_equal(got_sub[k], exp_sub[k])
+
+
+def test_bug332_merge_varlen_exit_npz_files_exact_rel_repack_and_padding(tmp_path: Path) -> None:
+    """Regression guard for Bug #332 (arb1212): streaming varlen ExIt merger must pad L=128 -> L=192
+    across world arrays and repack 2-bit world_rel_packed with exact matrix-stride preservation."""
+    rng = np.random.default_rng(332)
+
+    def _pack_rel(mat: np.ndarray) -> np.ndarray:
+        n, l = mat.shape[0], mat.shape[1]
+        flat = mat.reshape(n, l * l)
+        n_bytes = (l * l + 3) // 4
+        if n_bytes * 4 > l * l:
+            flat = np.concatenate([flat, np.full((n, n_bytes * 4 - l * l), 3, dtype=np.uint8)], axis=1)
+        flat = flat.reshape(n, n_bytes, 4)
+        return (flat[:, :, 0] | (flat[:, :, 1] << 2) | (flat[:, :, 2] << 4) | (flat[:, :, 3] << 6)).astype(np.uint8)
+
+    def _unpack_rel(packed: np.ndarray, l: int) -> np.ndarray:
+        n = packed.shape[0]
+        u = np.empty((n, packed.shape[1] * 4), dtype=np.uint8)
+        u[:, 0::4] = packed & 0x03
+        u[:, 1::4] = (packed >> 2) & 0x03
+        u[:, 2::4] = (packed >> 4) & 0x03
+        u[:, 3::4] = (packed >> 6) & 0x03
+        return u[:, : l * l].reshape(n, l, l)
+
+    def _write_bank(path: Path, n: int, l: int, k: int, seed_base: int) -> np.ndarray:
+        rel_mat = rng.integers(0, 4, size=(n, l, l), dtype=np.uint8)
+        cand_mask = np.zeros((n, k), dtype=bool)
+        cand_mask[:, :2] = True
+        np.savez_compressed(
+            str(path),
+            world_feat=rng.normal(size=(n, l, 24)).astype(np.float16),
+            world_type=rng.integers(0, 8, size=(n, l), dtype=np.uint8),
+            world_mask=np.ones((n, l), dtype=bool),
+            world_hex_qr=rng.integers(0, 40, size=(n, l, 2), dtype=np.int16),
+            world_rel_packed=_pack_rel(rel_mat),
+            world_len=np.full(n, l, dtype=np.int16),
+            mem_prev=np.zeros((n, 64), dtype=np.float16),
+            map_w=np.full(n, 40, dtype=np.int16),
+            act_feat=np.zeros((n, 16), dtype=np.float16),
+            act_qr=np.zeros((n, 2), dtype=np.int16),
+            sub_id=np.zeros(n, dtype=np.int8),
+            cand_feat=np.zeros((n, k, 16), dtype=np.float16),
+            cand_verb=np.zeros((n, k), dtype=np.int16),
+            cand_ptr=np.zeros((n, k), dtype=np.int16),
+            cand_rel_qr=np.zeros((n, k, 2), dtype=np.int16),
+            cand_mask=cand_mask,
+            chosen_idx=np.zeros(n, dtype=np.int64),
+            source_seed=np.full(n, seed_base, dtype=np.int64),
+            cf_group_id=np.full(n, seed_base * 10, dtype=np.int64),
+            cf_score=np.full(n, 10.0, dtype=np.float32),
+            diff_id=np.full(n, 4, dtype=np.int8),
+            official_outcome=np.array([1 if i == 0 else 0 for i in range(n)], dtype=np.int8),
+        )
+        return rel_mat
+
+    b1 = tmp_path / "b1_l192.npz"
+    b2 = tmp_path / "b2_l128.npz"
+    out_p = tmp_path / "merged.npz"
+    rel1 = _write_bank(b1, n=3, l=192, k=64, seed_base=101)
+    rel2 = _write_bank(b2, n=4, l=128, k=48, seed_base=102)
+
+    meta = red.merge_varlen_exit_npz_files([b1, b2], out_p, delete_sources=True)
+    assert meta["rows"] == 7 and meta["win_rows"] == 2
+    assert meta["target_l"] == 192 and meta["target_k"] == 64
+    assert not b1.exists() and not b2.exists() and out_p.is_file()
+
+    with np.load(str(out_p), allow_pickle=False) as z:
+        assert z["world_feat"].shape == (7, 192, 24)
+        assert z["world_mask"].shape == (7, 192)
+        assert z["world_hex_qr"].shape == (7, 192, 2)
+        assert z["world_rel_packed"].shape == (7, 192 * 192 // 4)
+        assert z["cand_ptr"].shape == (7, 64)
+        # Padded slots on L=128 rows must have exact sentinel values
+        assert not np.any(z["world_mask"][3:, 128:])
+        assert np.all(z["world_hex_qr"][3:, 128:, :] == -1)
+        assert np.all(z["cand_ptr"][3:, 48:] == -1)
+        # Unpacked 192x192 relation matrices must match source rows bit-for-bit with code-3 padding
+        got_rel = _unpack_rel(z["world_rel_packed"], 192)
+        np.testing.assert_array_equal(got_rel[:3], rel1)
+        np.testing.assert_array_equal(got_rel[3:, :128, :128], rel2)
+        assert np.all(got_rel[3:, 128:, :] == 3)
+        assert np.all(got_rel[3:, :, 128:] == 3)
+

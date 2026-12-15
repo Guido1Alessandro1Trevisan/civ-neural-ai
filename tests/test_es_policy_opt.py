@@ -1648,6 +1648,27 @@ def test_summarize_es_generation_population_logs_victory_diversity_telemetry() -
     assert legacy_pop["avg_dows_initiated"] == 0.0
 
 
+def test_official_win_survival_pure_outcome_fitness_and_win_dominance() -> None:
+    """official_win_survival scores 1.0*win + 0.25*cap_kept with zero shaping dependence,
+    strict win dominance, strict boolean validation, and Deity survival signal."""
+    assert "official_win_survival" in es.ES_FITNESS_MODES
+    w_kept = es.compute_es_fitness({"official_win": True, "cap_lost": False, "t200_sci": 0, "bankrupt_turns": 200}, fitness_mode="official_win_survival")
+    w_lost = es.compute_es_fitness({"official_win": True, "cap_lost": True, "t200_sci": 0}, fitness_mode="official_win_survival")
+    l_kept = es.compute_es_fitness({"official_win": False, "cap_lost": False, "t200_sci": 999, "ss_parts_added": 5}, fitness_mode="official_win_survival")
+    l_lost = es.compute_es_fitness({"official_win": False, "cap_lost": True, "t200_sci": 999}, fitness_mode="official_win_survival")
+    assert w_kept == pytest.approx(1.25)
+    assert w_lost == pytest.approx(1.00)
+    assert l_kept == pytest.approx(0.25)
+    assert l_lost == pytest.approx(0.00)
+    assert w_kept > w_lost > l_kept > l_lost
+
+    with pytest.raises(ValueError):
+        es.compute_es_fitness({"official_win": 1, "cap_lost": False}, fitness_mode="official_win_survival")
+    with pytest.raises(ValueError):
+        es.compute_es_fitness({"official_win": False, "cap_lost": None}, fitness_mode="official_win_survival")
+
+
+
 
 
 
