@@ -2146,3 +2146,31 @@ def test_streaming_hold_complete_crn_groups_eliminates_split_and_survival_bias(t
     )
     assert "--hold-complete-crn-groups" in cmd
 
+
+def test_bug324_hold_complete_crn_groups_extends_non_prince_grace_deadline() -> None:
+    """Bug #324: under --hold-complete-crn-groups, 90s non_prince_grace expired before K=4 Emperor/Immortal groups arrived."""
+    t0 = 1000.0
+    deadline = t0 + 1800.0
+    np_default, _ = online_rl.compute_stream_grace_deadlines(t0, deadline, hold_complete_crn_groups=False)
+    np_crn, _ = online_rl.compute_stream_grace_deadlines(t0, deadline, hold_complete_crn_groups=True)
+    assert np_default == pytest.approx(t0 + 90.0)
+    assert np_crn == pytest.approx(t0 + 360.0)
+
+    # At t0 + 120s with only 100% Prince chunks staged, default grace would bypass max_prince_row_share,
+    # whereas hold_complete_crn_groups=True MUST hold off merging until non-Prince K=4 groups arrive.
+    prince_only = [{"prince_decisions": 195000, "non_prince_decisions": 0}]
+    ready_crn = online_rl.is_staged_stream_ready_for_merge(
+        now_ts=t0 + 120.0,
+        accumulated_decisions=195000,
+        poll_target_decisions=140000,
+        staged_entries=prince_only,
+        max_scenario_row_share=None,
+        max_prince_row_share=0.35,
+        non_prince_grace_deadline=np_crn,
+        scenario_full_game_grace_deadline=np_crn,
+        entry_diff_fn=lambda e: (e["prince_decisions"], e["non_prince_decisions"]),
+        entry_scen_fn=lambda e: (0, e["prince_decisions"] + e["non_prince_decisions"]),
+    )
+    assert ready_crn is False
+
+

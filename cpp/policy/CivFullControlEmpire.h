@@ -3198,8 +3198,12 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             audit.RecordOrderExecution(ePlayer, SUB_CITY_PRODUCTION, "Empire::CityProduction", entered, turn);
         }
 
-        // Refresh local empire counts if we just queued a settler/worker/trade/combat unit.
-        if (entered && !choseCurrent && eOrder == ORDER_TRAIN) {
+        // Re-read actual queues after a replacement, even if the new push failed
+        // (Council bug_hunting Finding 1: prevents stale num_settlers/num_workers/num_work_boats/
+        // num_trade_units_total/num_siege_units for subsequent cities in the same turn).
+        if (!choseCurrent && (bV26ReevalInterrupt || bEmergencyInterrupt)) {
+            summary = empire_detail::CollectEmpireSummary(kPlayer);
+        } else if (entered && !choseCurrent && eOrder == ORDER_TRAIN) {
             const CvUnitEntry* pkU = GC.getUnitInfo(static_cast<UnitTypes>(chosen.id));
             if (pkU != NULL) {
                 if (pkU->IsFound()) ++summary.num_settlers;

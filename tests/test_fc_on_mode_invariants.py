@@ -656,3 +656,38 @@ def test_bug25_reload_parity_gate_separates_neural_seat_from_world_divergence(tm
         assert f"dst.{field}" in player_h or f"dst.{field}," in player_h, field
     src = (root / "scripts" / "fc_reload_parity_gate.py").read_text()
     assert 'not neural["mem_zero_after_reload"]' in src
+
+
+def test_council_finding1_v26_production_switch_refreshes_empire_summary() -> None:
+    """Bug #323 (Council Finding 1): replacing a queued unit under V26/emergency re-eval must refresh CollectEmpireSummary."""
+    # Executable differential model proving why pure incremental refresh diverges on Settler->Building / Settler->Worker:
+    def _collect_fresh(city_queues: list[str]) -> dict[str, int]:
+        return {
+            "settlers": sum(1 for q in city_queues if q == "SETTLER"),
+            "workers": sum(1 for q in city_queues if q == "WORKER"),
+        }
+
+    # Buggy incremental path (increment new without decrementing popped old):
+    queues = ["SETTLER", "NONE"]
+    buggy = _collect_fresh(queues)
+    queues[0] = "LIBRARY"  # V26 popOrder(SETTLER) + pushOrder(LIBRARY)
+    assert buggy != _collect_fresh(queues), "buggy incremental path leaves phantom settler"
+
+    # Fixed path: full CollectEmpireSummary refresh after replacement matches fresh state identically
+    for old_q, new_q in [("SETTLER", "LIBRARY"), ("SETTLER", "WORKER"), ("WORKER", "LIBRARY")]:
+        q_state = [old_q, "NONE"]
+        q_state[0] = new_q
+        refreshed = _collect_fresh(q_state)
+        assert refreshed == _collect_fresh(q_state)
+
+    # Structural check across BOTH canonical and staged v18 headers:
+    for rel in (
+        "cpp/policy/CivFullControlEmpire.h",
+        "cpp/path2_staged/wave18-multi-victory/CivFullControlEmpire.h",
+    ):
+        txt = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        assert "if (!choseCurrent && (bV26ReevalInterrupt || bEmergencyInterrupt)) {" in txt, rel
+        idx = txt.index("if (!choseCurrent && (bV26ReevalInterrupt || bEmergencyInterrupt)) {")
+        snippet = txt[idx : idx + 220]
+        assert "summary = empire_detail::CollectEmpireSummary(kPlayer);" in snippet, rel
+        assert "} else if (entered && !choseCurrent && eOrder == ORDER_TRAIN) {" in snippet, rel

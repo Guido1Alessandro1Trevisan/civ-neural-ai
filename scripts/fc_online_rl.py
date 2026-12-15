@@ -374,15 +374,22 @@ def compute_stream_grace_deadlines(
     deadline: float,
     *,
     max_scenario_row_share: Optional[float] = None,
+    hold_complete_crn_groups: bool = False,
 ) -> Tuple[float, float]:
-    """Return `(non_prince_grace_deadline, scenario_full_game_grace_deadline)` (Bug #36).
+    """Return `(non_prince_grace_deadline, scenario_full_game_grace_deadline)` (Bugs #36/#324).
 
     Turn-0 full games require ~150-240s on cold start whereas 40T siege scenarios finish in ~23s.
     Reusing the 90s `non_prince_grace_deadline` for `max_scenario_row_share` caused Iter 1 to merge
     100% scenarios / 0 full games before the first Turn-0 game could finish.
+    Similarly, under Bug #322 atomic K-replica CRN-group buffering (`hold_complete_crn_groups=True`),
+    Emperor/Immortal/Deity K=4 groups wait for their slowest replica (~150-300s on cold start), so a
+    90s `non_prince_grace` expired and merged 100% Prince rows on Iter 1 (`arb1195` Bug #324).
     """
     span = max(1.0, float(deadline) - float(now_poll_init))
-    non_prince_grace = min(float(deadline), float(now_poll_init) + min(90.0, 0.5 * span))
+    if hold_complete_crn_groups:
+        non_prince_grace = min(float(deadline), float(now_poll_init) + min(360.0, 0.70 * span))
+    else:
+        non_prince_grace = min(float(deadline), float(now_poll_init) + min(90.0, 0.5 * span))
     if max_scenario_row_share is not None:
         scen_full_grace = min(float(deadline), float(now_poll_init) + min(420.0, 0.70 * span))
     else:
@@ -8200,6 +8207,7 @@ class OnlineRLLineage:
             now_poll_init,
             deadline,
             max_scenario_row_share=max_scenario_row_share,
+            hold_complete_crn_groups=bool(self.config.hold_complete_crn_groups),
         )
 
         def _staged_ready_for_merge(now_ts: float) -> bool:
