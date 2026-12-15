@@ -1078,6 +1078,7 @@ inline PeaceDealProposal FindPeaceDeal(const CvPlayer& kPlayer,
                 for (CvCity* pLoopCity = kOtherMut.firstCity(&cLoop2);
                      pLoopCity != NULL;
                      pLoopCity = kOtherMut.nextCity(&cLoop2)) {
+                    if (pLoopCity->plot() == NULL || !pLoopCity->plot()->isRevealed(eMyTeam)) continue; // Strict human FoW
                     const int iCompVal = pRivalDealAI->GetCityValueForDeal(pLoopCity, eMyPlayer, false, iLossScore, /*bForCityComparison*/ true);
                     if (iCompVal > 0 && iCompVal != INT_MAX) {
                         llTotalCityVal += static_cast<long long>(iCompVal);

@@ -494,8 +494,23 @@ def training_iteration_dir(batch: Path) -> Path:
 
 
 def find_latest_training_batch(runs_dir: Path) -> Optional[Path]:
-    """Include archived learner batches, excluding shuffled and derived audit datasets."""
-    cands = list(runs_dir.glob("online_rl/*/iter_*/batch.npz"))
+    """Include live arb*/rl and archived learner batches, excluding shuffled/dry/derived audit datasets."""
+    excluded_tokens = ("shuffled", "perm_null", "dry_", "smoke")
+    def _is_eligible(p: Path) -> bool:
+        if not p.is_file():
+            return False
+        rel = str(p).lower()
+        return not any(tok in rel for tok in excluded_tokens)
+
+    cands: List[Path] = []
+    for pat in (
+        "arb*/rl/iter_*/batch.npz",
+        "arb*/*/iter_*/batch.npz",
+        "online_rl/*/iter_*/batch.npz",
+    ):
+        for p in runs_dir.glob(pat):
+            if _is_eligible(p):
+                cands.append(p)
     for iteration in runs_dir.glob("v*_*/rl_*/iter_*"):
         number = iteration.name.removeprefix("iter_")
         if not number.isdecimal():
@@ -503,8 +518,10 @@ def find_latest_training_batch(runs_dir: Path) -> Optional[Path]:
         arm = iteration.parent
         batch = iteration / "batch.npz"
         archived = arm.parent / "audit" / f"{arm.name[3:]}{int(number)}.npz"
-        cands.append(batch if batch.is_file() else archived)
-    return max((p for p in cands if p.is_file()), key=lambda p: p.stat().st_mtime_ns, default=None)
+        chosen = batch if batch.is_file() else archived
+        if _is_eligible(chosen):
+            cands.append(chosen)
+    return max(cands, key=lambda p: p.stat().st_mtime_ns, default=None)
 
 
 def select_rotated_pair(

@@ -764,3 +764,83 @@ def test_rotating_audit3_v18_great_musician_requires_revealed_owner_fow() -> Non
     assert "UnitsDetail::IsPlotVisible(pOCap->plot(), eTeam)" in window
 
 
+def test_bug352_peace_concession_pass2_budget_fow_guard() -> None:
+    """Bug #352 (P0 FoW): FindPeaceDeal Pass-2 llTotalCityVal budget loop must filter
+    unrevealed rival cities (isRevealed(eMyTeam)) so mutating hidden enemy cities never
+    changes iExtractCityId, iLossScore, gold/GPT asks, or SUB_DIPLOMACY_PROACTIVE cand_feat."""
+    diplo_path = REPO_ROOT / "cpp" / "policy" / "CivFullControlDiplo.h"
+    clean = _read_clean(diplo_path)
+    idx = clean.find("int cLoop2 = 0;")
+    assert idx >= 0, "Expected Pass-2 cLoop2 loop in cpp/policy/CivFullControlDiplo.h"
+    loop_window = clean[idx : idx + 600]
+    assert "pLoopCity->plot()->isRevealed(eMyTeam)" in loop_window, (
+        "Bug #352 regression: FindPeaceDeal Pass-2 cLoop2 sums unrevealed rival cities"
+    )
+    # Differential oracle reproducing the pre-fix leak vs post-fix invariance
+    def _select_pass2_city(cities, loss_score: int, filter_revealed: bool) -> int:
+        total = sum(
+            c["comp_val"]
+            for c in cities
+            if (not filter_revealed or c["revealed"]) and c["comp_val"] > 0
+        )
+        budget = (total * (loss_score // 5)) // 100
+        best_id, best_val = -1, 0
+        for c in cities:
+            if c["capital"] or not c["revealed"]:
+                continue
+            if 0 < c["val"] < budget and c["val"] > best_val:
+                best_val = c["val"]
+                best_id = c["id"]
+        return best_id
+
+    base_state = [
+        {"id": 1, "capital": True, "revealed": True, "comp_val": 1200, "val": 1200},
+        {"id": 2, "capital": False, "revealed": True, "comp_val": 500, "val": 500},
+        {"id": 3, "capital": False, "revealed": False, "comp_val": 4000, "val": 4000},
+    ]
+    mutated_hidden = [
+        base_state[0],
+        base_state[1],
+        {"id": 3, "capital": False, "revealed": False, "comp_val": 100, "val": 100},
+    ]
+    # Pre-fix (unfiltered) leaks hidden city mutation into candidate selection
+    assert _select_pass2_city(base_state, 70, False) != _select_pass2_city(mutated_hidden, 70, False)
+    # Post-fix (revealed-only) is 100% invariant to unrevealed rival cities
+    assert _select_pass2_city(base_state, 70, True) == _select_pass2_city(mutated_hidden, 70, True)
+
+
+def test_bug353_council_find_latest_training_batch_includes_arb_rl(tmp_path) -> None:
+    """Bug #353: Council find_latest_training_batch must pick live arb*/rl/iter_*/batch.npz
+    over stale v13 audit batches while excluding dry_/shuffled/perm_null/smoke paths."""
+    import os
+    import sys
+
+    scripts_dir = str(REPO_ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import fc_council_runner as cr
+
+    old_v13 = tmp_path / "v13_cfgrpo_ab" / "rl_awr" / "iter_0004"
+    old_v13.mkdir(parents=True)
+    old_audit = tmp_path / "v13_cfgrpo_ab" / "audit"
+    old_audit.mkdir(parents=True)
+    old_npz = old_audit / "awr4.npz"
+    old_npz.write_bytes(b"old")
+    os.utime(old_npz, (1000, 1000))
+
+    live_arb = tmp_path / "arb1273_bm2_dapo" / "rl" / "iter_0008"
+    live_arb.mkdir(parents=True)
+    live_npz = live_arb / "batch.npz"
+    live_npz.write_bytes(b"live")
+    os.utime(live_npz, (2000, 2000))
+
+    shuf_arb = tmp_path / "arb1273_shuffled" / "rl" / "iter_0009"
+    shuf_arb.mkdir(parents=True)
+    shuf_npz = shuf_arb / "batch.npz"
+    shuf_npz.write_bytes(b"shuf")
+    os.utime(shuf_npz, (3000, 3000))
+
+    assert cr.find_latest_training_batch(tmp_path) == live_npz
+
+
+
