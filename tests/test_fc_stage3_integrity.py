@@ -330,11 +330,23 @@ def _frontier_ensemble(env):
         return {}
     paths = spec.split(":")
     mode = env.get("CIV5_FC_ENSEMBLE_MODE", "prob")
-    if mode not in ("prob", "logit", "war_switch", "war_switch_tact") or len(paths) > 7 or not all(paths):
+    valid_modes = ("prob", "logit", "war_switch", "war_switch_tact", "critic_router", "critic_router_tact")
+    if mode not in valid_modes or len(paths) > 7 or not all(paths):
         raise ValueError("invalid frontier ensemble")
     if [cert.sha_file(Path(p)) for p in paths] != pins.split(","):
         raise ValueError("frontier ensemble differs from the expected SHA-256 list")
-    return {"CIV5_FC_ENSEMBLE_WEIGHTS": spec, "CIV5_FC_ENSEMBLE_MODE": mode}
+    out = {"CIV5_FC_ENSEMBLE_WEIGHTS": spec, "CIV5_FC_ENSEMBLE_MODE": mode}
+    if mode in ("critic_router", "critic_router_tact"):
+        c_enc = env.get("CIV5_FC_CRITIC_ENCODER", "")
+        c_head = env.get("CIV5_FC_CRITIC_HEAD", "")
+        if not c_enc or not c_head:
+            raise ValueError("critic_router requires CIV5_FC_CRITIC_ENCODER and CIV5_FC_CRITIC_HEAD")
+        out["CIV5_FC_CRITIC_ENCODER"] = c_enc
+        out["CIV5_FC_CRITIC_HEAD"] = c_head
+        for ck in ("CIV5_FC_CRITIC_THETA", "CIV5_FC_CRITIC_THETA_OFF", "CIV5_FC_CRITIC_DIFF_ID"):
+            if env.get(ck) not in (None, ""):
+                out[ck] = str(env[ck])
+    return out
 
 
 def test_frontier_ensemble_pins_order_and_mode(tmp_path):
@@ -385,6 +397,10 @@ def _check_frontier_ensemble_effect(
         assert not cert._equal_objs(primary_decisions, ens_decisions), (
             f"no observable {m} effect despite active major war"
         )
+        return "verified"
+    if m in ("critic_router", "critic_router_tact"):
+        if cert._equal_objs(primary_decisions, ens_decisions):
+            return "needs_war_effect_probe"
         return "verified"
     assert not cert._equal_objs(primary_decisions, ens_decisions), (
         "no observable ensemble effect on frontier replay"

@@ -3040,6 +3040,12 @@ def compute_gpu_transfer_gap(
 # ============================================================================
 # Single Game Execution (`civ5-headless`)
 # ============================================================================
+def critic_difficulty_id(difficulty: str) -> str:
+    """Match the public opponent difficulty IDs used for critic training."""
+    ids = {"prince": "0", "king": "1", "emperor": "2", "immortal": "3", "deity": "4"}
+    return ids[difficulty.strip().lower()]
+
+
 def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
     seat = int(job.get("seat", 0))
     fc_mask = int(job.get("fc_mask", 1 << seat))
@@ -3097,6 +3103,9 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "CIV5_FC_PATH2_GENOME",
             "CIV5_FC_PATH2_WAR_PORTFOLIO",
             "CIV5_FC_ENSEMBLE_MODE",
+            "CIV5_FC_CRITIC_THETA",
+            "CIV5_FC_CRITIC_THETA_OFF",
+            "CIV5_FC_CRITIC_DIFF_ID",
             "CIV5_FC_PLAN_BIAS",
             "CIV5_FC_PLAN_BIAS_STRENGTH",
             "CIV5_FC_PLAN_START_TURN",
@@ -3116,6 +3125,20 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             engine_env_applied["CIV5_FC_ENSEMBLE_SHA256"] = ",".join(
                 sha256_file(p)[:16] for p in _ens_paths
             )
+        _c_enc_raw = str(os.environ.get("CIV5_FC_CRITIC_ENCODER", "") or "").strip()
+        _c_head_raw = str(os.environ.get("CIV5_FC_CRITIC_HEAD", "") or "").strip()
+        if _c_enc_raw and _c_head_raw:
+            _c_enc_p = Path(_c_enc_raw).resolve()
+            _c_head_p = Path(_c_head_raw).resolve()
+            env["CIV5_FC_CRITIC_ENCODER"] = str(_c_enc_p)
+            env["CIV5_FC_CRITIC_HEAD"] = str(_c_head_p)
+            engine_env_applied["CIV5_FC_CRITIC_SHA256"] = (
+                f"{sha256_file(_c_enc_p)[:16]},{sha256_file(_c_head_p)[:16]}"
+            )
+            diff_id = critic_difficulty_id(job["difficulty"])
+            if env.setdefault("CIV5_FC_CRITIC_DIFF_ID", diff_id) != diff_id:
+                raise ValueError("Critic difficulty disagrees with the current game")
+            engine_env_applied["CIV5_FC_CRITIC_DIFF_ID"] = diff_id
         if os.path.exists("/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"):
             env["LD_PRELOAD"] = "/usr/lib/x86_64-linux-gnu/libmimalloc.so.2"
             env["MIMALLOC_ALLOW_LARGE_OS_PAGES"] = "1"

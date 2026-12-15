@@ -492,6 +492,9 @@ FORWARDED_ENGINE_ENV_KEYS: Tuple[str, ...] = (
     "CIV5_FC_PATH2_GENOME",
     "CIV5_FC_PATH2_WAR_PORTFOLIO",
     "CIV5_FC_ENSEMBLE_MODE",
+    "CIV5_FC_CRITIC_THETA",
+    "CIV5_FC_CRITIC_THETA_OFF",
+    "CIV5_FC_CRITIC_DIFF_ID",
     "CIV5_FC_PLAN_BIAS",
     "CIV5_FC_PLAN_BIAS_STRENGTH",
     "CIV5_FC_PLAN_START_TURN",
@@ -509,7 +512,14 @@ VALID_CIV5_FC_PLAN_BIAS_MODES: Tuple[str, ...] = (
     "reposition_units",
     "buy_and_reposition",
 )
-VALID_CIV5_FC_ENSEMBLE_MODES: Tuple[str, ...] = ("prob", "logit", "war_switch", "war_switch_tact")
+VALID_CIV5_FC_ENSEMBLE_MODES: Tuple[str, ...] = (
+    "prob",
+    "logit",
+    "war_switch",
+    "war_switch_tact",
+    "critic_router",
+    "critic_router_tact",
+)
 _ALLOWED_DISABLED_WAR_PORTFOLIO_VALUES: FrozenSet[str] = frozenset({"", "off", "0", "false"})
 
 
@@ -551,6 +561,31 @@ def validate_engine_env_contract(
             raise ValueError(
                 f"Invalid CIV5_FC_ENSEMBLE_MODE={raw_ens!r}: expected one of {VALID_CIV5_FC_ENSEMBLE_MODES}."
             )
+        if raw_ens in ("critic_router", "critic_router_tact"):
+            if not out.get("CIV5_FC_CRITIC_ENCODER", "") or not out.get("CIV5_FC_CRITIC_HEAD", ""):
+                raise ValueError(
+                    f"CIV5_FC_ENSEMBLE_MODE={raw_ens!r} requires both CIV5_FC_CRITIC_ENCODER and CIV5_FC_CRITIC_HEAD."
+                )
+            weights = out.get("CIV5_FC_ENSEMBLE_WEIGHTS", "")
+            if not weights or ":" in weights:
+                raise ValueError("critic_router requires exactly one specialist in CIV5_FC_ENSEMBLE_WEIGHTS")
+            raw_th = out.get("CIV5_FC_CRITIC_THETA", "0.40")
+            try:
+                th_v = float(raw_th)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"Invalid CIV5_FC_CRITIC_THETA={raw_th!r}") from exc
+            if (not math.isfinite(th_v)) or th_v <= 0.0 or th_v > 1.0:
+                raise ValueError(f"CIV5_FC_CRITIC_THETA={raw_th!r} must be in (0.0, 1.0].")
+            raw_th_off = out.get("CIV5_FC_CRITIC_THETA_OFF", "")
+            if raw_th_off != "":
+                try:
+                    th_off_v = float(raw_th_off)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(f"Invalid CIV5_FC_CRITIC_THETA_OFF={raw_th_off!r}") from exc
+                if (not math.isfinite(th_off_v)) or th_off_v < 0.0 or th_off_v > th_v:
+                    raise ValueError(
+                        f"CIV5_FC_CRITIC_THETA_OFF={raw_th_off!r} must be in [0.0, CIV5_FC_CRITIC_THETA={th_v}]."
+                    )
 
     raw_eps = out.get("CIV5_FC_MACRO_EPS", "")
     if raw_eps != "":
@@ -657,6 +692,24 @@ def remote_ensemble_weight_names(paths: Sequence[Path]) -> List[str]:
     return [f"ens_{i:02d}_{p.name}" for i, p in enumerate(paths)]
 
 
+def parse_local_critic_files(environ: Optional[Mapping[str, str]] = None) -> Tuple[Optional[Path], Optional[Path]]:
+    """Parse optional local `(CIV5_FC_CRITIC_ENCODER, CIV5_FC_CRITIC_HEAD)` paths (strictly validated)."""
+    src = os.environ if environ is None else environ
+    enc_raw = str(src.get("CIV5_FC_CRITIC_ENCODER", "") or "").strip()
+    head_raw = str(src.get("CIV5_FC_CRITIC_HEAD", "") or "").strip()
+    if not enc_raw and not head_raw:
+        return None, None
+    if not enc_raw or not head_raw:
+        raise ValueError("CIV5_FC_CRITIC_ENCODER and CIV5_FC_CRITIC_HEAD must both be set together.")
+    enc_p = Path(enc_raw).resolve()
+    head_p = Path(head_raw).resolve()
+    if not enc_p.is_file():
+        raise FileNotFoundError(f"CIV5_FC_CRITIC_ENCODER missing: {enc_p}")
+    if not head_p.is_file():
+        raise FileNotFoundError(f"CIV5_FC_CRITIC_HEAD missing: {head_p}")
+    return enc_p, head_p
+
+
 def collect_forwarded_engine_env(
     environ: Optional[Mapping[str, str]] = None,
     *,
@@ -674,6 +727,11 @@ def collect_forwarded_engine_env(
     ens_paths = parse_local_ensemble_weights(src)
     if ens_paths:
         out["CIV5_FC_ENSEMBLE_SHA256"] = ",".join(fc_eval.sha256_file(p)[:16] for p in ens_paths)
+    critic_enc, critic_head = parse_local_critic_files(src)
+    if critic_enc is not None and critic_head is not None:
+        out["CIV5_FC_CRITIC_SHA256"] = (
+            f"{fc_eval.sha256_file(critic_enc)[:16]},{fc_eval.sha256_file(critic_head)[:16]}"
+        )
     return out
 
 
@@ -1886,6 +1944,22 @@ def _start_and_prepare_vm(
             check=True, timeout=SSH_PREP_TIMEOUT_SEC,
         )
         ens_remote_paths.append(remote)
+    critic_enc_local, critic_head_local = parse_local_critic_files()
+    critic_enc_remote = ""
+    critic_head_remote = ""
+    if critic_enc_local is not None and critic_head_local is not None:
+        for tag_c, local_c in (("critic_enc", critic_enc_local), ("critic_head", critic_head_local)):
+            remote_c = f"{remote_root}/weights/{tag_c}_{local_c.name}"
+            _scp_to([local_c], ip, remote_c, timeout=SCP_TIMEOUT_SEC)
+            digest_c = fc_eval.sha256_file(local_c)
+            subprocess.run(
+                [*_ssh_base(ip), f'test "$(sha256sum {shlex.quote(remote_c)} | cut -d " " -f1)" = {digest_c}'],
+                check=True, timeout=SSH_PREP_TIMEOUT_SEC,
+            )
+            if tag_c == "critic_enc":
+                critic_enc_remote = remote_c
+            else:
+                critic_head_remote = remote_c
     print(f"[fleet] {name} ({zone}, {ip}, {machine_type or 'unknown'}) ready in {time.monotonic() - t0:.1f}s", flush=True)
     return {
         "name": name,
@@ -1895,6 +1969,8 @@ def _start_and_prepare_vm(
         "machine_type": machine_type,
         "binary": effective_binary,
         "ensemble_remote_weights": ":".join(ens_remote_paths),
+        "critic_enc_remote": critic_enc_remote,
+        "critic_head_remote": critic_head_remote,
         "usable": True,
     }
 
@@ -2551,8 +2627,12 @@ def _run_shard(
     validate_engine_env_contract(os.environ, temp=eff_temp)
     engine_env = collect_forwarded_engine_env()
     engine_env.pop("CIV5_FC_ENSEMBLE_SHA256", None)
+    engine_env.pop("CIV5_FC_CRITIC_SHA256", None)
     if vm.get("ensemble_remote_weights"):
         engine_env["CIV5_FC_ENSEMBLE_WEIGHTS"] = str(vm["ensemble_remote_weights"])
+    if vm.get("critic_enc_remote") and vm.get("critic_head_remote"):
+        engine_env["CIV5_FC_CRITIC_ENCODER"] = str(vm["critic_enc_remote"])
+        engine_env["CIV5_FC_CRITIC_HEAD"] = str(vm["critic_head_remote"])
     env_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in engine_env.items())
     py_entry = f"PYTHONPATH={rr}/src python3 {rr}/scripts/fc_eval.py"
     if env_prefix:
@@ -2707,6 +2787,16 @@ def compute_fleet_overhead(
     }
 
 
+def _engine_env_matches(row, expected):
+    """Only the public difficulty feature varies across tiers of one router job."""
+    if "CIV5_FC_CRITIC_SHA256" in expected:
+        diff = fc_eval.critic_difficulty_id(row["difficulty"])
+        if expected.get("CIV5_FC_CRITIC_DIFF_ID", diff) != diff:
+            return False
+        expected = dict(expected, CIV5_FC_CRITIC_DIFF_ID=diff)
+    return row.get("engine_env") == expected
+
+
 def merge_and_summarize(
     shard_jsonls: Sequence[Path],
     *,
@@ -2725,7 +2815,7 @@ def merge_and_summarize(
     eff_engine_env = dict(collect_forwarded_engine_env() if engine_env is None else engine_env)
     record_fct1 = not bool(getattr(args, "fast", False) or getattr(args, "no_record_fct1", False))
     if eff_engine_env:
-        matched_env_rows = sum(1 for r in rows if r.get("engine_env") == eff_engine_env)
+        matched_env_rows = sum(1 for r in rows if _engine_env_matches(r, eff_engine_env))
         engine_env_verified = bool(rows) and (matched_env_rows == len(rows))
     else:
         matched_env_rows = len(rows)
@@ -3170,6 +3260,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     eff_temp = float(raw_temp) if isinstance(raw_temp, (int, float, str)) else None
     validate_engine_env_contract(os.environ, temp=eff_temp)
     engine_env = collect_forwarded_engine_env()
+    if "CIV5_FC_CRITIC_SHA256" in engine_env:
+        blob = Path(args.binary).read_bytes()
+        if b"CIV5_FC_CRITIC_HEAD" not in blob or engine_env["CIV5_FC_ENSEMBLE_MODE"].encode() not in blob:
+            raise ValueError("Requested critic router is absent from the engine binary")
     assert_binary_supports_plan_bias(Path(args.binary), engine_env)
 
     if args.express:

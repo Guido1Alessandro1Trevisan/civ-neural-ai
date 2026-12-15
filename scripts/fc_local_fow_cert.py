@@ -179,6 +179,11 @@ def canonical_env_sha(env_map: Mapping[str, Any]) -> str:
             p = Path(p_str)
             ens_hashes.append((p_str, sha_file(p) if p.is_file() else ""))
         payload["ensemble_member_shas"] = ens_hashes
+    for _ck in ("CIV5_FC_CRITIC_ENCODER", "CIV5_FC_CRITIC_HEAD"):
+        _cp_raw = str(env_map.get(_ck) or "").strip()
+        if _cp_raw:
+            _cp = Path(_cp_raw)
+            payload[f"sha_{_ck}"] = sha_file(_cp) if _cp.is_file() else ""
     raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
@@ -294,7 +299,7 @@ def should_certify_arm(
 def single_policy_frontier_env(binary: Path, checkpoint: Path) -> Dict[str, str]:
     """Pin the live frontier replay to a single model and the selected engine."""
     env = {k: v for k, v in os.environ.items()
-           if not k.startswith(("CIV5_FOW_TEST_", "CIV5_FC_ENSEMBLE_"))}
+           if not k.startswith(("CIV5_FOW_TEST_", "CIV5_FC_ENSEMBLE_", "CIV5_FC_CRITIC_"))}
     env.update(CIV5_FOW_TEST_BINARY=str(binary.resolve()),
                CIV5_FOW_TEST_ELITE=str(checkpoint.resolve()),
                CIV5_FOW_TEST_CHECKPOINT_SHA256=sha_file(checkpoint))
@@ -1295,6 +1300,11 @@ def certify_arm(
             for _k in (
                 "CIV5_FC_ENSEMBLE_WEIGHTS",
                 "CIV5_FC_ENSEMBLE_MODE",
+                "CIV5_FC_CRITIC_ENCODER",
+                "CIV5_FC_CRITIC_HEAD",
+                "CIV5_FC_CRITIC_THETA",
+                "CIV5_FC_CRITIC_THETA_OFF",
+                "CIV5_FC_CRITIC_DIFF_ID",
                 "CIV5_FC_PLAN_BIAS",
                 "CIV5_FC_PLAN_BIAS_STRENGTH",
                 "CIV5_FC_PLAN_START_TURN",

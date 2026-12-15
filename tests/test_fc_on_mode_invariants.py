@@ -702,6 +702,7 @@ def test_bug343_no_leaking_engine_combat_preview_calls() -> None:
     )
     checked_dirs = (
         REPO_ROOT / "cpp" / "policy",
+        REPO_ROOT / "cpp" / "path2_staged" / "wave17-bm1-criticrouter",
         REPO_ROOT / "cpp" / "path2_staged" / "wave18-multi-victory",
     )
     for d in checked_dirs:

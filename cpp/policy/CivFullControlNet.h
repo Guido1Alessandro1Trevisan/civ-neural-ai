@@ -761,6 +761,7 @@ struct WorldEncodeCache {
     bool        mem_commit_pending;
     int32_t     mem_committed_turn;
     float       plan_probs[NUM_PLAN_CATS];
+    float       pma_out[MAX_D_MODEL]; // Cached PMA summary from EncodeWorld (used by optional ValueCriticHead)
     // V24 multi-turn [PLAN] persistence state (used ONLY when CIV5_FC_V24_PLAN_PERSIST=1)
     int32_t     plan_turns_held;
     bool        plan_initialized;
@@ -858,6 +859,7 @@ struct WorldEncodeCache {
         for (int i = 0; i < NUM_PLAN_CATS; ++i) {
             plan_probs[i] = 1.0f / static_cast<float>(NUM_PLAN_CATS);
         }
+        std::memset(pma_out, 0, sizeof(pma_out));
         plan_turns_held     = 0;
         plan_initialized    = false;
         last_major_wars     = -1;
@@ -2142,16 +2144,22 @@ public:
     bool EncodeWorld(const WorldTokenSnapshot64& snap,
                      WorldEncodeCache& cache,
                      bool update_turn_mem = true,
-                     bool defer_mem_commit = false) const {
+                     bool defer_mem_commit = false,
+                     bool force_no_plan_persist = false,
+                     bool skip_action_kv_preproj = false) const {
         if (!m_loaded) return false;
-        return EncodeWorldWithScratch(snap, cache, m_scratch, update_turn_mem, defer_mem_commit);
+        return EncodeWorldWithScratch(
+            snap, cache, m_scratch, update_turn_mem, defer_mem_commit,
+            force_no_plan_persist, skip_action_kv_preproj);
     }
 
     bool EncodeWorldWithScratch(const WorldTokenSnapshot64& snap,
                                 WorldEncodeCache& cache,
                                 InferenceScratch& sc,
                                 bool update_turn_mem = true,
-                                bool defer_mem_commit = false) const {
+                                bool defer_mem_commit = false,
+                                bool force_no_plan_persist = false,
+                                bool skip_action_kv_preproj = false) const {
         if (!m_loaded) return false;
 
         const int d    = static_cast<int>(m_hdr.d_model);
@@ -2214,7 +2222,7 @@ public:
         kernels::Gemv(m_ptrs.mem_to_tok_w, cache.mem, m_ptrs.mem_to_tok_b, sc.x_buf[SLOT_MEM], d, dm);
 
         // Differentiable [PLAN] token at slot 2 from [EMP]_raw || mem_prev
-        const bool planPersist = v24_config::IsPlanPersistEnabled();
+        const bool planPersist = (!force_no_plan_persist) && v24_config::IsPlanPersistEnabled();
         if (!planPersist) {
             // Default v23 path: unconditional fresh [PLAN] recompute (100% bit-exact backwards compat).
             float plan_in[MAX_D_MODEL + MAX_D_MEM];
@@ -2486,7 +2494,7 @@ public:
         // action cross-attention reads live mem_next (exact 1:1 parity with pure_civformer.py::encode_world!).
         // Only commit mem_next -> cache.mem on true turn boundaries (update_turn_mem == true).
         float mem_next_tmp[MAX_D_MEM];
-        ComputeNextMemoryWithScratch(cache, sc, mem_next_tmp);
+        ComputeNextMemoryWithScratch(cache, sc, mem_next_tmp, cache.pma_out);
         std::memcpy(cache.mem_pending, mem_next_tmp, static_cast<size_t>(m_hdr.d_mem) * sizeof(float));
         if (update_turn_mem) {
             if (defer_mem_commit) {
@@ -2509,7 +2517,7 @@ public:
 
         // 5. Tier-1 Cache Pre-Projection of Cross-Attention K_ca / V_ca for all action layers!
         // Computes ca_kv(norm_ca_kv(H_world[i])) ONCE per dirty epoch via batched SgemmRowMajor.
-        if (m_hdr.arch_type == ARCH_PURE_CIVFORMER) {
+        if (!skip_action_kv_preproj && m_hdr.arch_type == ARCH_PURE_CIVFORMER) {
             for (int l = 0; l < na; ++l) {
                 const ActionAttnLayerPtrs& al = m_ptrs.a_attn[l];
                 const float* W_ca_k = al.ca_kv_w;
@@ -2556,7 +2564,10 @@ public:
         std::memcpy(cache.mem, mem_next_tmp, static_cast<size_t>(m_hdr.d_mem) * sizeof(float));
     }
 
-    void ComputeNextMemoryWithScratch(const WorldEncodeCache& cache, InferenceScratch& sc, float* out_mem) const {
+    void ComputeNextMemoryWithScratch(const WorldEncodeCache& cache,
+                                      InferenceScratch& sc,
+                                      float* out_mem,
+                                      float* out_pma = NULL) const {
         const int d  = static_cast<int>(m_hdr.d_model);
         const int nh = static_cast<int>(m_hdr.n_heads);
         const int dh = d / nh;
@@ -2614,6 +2625,10 @@ public:
             std::memcpy(wm2, sc.world_mean, static_cast<size_t>(d) * sizeof(float));
             std::memcpy(wm2 + d, sc.world_max, static_cast<size_t>(d) * sizeof(float));
             kernels::Gemv(m_ptrs.ds_summary_w, wm2, m_ptrs.ds_summary_b, sc.pma_out, d, 2 * d);
+        }
+
+        if (out_pma != NULL) {
+            std::memcpy(out_pma, sc.pma_out, static_cast<size_t>(d) * sizeof(float));
         }
 
         // Standard PyTorch GRUCell: r, z, n (reads cache.mem_prev_used for 100% C++<->Python parity!)
@@ -4202,6 +4217,217 @@ inline int ResolveCandidatePointerTyped(const WorldEncodeCache& cache,
     }
 }
 
+struct CvcrHeaderV1 {
+    char     magic[4];    // "CVCR"
+    uint32_t version;     // 1
+    uint32_t in_dim;      // 2*d_model + d_mem + 12 (332)
+    uint32_t hidden_dim;  // 256
+    uint32_t has_cap50;   // 1 if cap_risk_50t_head is present
+    uint32_t reserved[3]; // 0
+};
+
+// Strictly human-FoW-invariant Value + CapRisk MLP head (1:1 FP32 parity with
+// scripts/fc_train_value_critic.py::PureCivFormerValueCritic). Zero heap allocations
+// during Evaluate(); 100% inert when CIV5_FC_CRITIC_HEAD is unset.
+class ValueCriticHead {
+public:
+    static const int MAX_IN_DIM  = 2 * MAX_D_MODEL + MAX_D_MEM + NUM_PLAN_CATS + 2;
+    static const int MAX_HID_DIM = 1024;
+
+    ValueCriticHead()
+        : m_loaded(false), m_inDim(0), m_hidDim(0), m_hasCap50(false) {
+        std::memset(&m_ptrs, 0, sizeof(m_ptrs));
+    }
+
+    bool IsLoaded() const { return m_loaded; }
+    bool HasCap50() const { return m_loaded && m_hasCap50; }
+    int InDim() const { return m_inDim; }
+    int HiddenDim() const { return m_hidDim; }
+
+    void Unload() {
+        m_loaded = false;
+        m_inDim = 0;
+        m_hidDim = 0;
+        m_hasCap50 = false;
+        m_weights.clear();
+        std::memset(&m_ptrs, 0, sizeof(m_ptrs));
+    }
+
+    bool LoadFromFile(const std::string& path) {
+        Unload();
+        std::FILE* fp = std::fopen(path.c_str(), "rb");
+        if (fp == NULL) return false;
+        CvcrHeaderV1 hdr;
+        std::memset(&hdr, 0, sizeof(hdr));
+        if (std::fread(&hdr, sizeof(hdr), 1u, fp) != 1u ||
+            std::memcmp(hdr.magic, "CVCR", 4) != 0 || hdr.version != 1u) {
+            std::fclose(fp);
+            return false;
+        }
+        if (hdr.in_dim == 0u || hdr.in_dim > static_cast<uint32_t>(MAX_IN_DIM) ||
+            hdr.hidden_dim == 0u || hdr.hidden_dim > static_cast<uint32_t>(MAX_HID_DIM) ||
+            (hdr.has_cap50 != 0u && hdr.has_cap50 != 1u)) {
+            std::fclose(fp);
+            return false;
+        }
+        const size_t inD  = static_cast<size_t>(hdr.in_dim);
+        const size_t hidD = static_cast<size_t>(hdr.hidden_dim);
+        size_t totalFloats =
+            (2u * inD) +                     // in_norm w, b
+            (hidD * inD + hidD) +            // fc1 w, b
+            (2u * hidD) +                    // norm1 w, b
+            (hidD * hidD + hidD) +           // fc2 w, b
+            (2u * hidD) +                    // norm2 w, b
+            (hidD + 1u) +                    // win_head w, b
+            (hidD + 1u);                     // cap_risk_head w, b
+        if (hdr.has_cap50 == 1u) {
+            totalFloats += (hidD + 1u);      // cap_risk_50t_head w, b
+        }
+        m_weights.resize(totalFloats);
+        if (std::fread(m_weights.data(), sizeof(float), totalFloats, fp) != totalFloats) {
+            std::fclose(fp);
+            Unload();
+            return false;
+        }
+        char extraByte = 0;
+        if (std::fread(&extraByte, 1u, 1u, fp) != 0u) {
+            // Trailing unexpected bytes: fail closed.
+            std::fclose(fp);
+            Unload();
+            return false;
+        }
+        std::fclose(fp);
+        size_t off = 0;
+        auto take = [&](size_t n) -> const float* {
+            const float* p = m_weights.data() + off;
+            off += n;
+            return p;
+        };
+        m_ptrs.in_norm_w = take(inD);
+        m_ptrs.in_norm_b = take(inD);
+        m_ptrs.fc1_w     = take(hidD * inD);
+        m_ptrs.fc1_b     = take(hidD);
+        m_ptrs.norm1_w   = take(hidD);
+        m_ptrs.norm1_b   = take(hidD);
+        m_ptrs.fc2_w     = take(hidD * hidD);
+        m_ptrs.fc2_b     = take(hidD);
+        m_ptrs.norm2_w   = take(hidD);
+        m_ptrs.norm2_b   = take(hidD);
+        m_ptrs.win_w     = take(hidD);
+        m_ptrs.win_b     = take(1u);
+        m_ptrs.cap20_w   = take(hidD);
+        m_ptrs.cap20_b   = take(1u);
+        if (hdr.has_cap50 == 1u) {
+            m_ptrs.cap50_w = take(hidD);
+            m_ptrs.cap50_b = take(1u);
+        } else {
+            m_ptrs.cap50_w = NULL;
+            m_ptrs.cap50_b = NULL;
+        }
+        m_inDim    = static_cast<int>(hdr.in_dim);
+        m_hidDim   = static_cast<int>(hdr.hidden_dim);
+        m_hasCap50 = (hdr.has_cap50 == 1u);
+        m_loaded   = true;
+        return true;
+    }
+
+    static void LayerNormF(const float* x, const float* w, const float* b, float* y, int n) {
+        double mean = 0.0;
+        for (int i = 0; i < n; ++i) mean += static_cast<double>(x[i]);
+        mean /= static_cast<double>(n);
+        double var = 0.0;
+        for (int i = 0; i < n; ++i) {
+            const double d = static_cast<double>(x[i]) - mean;
+            var += d * d;
+        }
+        var /= static_cast<double>(n);
+        const float invStd = static_cast<float>(1.0 / std::sqrt(var + 1e-5));
+        const float meanF  = static_cast<float>(mean);
+        for (int i = 0; i < n; ++i) {
+            y[i] = (x[i] - meanF) * invStd * w[i] + b[i];
+        }
+    }
+
+    bool Evaluate(const WorldEncodeCache& cCache,
+                  int d_model,
+                  int d_mem,
+                  int n_plans,
+                  int turn,
+                  int diff_id,
+                  float* out_win_logit,
+                  float* out_cap20_logit,
+                  float* out_cap50_logit) const {
+        if (!m_loaded || !cCache.has_encoded) return false;
+        const int expectedIn = 2 * d_model + d_mem + n_plans + 2;
+        if (expectedIn != m_inDim || m_inDim > MAX_IN_DIM || m_hidDim > MAX_HID_DIM) return false;
+
+        float feat[MAX_IN_DIM];
+        int p = 0;
+        for (int i = 0; i < d_model; ++i) feat[p++] = cCache.H_world[SLOT_EMP][i];
+        for (int i = 0; i < d_model; ++i) feat[p++] = cCache.pma_out[i];
+        for (int i = 0; i < d_mem; ++i)   feat[p++] = cCache.mem_pending[i];
+        for (int i = 0; i < n_plans; ++i) feat[p++] = cCache.plan_probs[i];
+        feat[p++] = static_cast<float>(turn) / 330.0f;
+        feat[p++] = static_cast<float>(diff_id) / 7.0f;
+
+        float x0[MAX_IN_DIM];
+        float t1[MAX_HID_DIM];
+        float h1[MAX_HID_DIM];
+        float t2[MAX_HID_DIM];
+        float h2[MAX_HID_DIM];
+
+        LayerNormF(feat, m_ptrs.in_norm_w, m_ptrs.in_norm_b, x0, m_inDim);
+        kernels::Gemv(m_ptrs.fc1_w, x0, m_ptrs.fc1_b, t1, m_hidDim, m_inDim);
+        LayerNormF(t1, m_ptrs.norm1_w, m_ptrs.norm1_b, h1, m_hidDim);
+        for (int i = 0; i < m_hidDim; ++i) h1[i] = detail::SiLUF(h1[i]);
+
+        kernels::Gemv(m_ptrs.fc2_w, h1, m_ptrs.fc2_b, t2, m_hidDim, m_hidDim);
+        LayerNormF(t2, m_ptrs.norm2_w, m_ptrs.norm2_b, h2, m_hidDim);
+        for (int i = 0; i < m_hidDim; ++i) h2[i] = h1[i] + detail::SiLUF(h2[i]);
+
+        auto dot1 = [&](const float* w, const float* b) -> float {
+            double s = static_cast<double>(b[0]);
+            for (int i = 0; i < m_hidDim; ++i) s += static_cast<double>(w[i]) * static_cast<double>(h2[i]);
+            return static_cast<float>(s);
+        };
+        if (out_win_logit != NULL)   *out_win_logit   = dot1(m_ptrs.win_w, m_ptrs.win_b);
+        if (out_cap20_logit != NULL) *out_cap20_logit = dot1(m_ptrs.cap20_w, m_ptrs.cap20_b);
+        if (out_cap50_logit != NULL) {
+            *out_cap50_logit = (m_hasCap50 && m_ptrs.cap50_w != NULL)
+                                   ? dot1(m_ptrs.cap50_w, m_ptrs.cap50_b)
+                                   : -30.0f;
+        }
+        return true;
+    }
+
+private:
+    struct Ptrs {
+        const float* in_norm_w;
+        const float* in_norm_b;
+        const float* fc1_w;
+        const float* fc1_b;
+        const float* norm1_w;
+        const float* norm1_b;
+        const float* fc2_w;
+        const float* fc2_b;
+        const float* norm2_w;
+        const float* norm2_b;
+        const float* win_w;
+        const float* win_b;
+        const float* cap20_w;
+        const float* cap20_b;
+        const float* cap50_w;
+        const float* cap50_b;
+    };
+
+    bool               m_loaded;
+    int                m_inDim;
+    int                m_hidDim;
+    bool               m_hasCap50;
+    std::vector<float> m_weights;
+    Ptrs               m_ptrs;
+};
+
 class FullControlNetRuntime {
 public:
     static FullControlNetRuntime& Instance() {
@@ -4238,6 +4464,68 @@ public:
                 m_ensCaches[e][i].Reset();
             }
         }
+        if (m_criticCaches) {
+            for (int i = 0; i < CivFC::MAX_SEATS; ++i) {
+                m_criticCaches[i].Reset();
+            }
+        }
+        for (int i = 0; i < CivFC::MAX_SEATS; ++i) {
+            m_criticActive[i]     = false;
+            m_criticLastCap50[i]  = 0.0f;
+            m_criticEvalCount[i]  = 0ULL;
+            m_criticRouteCount[i] = 0ULL;
+        }
+    }
+
+    bool EvaluateCriticForSeat(const WorldEncodeCache& primaryCache,
+                               int seat,
+                               int turn,
+                               float* out_win_logit,
+                               float* out_cap20_logit,
+                               float* out_cap50_logit,
+                               bool* out_active = NULL) {
+        if (!m_criticEncoder.IsLoaded() || !m_criticHead.IsLoaded() || !m_criticCaches) {
+            return false;
+        }
+        const int seatIdx = (seat >= 0 && seat < CivFC::MAX_SEATS) ? seat : 0;
+        WorldEncodeCache& cCache = m_criticCaches[seatIdx];
+        if (!cCache.has_encoded || cCache.last_epoch_id != primaryCache.last_epoch_id) {
+            const int dm = static_cast<int>(m_criticEncoder.Header().d_mem);
+            const int nCopy = (dm > 0 && dm <= MAX_D_MEM) ? dm : MAX_D_MEM;
+            std::memcpy(cCache.mem, primaryCache.mem_prev_used, static_cast<size_t>(nCopy) * sizeof(float));
+            if (!m_criticEncoder.EncodeWorld(
+                    primaryCache.snapshot, cCache,
+                    /*update_turn_mem=*/false,
+                    /*defer_mem_commit=*/false,
+                    /*force_no_plan_persist=*/true,
+                    /*skip_action_kv_preproj=*/true)) {
+                return false;
+            }
+        }
+        float wl = 0.0f, c20 = 0.0f, c50 = -30.0f;
+        if (!m_criticHead.Evaluate(
+                cCache,
+                static_cast<int>(m_criticEncoder.Header().d_model),
+                static_cast<int>(m_criticEncoder.Header().d_mem),
+                static_cast<int>(m_criticEncoder.Header().n_plans),
+                turn,
+                m_criticDiffId,
+                &wl, &c20, &c50)) {
+            return false;
+        }
+        const float cap50Prob = detail::SigmoidF(c50);
+        m_criticLastCap50[seatIdx] = cap50Prob;
+        ++m_criticEvalCount[seatIdx];
+        if (!m_criticActive[seatIdx]) {
+            if (cap50Prob >= m_criticThetaOn) m_criticActive[seatIdx] = true;
+        } else {
+            if (cap50Prob < m_criticThetaOff) m_criticActive[seatIdx] = false;
+        }
+        if (out_win_logit != NULL)   *out_win_logit   = wl;
+        if (out_cap20_logit != NULL) *out_cap20_logit = c20;
+        if (out_cap50_logit != NULL) *out_cap50_logit = c50;
+        if (out_active != NULL)      *out_active      = m_criticActive[seatIdx];
+        return true;
     }
 
     int EnsembleSize() const {
@@ -4432,6 +4720,17 @@ public:
                 m_ensCaches[e][i].Reset();
             }
         }
+        if (m_criticCaches) {
+            for (int i = 0; i < CivFC::MAX_SEATS; ++i) {
+                m_criticCaches[i].Reset();
+            }
+        }
+        for (int i = 0; i < CivFC::MAX_SEATS; ++i) {
+            m_criticActive[i]     = false;
+            m_criticLastCap50[i]  = 0.0f;
+            m_criticEvalCount[i]  = 0ULL;
+            m_criticRouteCount[i] = 0ULL;
+        }
 
         const char* weightsPathEnv = std::getenv("CIV5_FC_WEIGHTS");
         const std::string weightsPathStr = (weightsPathEnv != NULL && weightsPathEnv[0] != '\0')
@@ -4617,11 +4916,19 @@ public:
             cache.mem_committed_turn = ctx.turn;
         }
 
-        // Optional FoW-safe multi-policy probability/logit/war_switch ensemble (inert when CIV5_FC_ENSEMBLE_WEIGHTS is unset).
+        // Optional FoW-safe multi-policy probability/logit/war_switch/critic_router ensemble
+        // (100% inert when CIV5_FC_ENSEMBLE_WEIGHTS is unset).
         const bool useEnsemble = !self->m_ensModels.empty() && !(ctx.seat != 0 && self->m_oppModel.IsLoaded());
-        if (useEnsemble && (self->m_ensMode == ENS_WAR_SWITCH || self->m_ensMode == ENS_WAR_SWITCH_TACT)) {
-            // Strictly human-FoW-invariant dynamic war/peace specialist routing (BM1):
-            //   - Reads ONLY public EF_AT_WAR_COUNT (numMajorWars > 0; zero hidden state).
+        if (useEnsemble && (self->m_ensMode == ENS_WAR_SWITCH ||
+                            self->m_ensMode == ENS_WAR_SWITCH_TACT ||
+                            self->m_ensMode == ENS_CRITIC_ROUTER ||
+                            self->m_ensMode == ENS_CRITIC_ROUTER_TACT)) {
+            // Strictly human-FoW-invariant dynamic specialist routing (BM1):
+            //   - war_switch[_tact]: reads ONLY public EF_AT_WAR_COUNT (numMajorWars > 0).
+            //   - critic_router[_tact]: evaluates adopted ValueCriticHead on the exact same
+            //     FoW WorldTokenSnapshot64 (`cache.snapshot`) + `cache.mem_prev_used` once per
+            //     world epoch and routes to specialist[0] when `cap_risk_50t >= theta`
+            //     (with optional hysteresis `theta_off <= theta`). Zero hidden state!
             //   - Always keeps specialist[0] recurrent [MEM] synchronized across turn boundaries.
             const PureCivFormerInference& eModel = *self->m_ensModels[0];
             WorldEncodeCache& eCache = self->m_ensCaches[0][seatIdx];
@@ -4636,9 +4943,24 @@ public:
                 eCache.mem_commit_pending = false;
                 eCache.mem_committed_turn = ctx.turn;
             }
-            const bool atMajorWar = (cache.snapshot.feat[SLOT_EMP][CivFC::EF_AT_WAR_COUNT] > 0.0f);
+            bool routerTriggered = false;
+            if (self->m_ensMode == ENS_CRITIC_ROUTER || self->m_ensMode == ENS_CRITIC_ROUTER_TACT) {
+                WorldEncodeCache& cCache = self->m_criticCaches[seatIdx];
+                if (!cCache.has_encoded || cCache.last_epoch_id != cache.last_epoch_id) {
+                    float wl = 0.0f, c20 = 0.0f, c50 = -30.0f;
+                    bool actFlag = false;
+                    if (!self->EvaluateCriticForSeat(cache, seatIdx, ctx.turn, &wl, &c20, &c50, &actFlag)) {
+                        return false;
+                    }
+                }
+                routerTriggered = self->m_criticActive[seatIdx];
+            } else {
+                routerTriggered = (cache.snapshot.feat[SLOT_EMP][CivFC::EF_AT_WAR_COUNT] > 0.0f);
+            }
+            const bool isFullRoute =
+                (self->m_ensMode == ENS_WAR_SWITCH || self->m_ensMode == ENS_CRITIC_ROUTER);
             const bool routeToSpecialist =
-                atMajorWar && (self->m_ensMode == ENS_WAR_SWITCH || IsWarTactSubsystem(ctx.sub));
+                routerTriggered && (isFullRoute || IsWarTactSubsystem(ctx.sub));
             if (routeToSpecialist) {
                 if (num_cands <= MAX_CANDS) {
                     const ActionInputs& act = self->m_lastActionInputs[seatIdx];
@@ -4658,6 +4980,9 @@ public:
                     }
                 }
                 ++eCache.total_action_scores;
+                if (self->m_ensMode == ENS_CRITIC_ROUTER || self->m_ensMode == ENS_CRITIC_ROUTER_TACT) {
+                    ++self->m_criticRouteCount[seatIdx];
+                }
             }
         } else if (useEnsemble) {
             const size_t nExtra = self->m_ensModels.size();
@@ -4984,7 +5309,9 @@ private:
         ENS_PROB = 0,
         ENS_LOGIT = 1,
         ENS_WAR_SWITCH = 2,
-        ENS_WAR_SWITCH_TACT = 3
+        ENS_WAR_SWITCH_TACT = 3,
+        ENS_CRITIC_ROUTER = 4,
+        ENS_CRITIC_ROUTER_TACT = 5
     };
 
     static bool IsWarTactSubsystem(CivFC::Subsystem sub) {
@@ -5011,55 +5338,143 @@ private:
             m_ensMode = ENS_WAR_SWITCH;
         } else if (modeStr == "war_switch_tact" || modeStr == "WAR_SWITCH_TACT") {
             m_ensMode = ENS_WAR_SWITCH_TACT;
+        } else if (modeStr == "critic_router" || modeStr == "CRITIC_ROUTER") {
+            m_ensMode = ENS_CRITIC_ROUTER;
+        } else if (modeStr == "critic_router_tact" || modeStr == "CRITIC_ROUTER_TACT") {
+            m_ensMode = ENS_CRITIC_ROUTER_TACT;
         } else {
             m_ensMode = ENS_PROB;
         }
-        if (!forceReload && colonPaths == m_loadedEnsWeightsSpec) {
+        const bool needCritic =
+            !colonPaths.empty() &&
+            (m_ensMode == ENS_CRITIC_ROUTER || m_ensMode == ENS_CRITIC_ROUTER_TACT);
+        const char* criticEncEnv  = std::getenv("CIV5_FC_CRITIC_ENCODER");
+        const char* criticHeadEnv = std::getenv("CIV5_FC_CRITIC_HEAD");
+        const std::string criticEncStr =
+            (criticEncEnv != NULL && criticEncEnv[0] != '\0') ? std::string(criticEncEnv) : std::string();
+        const std::string criticHeadStr =
+            (criticHeadEnv != NULL && criticHeadEnv[0] != '\0') ? std::string(criticHeadEnv) : std::string();
+        const char* thetaEnv = std::getenv("CIV5_FC_CRITIC_THETA");
+        m_criticThetaOn = (thetaEnv != NULL && thetaEnv[0] != '\0')
+                              ? static_cast<float>(std::atof(thetaEnv))
+                              : 0.40f;
+        const char* thetaOffEnv = std::getenv("CIV5_FC_CRITIC_THETA_OFF");
+        m_criticThetaOff = (thetaOffEnv != NULL && thetaOffEnv[0] != '\0')
+                               ? static_cast<float>(std::atof(thetaOffEnv))
+                               : m_criticThetaOn;
+        if (m_criticThetaOff > m_criticThetaOn) m_criticThetaOff = m_criticThetaOn;
+        const char* diffEnv = std::getenv("CIV5_FC_CRITIC_DIFF_ID");
+        m_criticDiffId = (diffEnv != NULL && diffEnv[0] != '\0') ? std::atoi(diffEnv) : 3;
+        if (m_criticDiffId < 0) m_criticDiffId = 0;
+        if (m_criticDiffId > 7) m_criticDiffId = 7;
+
+        const bool ensSame = !forceReload && (colonPaths == m_loadedEnsWeightsSpec);
+        const bool criticSame = !forceReload &&
+                                (!needCritic
+                                     ? (!m_criticEncoder.IsLoaded() && !m_criticHead.IsLoaded())
+                                     : (m_criticEncoder.IsLoaded() && m_criticHead.IsLoaded() &&
+                                        criticEncStr == m_loadedCriticEncPath &&
+                                        criticHeadStr == m_loadedCriticHeadPath));
+        if (ensSame && criticSame) {
             return true;
         }
-        m_ensModels.clear();
-        m_ensCaches.clear();
-        m_loadedEnsWeightsSpec.clear();
-        if (colonPaths.empty()) {
-            return true;
-        }
-        std::vector<std::string> paths;
-        size_t start = 0;
-        while (start <= colonPaths.size()) {
-            size_t sep = colonPaths.find(':', start);
-            std::string tok = (sep == std::string::npos)
-                                  ? colonPaths.substr(start)
-                                  : colonPaths.substr(start, sep - start);
-            if (!tok.empty()) {
-                paths.push_back(tok);
+        if (!ensSame) {
+            m_ensModels.clear();
+            m_ensCaches.clear();
+            m_loadedEnsWeightsSpec.clear();
+            if (!colonPaths.empty()) {
+                std::vector<std::string> paths;
+                size_t start = 0;
+                while (start <= colonPaths.size()) {
+                    size_t sep = colonPaths.find(':', start);
+                    std::string tok = (sep == std::string::npos)
+                                          ? colonPaths.substr(start)
+                                          : colonPaths.substr(start, sep - start);
+                    if (!tok.empty()) {
+                        paths.push_back(tok);
+                    }
+                    if (sep == std::string::npos) break;
+                    start = sep + 1;
+                }
+                if (paths.size() > 7) {
+                    std::fprintf(stderr, "[FC-NET-FATAL] CIV5_FC_ENSEMBLE_WEIGHTS supports at most 7 extra models (got %zu)\n",
+                                 paths.size());
+                    return false;
+                }
+                for (size_t i = 0; i < paths.size(); ++i) {
+                    std::unique_ptr<PureCivFormerInference> mod(new PureCivFormerInference());
+                    if (!mod->LoadFromFile(paths[i])) {
+                        std::fprintf(stderr, "[FC-NET-FATAL] failed to load CIV5_FC_ENSEMBLE_WEIGHTS[%zu]: %s\n",
+                                     i, paths[i].c_str());
+                        m_ensModels.clear();
+                        m_ensCaches.clear();
+                        return false;
+                    }
+                    m_ensModels.push_back(std::move(mod));
+                    std::unique_ptr<WorldEncodeCache[]> caches(new WorldEncodeCache[CivFC::MAX_SEATS]);
+                    for (int s = 0; s < CivFC::MAX_SEATS; ++s) caches[s].Reset();
+                    m_ensCaches.push_back(std::move(caches));
+                }
+                m_loadedEnsWeightsSpec = colonPaths;
             }
-            if (sep == std::string::npos) break;
-            start = sep + 1;
         }
-        if (paths.size() > 7) {
-            std::fprintf(stderr, "[FC-NET-FATAL] CIV5_FC_ENSEMBLE_WEIGHTS supports at most 7 extra models (got %zu)\n",
-                         paths.size());
+        if (!needCritic) {
+            m_criticEncoder.Unload();
+            m_criticHead.Unload();
+            m_criticCaches.reset();
+            m_loadedCriticEncPath.clear();
+            m_loadedCriticHeadPath.clear();
+            return true;
+        }
+        if (criticEncStr.empty() || criticHeadStr.empty()) {
+            std::fprintf(stderr, "[FC-NET-FATAL] critic_router requires CIV5_FC_CRITIC_ENCODER and CIV5_FC_CRITIC_HEAD\n");
+            m_criticEncoder.Unload();
+            m_criticHead.Unload();
+            m_criticCaches.reset();
             return false;
         }
-        for (size_t i = 0; i < paths.size(); ++i) {
-            std::unique_ptr<PureCivFormerInference> mod(new PureCivFormerInference());
-            if (!mod->LoadFromFile(paths[i])) {
-                std::fprintf(stderr, "[FC-NET-FATAL] failed to load CIV5_FC_ENSEMBLE_WEIGHTS[%zu]: %s\n",
-                             i, paths[i].c_str());
-                m_ensModels.clear();
-                m_ensCaches.clear();
+        if (!criticSame) {
+            if (!m_criticEncoder.LoadFromFile(criticEncStr)) {
+                std::fprintf(stderr, "[FC-NET-FATAL] failed to load CIV5_FC_CRITIC_ENCODER: %s\n", criticEncStr.c_str());
+                m_criticEncoder.Unload();
+                m_criticHead.Unload();
+                m_criticCaches.reset();
                 return false;
             }
-            m_ensModels.push_back(std::move(mod));
-            std::unique_ptr<WorldEncodeCache[]> caches(new WorldEncodeCache[CivFC::MAX_SEATS]);
-            for (int s = 0; s < CivFC::MAX_SEATS; ++s) caches[s].Reset();
-            m_ensCaches.push_back(std::move(caches));
+            if (!m_criticHead.LoadFromFile(criticHeadStr) || !m_criticHead.HasCap50()) {
+                std::fprintf(stderr, "[FC-NET-FATAL] failed to load cap50 CIV5_FC_CRITIC_HEAD: %s\n", criticHeadStr.c_str());
+                m_criticEncoder.Unload();
+                m_criticHead.Unload();
+                m_criticCaches.reset();
+                return false;
+            }
+            m_criticCaches.reset(new WorldEncodeCache[CivFC::MAX_SEATS]);
+            for (int s = 0; s < CivFC::MAX_SEATS; ++s) {
+                m_criticCaches[s].Reset();
+                m_criticActive[s]     = false;
+                m_criticLastCap50[s]  = 0.0f;
+                m_criticEvalCount[s]  = 0ULL;
+                m_criticRouteCount[s] = 0ULL;
+            }
+            m_loadedCriticEncPath  = criticEncStr;
+            m_loadedCriticHeadPath = criticHeadStr;
         }
-        m_loadedEnsWeightsSpec = colonPaths;
         return true;
     }
 
-    FullControlNetRuntime() : m_recordSeat0Only(false), m_ensMode(ENS_PROB) {}
+    FullControlNetRuntime()
+        : m_recordSeat0Only(false),
+          m_ensMode(ENS_PROB),
+          m_criticThetaOn(0.40f),
+          m_criticThetaOff(0.40f),
+          m_criticDiffId(3) {
+        for (int i = 0; i < CivFC::MAX_SEATS; ++i) {
+            m_criticActive[i]     = false;
+            m_criticLastCap50[i]  = 0.0f;
+            m_criticEvalCount[i]  = 0ULL;
+            m_criticRouteCount[i] = 0ULL;
+        }
+    }
     FullControlNetRuntime(const FullControlNetRuntime&);
     FullControlNetRuntime& operator=(const FullControlNetRuntime&);
 
@@ -5073,6 +5488,18 @@ private:
     EnsembleMode           m_ensMode;
     std::vector<std::unique_ptr<PureCivFormerInference> > m_ensModels;
     std::vector<std::unique_ptr<WorldEncodeCache[]> >     m_ensCaches;
+    PureCivFormerInference              m_criticEncoder;
+    ValueCriticHead                     m_criticHead;
+    std::unique_ptr<WorldEncodeCache[]> m_criticCaches;
+    std::string                         m_loadedCriticEncPath;
+    std::string                         m_loadedCriticHeadPath;
+    float                               m_criticThetaOn;
+    float                               m_criticThetaOff;
+    int                                 m_criticDiffId;
+    bool                                m_criticActive[CivFC::MAX_SEATS];
+    float                               m_criticLastCap50[CivFC::MAX_SEATS];
+    uint64_t                            m_criticEvalCount[CivFC::MAX_SEATS];
+    uint64_t                            m_criticRouteCount[CivFC::MAX_SEATS];
     WorldEncodeCache       m_caches[CivFC::MAX_SEATS];
     ActionInputs           m_lastActionInputs[CivFC::MAX_SEATS];
     CachedActionKey        m_lastActionKeys[CivFC::MAX_SEATS];
