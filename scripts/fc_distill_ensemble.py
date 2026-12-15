@@ -309,15 +309,14 @@ def _adapt_world_feat_width(wf: torch.Tensor, model: PureCivFormer) -> torch.Ten
     return torch.cat([wf, pad], dim=-1)
 
 
-def _forward_full_batch(
-    model: PureCivFormer,
+def _prepare_batch_tensors(
     batch: Mapping[str, np.ndarray],
     idx: np.ndarray,
     *,
     device: torch.device,
-    use_bf16: bool,
     mem_prev_override: Optional[torch.Tensor] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> Dict[str, Any]:
+    """Slice numpy arrays, transfer to GPU, and unpack 2-bit relations ONCE per minibatch."""
     l_max = int(batch["world_feat"].shape[1])
     l_eff = int(np.max(batch["world_len"][idx])) if "world_len" in batch else l_max
     l_eff = max(1, min(l_max, l_eff))
@@ -326,10 +325,7 @@ def _forward_full_batch(
     true_cols = np.flatnonzero(np.any(cm_np, axis=0))
     k_eff = max(2, int(true_cols[-1]) + 1) if len(true_cols) > 0 else int(cm_np.shape[1])
 
-    wf = _adapt_world_feat_width(
-        torch.from_numpy(batch["world_feat"][idx, :l_eff]).to(device=device, dtype=torch.float32),
-        model,
-    )
+    wf = torch.from_numpy(batch["world_feat"][idx, :l_eff]).to(device=device, dtype=torch.float32)
     wt = torch.from_numpy(batch["world_type"][idx, :l_eff]).to(device=device, dtype=torch.long)
     wm = torch.from_numpy(batch["world_mask"][idx, :l_eff]).to(device=device, dtype=torch.bool)
     wqr = torch.from_numpy(batch["world_hex_qr"][idx, :l_eff]).to(device=device, dtype=torch.long)
@@ -350,32 +346,71 @@ def _forward_full_batch(
     cr = torch.from_numpy(batch["cand_rel_qr"][idx, :k_eff]).to(device=device, dtype=torch.long)
     cm = torch.from_numpy(cm_np[:, :k_eff]).to(device=device, dtype=torch.bool)
     mw = int(batch["map_w"][idx[0]]) if "map_w" in batch else 0
+    return {
+        "wf": wf,
+        "wt": wt,
+        "wm": wm,
+        "wqr": wqr,
+        "wrel": wrel,
+        "mp": mp,
+        "af": af,
+        "aqr": aqr,
+        "sid": sid,
+        "cf": cf,
+        "cv": cv,
+        "cp": cp,
+        "cr": cr,
+        "cm": cm,
+        "mw": mw,
+    }
 
+
+def _forward_full_prepared(
+    model: PureCivFormer,
+    prep: Mapping[str, Any],
+    *,
+    use_bf16: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    wf = _adapt_world_feat_width(prep["wf"], model)
+    device = wf.device
     with _autocast_ctx(device, use_bf16):
         H_world, mem_next, plan_probs = model.encode_world(
             wf,
-            world_type=wt,
-            world_mask=wm,
-            world_hex_qr=wqr,
-            world_rel=wrel,
-            mem_prev=mp,
-            map_w=mw,
+            world_type=prep["wt"],
+            world_mask=prep["wm"],
+            world_hex_qr=prep["wqr"],
+            world_rel=prep["wrel"],
+            mem_prev=prep["mp"],
+            map_w=prep["mw"],
         )
         logits = model.score_actions(
             H_world,
-            wm,
-            world_hex_qr=wqr,
-            act_feat=af,
-            act_qr=aqr,
-            sub_id=sid,
-            cand_feat=cf,
-            cand_verb=cv,
-            cand_ptr=cp,
-            cand_rel_qr=cr,
-            cand_mask=cm,
-            map_w=mw,
+            prep["wm"],
+            world_hex_qr=prep["wqr"],
+            act_feat=prep["af"],
+            act_qr=prep["aqr"],
+            sub_id=prep["sid"],
+            cand_feat=prep["cf"],
+            cand_verb=prep["cv"],
+            cand_ptr=prep["cp"],
+            cand_rel_qr=prep["cr"],
+            cand_mask=prep["cm"],
+            map_w=prep["mw"],
         )
-    return logits, cm, mem_next.float(), plan_probs.float()
+    return logits, prep["cm"], mem_next.float(), plan_probs.float()
+
+
+def _forward_full_batch(
+    model: PureCivFormer,
+    batch: Mapping[str, np.ndarray],
+    idx: np.ndarray,
+    *,
+    device: torch.device,
+    use_bf16: bool,
+    mem_prev_override: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    prep = _prepare_batch_tensors(batch, idx, device=device, mem_prev_override=mem_prev_override)
+    return _forward_full_prepared(model, prep, use_bf16=use_bf16)
 
 
 def _forward_logits_and_mem_batch(
@@ -458,30 +493,38 @@ def evaluate_student_against_ensemble(
             n = int(data["sub_id"].shape[0])
             for st in range(0, n, batch_size):
                 idx = np.arange(st, min(n, st + batch_size), dtype=np.int64)
-                if eval_mem_plan:
-                    s_logits, cm, s_mem, s_plan = _forward_full_batch(
-                        student, data, idx, device=device, use_bf16=use_bf16
-                    )
-                    t_full = [
-                        _forward_full_batch(t, data, idx, device=device, use_bf16=use_bf16)
-                        for t in teachers
-                    ]
-                    t_logits_list = [x[0] for x in t_full]
-                    t0_mem = t_full[0][2]
-                    t0_plan = t_full[0][3].clamp(min=1e-8)
-                    mem_mse_row = ((s_mem - t0_mem) ** 2).mean(dim=-1)
-                    mem_cos_row = F.cosine_similarity(s_mem, t0_mem, dim=-1, eps=1e-8)
-                    plan_kl_row = (t0_plan * (torch.log(t0_plan) - torch.log(s_plan.clamp(min=1e-8)))).sum(dim=-1).clamp(min=0.0)
-                    total_mem_mse += float(mem_mse_row.sum().item())
-                    total_mem_cos += float(mem_cos_row.sum().item())
-                    total_plan_kl += float(plan_kl_row.sum().item())
-                    total_aux_n += int(len(idx))
-                else:
+                if "world_feat" not in data:
                     s_logits, cm = _forward_logits_batch(student, data, idx, device=device, use_bf16=use_bf16)
                     t_logits_list = [
                         _forward_logits_batch(t, data, idx, device=device, use_bf16=use_bf16)[0]
                         for t in teachers
                     ]
+                else:
+                    prep = _prepare_batch_tensors(data, idx, device=device)
+                    if eval_mem_plan:
+                        s_logits, cm, s_mem, s_plan = _forward_full_prepared(
+                            student, prep, use_bf16=use_bf16
+                        )
+                        t_full = [
+                            _forward_full_prepared(t, prep, use_bf16=use_bf16)
+                            for t in teachers
+                        ]
+                        t_logits_list = [x[0] for x in t_full]
+                        t0_mem = t_full[0][2]
+                        t0_plan = t_full[0][3].clamp(min=1e-8)
+                        mem_mse_row = ((s_mem - t0_mem) ** 2).mean(dim=-1)
+                        mem_cos_row = F.cosine_similarity(s_mem, t0_mem, dim=-1, eps=1e-8)
+                        plan_kl_row = (t0_plan * (torch.log(t0_plan) - torch.log(s_plan.clamp(min=1e-8)))).sum(dim=-1).clamp(min=0.0)
+                        total_mem_mse += float(mem_mse_row.sum().item())
+                        total_mem_cos += float(mem_cos_row.sum().item())
+                        total_plan_kl += float(plan_kl_row.sum().item())
+                        total_aux_n += int(len(idx))
+                    else:
+                        s_logits, cm, _, _ = _forward_full_prepared(student, prep, use_bf16=use_bf16)
+                        t_logits_list = [
+                            _forward_full_prepared(t, prep, use_bf16=use_bf16)[0]
+                            for t in teachers
+                        ]
                 p_ens = compute_ensemble_prob_targets(t_logits_list, cm, teacher_mode=teacher_mode)
                 kl = compute_forward_kl_per_row(s_logits, p_ens, cm).cpu().numpy()
 
@@ -689,7 +732,7 @@ def train_distill_ensemble(
         ep_plan_kl = 0.0
         ep_rows = 0
         ep_steps = 0
-        for s_pos in shard_order.tolist():
+        for s_num, s_pos in enumerate(shard_order.tolist(), start=1):
             sp = train_shards[s_pos]
             data = load_non_singleton_rows_from_shard(
                 sp, max_rows=max_train_rows_per_shard, seed=int(seed) + ep * 100 + s_pos
@@ -704,10 +747,11 @@ def train_distill_ensemble(
                 idx = perm[st : min(n, st + batch_size)]
                 if len(idx) == 0:
                     continue
+                prep = _prepare_batch_tensors(data, idx, device=device)
                 with torch.no_grad():
                     if use_aux_align:
                         t_full = [
-                            _forward_full_batch(t, data, idx, device=device, use_bf16=use_bf16)
+                            _forward_full_prepared(t, prep, use_bf16=use_bf16)
                             for t in teachers
                         ]
                         t_logits_list = [x[0] for x in t_full]
@@ -715,23 +759,18 @@ def train_distill_ensemble(
                         t0_plan = t_full[0][3].clamp(min=1e-8)
                     else:
                         t_logits_list = [
-                            _forward_logits_batch(t, data, idx, device=device, use_bf16=use_bf16)[0]
+                            _forward_full_prepared(t, prep, use_bf16=use_bf16)[0]
                             for t in teachers
                         ]
                         t0_mem = None
                         t0_plan = None
                 opt.zero_grad(set_to_none=True)
-                if use_aux_align:
-                    s_logits, cm, s_mem, s_plan = _forward_full_batch(
-                        student, data, idx, device=device, use_bf16=use_bf16
-                    )
-                else:
-                    s_logits, cm = _forward_logits_batch(student, data, idx, device=device, use_bf16=use_bf16)
-                    s_mem = None
-                    s_plan = None
+                s_logits, cm, s_mem, s_plan = _forward_full_prepared(
+                    student, prep, use_bf16=use_bf16
+                )
                 p_ens = compute_ensemble_prob_targets(t_logits_list, cm, teacher_mode=teacher_mode)
                 kl_row = compute_forward_kl_per_row(s_logits, p_ens, cm)
-                subs = torch.from_numpy(data["sub_id"][idx]).to(device=device, dtype=torch.long).clamp(0, 15)
+                subs = prep["sid"].clamp(0, 15)
                 w_row = w_table_t[subs]
                 loss = (kl_row * w_row).sum() / w_row.sum().clamp(min=1e-6)
                 if float(mem_align_coef) > 0.0 and s_mem is not None and t0_mem is not None:
@@ -752,6 +791,12 @@ def train_distill_ensemble(
                 ep_rows += int(len(idx))
                 ep_loss += float(loss.item())
                 ep_kl += float(kl_row.mean().item())
+            if s_num % 10 == 0 or s_num == len(train_shards):
+                print(
+                    f"[distill:{eff_scope}] ep={ep}/{epochs} shard={s_num}/{len(train_shards)} "
+                    f"rows={ep_rows:,} train_kl={ep_kl/max(1,ep_steps):.5f} elapsed={time.time()-t0:.1f}s",
+                    flush=True,
+                )
 
         val_ev = evaluate_student_against_ensemble(
             student, teachers, val_shards,
@@ -763,6 +808,13 @@ def train_distill_ensemble(
             best_epoch = ep
             if is_fresh:
                 best_state_cpu = {k: v.detach().cpu().clone() for k, v in student.state_dict().items()}
+            try:
+                out_dir.mkdir(parents=True, exist_ok=True)
+                _stem = f"student_fresh_{fresh_init_arch}" if is_fresh else f"student_distill_{eff_scope}"
+                export_cvfc_binary(student.eval().cpu(), str(out_dir / f"{_stem}.cvfc"))
+                student.to(device)
+            except Exception as _exc:
+                print(f"[distill] warn: mid-run checkpoint export failed: {_exc}", flush=True)
         kl_red = (
             100.0 * (1.0 - val_ev["mean_kl"] / max(1e-9, baseline_eval["mean_kl"]))
             if baseline_eval["mean_kl"] > 0 else 0.0
