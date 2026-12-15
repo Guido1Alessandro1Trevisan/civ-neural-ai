@@ -2475,7 +2475,8 @@ class CurriculumScheduler:
     """
 
     STAGE_ORDER: Tuple[str, ...] = ("prince_king", "king_emperor", "emperor_deity")
-    VALID_STAGES: Tuple[str, ...] = ("prince_king", "king_breakthrough", "king_push", "king_only", "king_emperor", "emperor_deity", "all4_balanced")
+    DIFFICULTY_KEYS: Tuple[str, ...] = ("prince", "king", "emperor", "immortal", "deity")
+    VALID_STAGES: Tuple[str, ...] = ("prince_king", "king_breakthrough", "king_push", "king_only", "king_emperor", "emperor_immortal", "emperor_deity", "all4_balanced")
 
     STAGE_TARGET_WEIGHTS: Dict[str, Dict[str, float]] = {
         "prince_king": {"prince": 0.60, "king": 0.40, "emperor": 0.00, "deity": 0.00},
@@ -2483,6 +2484,7 @@ class CurriculumScheduler:
         "king_push": {"prince": 0.25, "king": 0.55, "emperor": 0.20, "deity": 0.00},
         "king_only": {"prince": 0.00, "king": 1.00, "emperor": 0.00, "deity": 0.00},
         "king_emperor": {"prince": 0.20, "king": 0.48, "emperor": 0.32, "deity": 0.00},
+        "emperor_immortal": {"prince": 0.20, "king": 0.00, "emperor": 0.35, "immortal": 0.35, "deity": 0.10},
         "emperor_deity": {"prince": 0.20, "king": 0.00, "emperor": 0.40, "deity": 0.40},
         "all4_balanced": {"prince": 0.35, "king": 0.25, "emperor": 0.20, "deity": 0.20},
     }
@@ -2527,7 +2529,7 @@ class CurriculumScheduler:
         self.stage: str = initial_stage
         self._weights: Dict[str, float] = self._target_weights_for_stage(initial_stage)
         self._history: Dict[str, Deque[int]] = {
-            d: deque(maxlen=self.window_size) for d in ("prince", "king", "emperor", "deity")
+            d: deque(maxlen=self.window_size) for d in self.DIFFICULTY_KEYS
         }
         self._transitions: List[Dict[str, Any]] = []
 
@@ -2538,7 +2540,7 @@ class CurriculumScheduler:
         return self._enforce_peaceful_floor(base)
 
     def _enforce_peaceful_floor(self, weights: Mapping[str, float]) -> Dict[str, float]:
-        keys = ("prince", "king", "emperor", "deity")
+        keys = self.DIFFICULTY_KEYS if float(weights.get("immortal", 0.0) or 0.0) > 0.0 else ("prince", "king", "emperor", "deity")
         out = {k: max(0.0, float(weights.get(k, 0.0))) for k in keys}
         total = sum(out.values())
         if total <= 0.0:
@@ -2700,7 +2702,7 @@ class CurriculumScheduler:
         a = self.smooth_alpha
         blended = {
             k: (1.0 - a) * self._weights.get(k, 0.0) + a * target.get(k, 0.0)
-            for k in ("prince", "king", "emperor", "deity")
+            for k in self.DIFFICULTY_KEYS
         }
         self._weights = self._enforce_peaceful_floor(blended)
         return self.current_mix()
@@ -2724,8 +2726,8 @@ class CurriculumScheduler:
         pick = r.random() * max(1e-9, total_rem)
         acc = 0.0
         chosen_diff = "prince"
-        for d in ("prince", "king", "emperor", "deity"):
-            acc += rem_weights[d]
+        for d in self.DIFFICULTY_KEYS:
+            acc += float(rem_weights.get(d, 0.0))
             if pick <= acc:
                 chosen_diff = d
                 break

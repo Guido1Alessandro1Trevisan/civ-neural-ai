@@ -2032,6 +2032,20 @@ def test_online_rl_ppo_default_all4_curriculum_and_noop_rollback_guard(tmp_path:
     assert mix_after.stage == "all4_balanced"
     assert mix_after.difficulty_weights["deity"] > 0.0
 
+    # 2b. emperor_immortal stage allocates dense-win-contrast Emperor+Immortal+Deity while preserving >=20% Prince/Archipelago
+    sched_ei = online_rl.CurriculumScheduler(initial_stage="emperor_immortal")
+    mix_ei = sched_ei.current_mix()
+    assert mix_ei.stage == "emperor_immortal"
+    assert mix_ei.difficulty_weights["prince"] >= 0.20
+    assert mix_ei.difficulty_weights["emperor"] == pytest.approx(0.35)
+    assert mix_ei.difficulty_weights["immortal"] == pytest.approx(0.35)
+    assert mix_ei.difficulty_weights["deity"] == pytest.approx(0.10)
+    mix_ei_after = sched_ei.update(prince_wr=0.40, king_wr=0.0, emperor_wr=0.2, deity_wr=0.0, iteration=1)
+    assert mix_ei_after.stage == "emperor_immortal"
+    assert mix_ei_after.difficulty_weights["immortal"] == pytest.approx(0.35)
+    sampled_diffs = {sched_ei.sample_game_spec(random.Random(100 + i))["difficulty"] for i in range(60)}
+    assert {"prince", "emperor", "immortal"}.issubset(sampled_diffs)
+
     # 3. Trainer rollback to epoch 0 MUST trip rollback rather than silently advancing accepted_steps
     work_dir = tmp_path / "noop_lin"
     init_cvfc = tmp_path / "init.cvfc"
