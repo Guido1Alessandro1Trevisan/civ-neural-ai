@@ -665,6 +665,29 @@ def compute_stream_pull_budget_caps(
     return poll_dec_cap, full_cap, scen_cap
 
 
+def compute_stream_prince_pull_budget_caps(
+    poll_target_decisions: int,
+    *,
+    max_prince_row_share: Optional[float] = None,
+) -> Tuple[int, int]:
+    """Return `(poll_prince_dec_budget_cap, poll_non_prince_dec_budget_cap)` (Bug #350).
+
+    When `max_prince_row_share` is active (e.g. `emperor_immortal` with `prince=0.20` and
+    `hold_complete_crn_groups=True`), fast Prince Archipelago K=4 chunks finish first and used to
+    fill the pooled `poll_dec_budget_cap` (450k-550k), returning `stop_vm/decision_budget_cap` for
+    all Emperor/Immortal/Deity chunks and deadlocking `_short_stream_merge` into `HALTED_STREAM_STALL`.
+    Separate Prince vs non-Prince pull budgets cap pure-Prince staging tightly while ALWAYS letting
+    Emperor/Immortal/Deity chunks pull.
+    """
+    if max_prince_row_share is None:
+        return 0, 0
+    t = max(1, int(poll_target_decisions))
+    p_share = max(0.05, min(0.95, float(max_prince_row_share)))
+    prince_cap = max(int(t * p_share * 1.5), int(t * p_share) + 40000)
+    non_prince_cap = max(int(t * (1.0 - p_share) * 2.0), int(t * (1.0 - p_share)) + 150000)
+    return prince_cap, non_prince_cap
+
+
 def decide_stream_chunk_pull_action(
     *,
     c_scen_dec: int,
@@ -679,8 +702,58 @@ def decide_stream_chunk_pull_action(
     poll_scen_dec_claimed: int,
     poll_scen_dec_claimed_fresh: int,
     poll_scen_dec_budget_cap: int,
+    c_prince_dec: int = 0,
+    c_non_prince_dec: int = 0,
+    max_prince_row_share: Optional[float] = None,
+    poll_prince_dec_claimed: int = 0,
+    poll_prince_dec_claimed_fresh: int = 0,
+    poll_prince_dec_budget_cap: int = 0,
+    poll_non_prince_dec_claimed: int = 0,
+    poll_non_prince_dec_budget_cap: int = 0,
 ) -> Tuple[str, str]:
-    """Decide whether to `'pull'`, `'skip'`, `'purge_remote'`, or `'stop_vm'` for a remote chunk (Bug #37)."""
+    """Decide whether to `'pull'`, `'skip'`, `'purge_remote'`, or `'stop_vm'` for a remote chunk (Bugs #37, #350)."""
+    use_prince_split = (
+        max_prince_row_share is not None
+        and int(poll_prince_dec_budget_cap) > 0
+        and int(poll_non_prince_dec_budget_cap) > 0
+    )
+
+    if max_scenario_row_share is not None and int(c_full_dec) <= 0:
+        # Pure-scenario chunk (`c_full_dec == 0` and `c_scen_dec > 0`):
+        scen_full = int(poll_scen_dec_claimed) >= int(poll_scen_dec_budget_cap)
+        scen_fresh_full = int(poll_scen_dec_claimed_fresh) >= int(poll_scen_dec_budget_cap)
+        if not scen_full:
+            return "pull", ""
+        if int(c_policy_iter) >= int(ref_policy_iter) and not scen_fresh_full:
+            return "pull", ""
+        if scen_fresh_full or int(c_policy_iter) < int(ref_policy_iter):
+            return "purge_remote", "excess_scenario_cap"
+        return "skip", "scenario_decision_budget_cap"
+
+    if use_prince_split:
+        prince_full = int(poll_prince_dec_claimed) >= int(poll_prince_dec_budget_cap)
+        prince_fresh_full = int(poll_prince_dec_claimed_fresh) >= int(poll_prince_dec_budget_cap)
+        non_prince_full = int(poll_non_prince_dec_claimed) >= int(poll_non_prince_dec_budget_cap)
+        scen_done = (max_scenario_row_share is None) or (
+            int(poll_scen_dec_claimed) >= int(poll_scen_dec_budget_cap)
+            and int(poll_scen_dec_claimed_fresh) >= int(poll_scen_dec_budget_cap)
+        )
+        # Non-Prince-bearing chunk (or unknown legacy diff breakdown): NEVER blocked by Prince saturation!
+        if int(c_non_prince_dec) > 0 or int(c_prince_dec) <= 0:
+            if not non_prince_full:
+                return "pull", ""
+            if prince_full and prince_fresh_full and scen_done:
+                return "stop_vm", "decision_budget_cap"
+            return "skip", "non_prince_decision_budget_cap"
+        # Pure-Prince chunk (`c_non_prince_dec == 0` and `c_prince_dec > 0`):
+        if not prince_full:
+            return "pull", ""
+        if int(c_policy_iter) >= int(ref_policy_iter) and not prince_fresh_full:
+            return "pull", ""
+        if prince_fresh_full or int(c_policy_iter) < int(ref_policy_iter):
+            return "purge_remote", "excess_prince_cap"
+        return "skip", "prince_decision_budget_cap"
+
     if max_scenario_row_share is None:
         if int(poll_dec_claimed) >= int(poll_dec_budget_cap):
             return "stop_vm", "decision_budget_cap"
@@ -690,21 +763,11 @@ def decide_stream_chunk_pull_action(
     scen_full = int(poll_scen_dec_claimed) >= int(poll_scen_dec_budget_cap)
     scen_fresh_full = int(poll_scen_dec_claimed_fresh) >= int(poll_scen_dec_budget_cap)
 
-    if int(c_full_dec) > 0:
-        if not full_full:
-            return "pull", ""
-        if scen_full and scen_fresh_full:
-            return "stop_vm", "decision_budget_cap"
-        return "skip", "full_decision_budget_cap"
-
-    # Pure-scenario chunk (`c_full_dec == 0` and `c_scen_dec > 0`):
-    if not scen_full:
+    if not full_full:
         return "pull", ""
-    if int(c_policy_iter) >= int(ref_policy_iter) and not scen_fresh_full:
-        return "pull", ""
-    if scen_fresh_full or int(c_policy_iter) < int(ref_policy_iter):
-        return "purge_remote", "excess_scenario_cap"
-    return "skip", "scenario_decision_budget_cap"
+    if scen_full and scen_fresh_full:
+        return "stop_vm", "decision_budget_cap"
+    return "skip", "full_decision_budget_cap"
 
 DEFAULT_OOM_SCORE_ADJ_PATH = Path("/proc/self/oom_score_adj")
 DEFAULT_WORKER_OOM_SCORE_ADJ = 1000
@@ -7925,20 +7988,34 @@ class OnlineRLLineage:
             max_prince_row_share=max_prince_row_share,
             max_scenario_row_share=max_scenario_row_share,
         )
+        poll_prince_dec_budget_cap, poll_non_prince_dec_budget_cap = compute_stream_prince_pull_budget_caps(
+            poll_target_decisions,
+            max_prince_row_share=max_prince_row_share,
+        )
         init_scen_claimed = 0
         init_scen_claimed_fresh = 0
         init_full_claimed = 0
+        init_prince_claimed = 0
+        init_prince_claimed_fresh = 0
+        init_non_prince_claimed = 0
         for _se in staged_entries:
             _sd, _fd = _entry_scenario_decisions(_se)
+            _pd, _npd = _entry_diff_decisions(_se)
             init_scen_claimed += int(_sd)
             init_full_claimed += int(_fd)
+            init_prince_claimed += int(_pd)
+            init_non_prince_claimed += int(_npd)
             _se_pit = int((_se.get("meta") or {}).get("policy_iter", 0) or 0)
             if _se_pit >= ref_policy_iter:
                 init_scen_claimed_fresh += int(_sd)
+                init_prince_claimed_fresh += int(_pd)
         poll_dec_claimed = [int(accumulated_decisions)]
         poll_full_dec_claimed = [int(init_full_claimed)]
         poll_scen_dec_claimed = [int(init_scen_claimed)]
         poll_scen_dec_claimed_fresh = [int(init_scen_claimed_fresh)]
+        poll_prince_dec_claimed = [int(init_prince_claimed)]
+        poll_prince_dec_claimed_fresh = [int(init_prince_claimed_fresh)]
+        poll_non_prince_dec_claimed = [int(init_non_prince_claimed)]
         max_staging_bytes = max(0, int(self.config.max_staging_bytes))
         min_controller_free_bytes = max(0, int(self.config.min_controller_free_bytes))
         staged_bytes = [int(initial_staged_bytes)]
@@ -7950,6 +8027,7 @@ class OnlineRLLineage:
             "peak_staged_plus_inflight_bytes": int(initial_staged_bytes),
             "min_observed_free_bytes": None,
             "excess_scenario_purged": 0,
+            "excess_prince_purged": 0,
         }
 
         def _poll_one_vm(vm_name: str, info: Mapping[str, Any]) -> Dict[str, Any]:
@@ -7966,6 +8044,8 @@ class OnlineRLLineage:
                 "foreign_chunk_ids": [],
                 "excess_scenario_dropped": 0,
                 "excess_scenario_chunk_ids": [],
+                "excess_prince_dropped": 0,
+                "excess_prince_chunk_ids": [],
                 "duplicate_skipped": 0,
                 "backpressured": False,
                 "ssh_unreachable": False,
@@ -8097,6 +8177,7 @@ class OnlineRLLineage:
 
                 c_dec = int(cmeta.get("decisions", 0) or 0)
                 c_scen_dec, c_full_dec = _entry_scenario_decisions({"decisions": c_dec, "meta": cmeta})
+                c_prince_dec, c_non_prince_dec = _entry_diff_decisions({"decisions": c_dec, "meta": cmeta})
                 c_is_fresh_scen = int(p_iter) >= int(ref_policy_iter)
                 est_chunk_bytes = _estimate_chunk_bytes(cmeta, c_dec)
                 local_npz_path = local_j_path.with_suffix(".npz")
@@ -8125,11 +8206,22 @@ class OnlineRLLineage:
                             poll_scen_dec_claimed=poll_scen_dec_claimed[0],
                             poll_scen_dec_claimed_fresh=poll_scen_dec_claimed_fresh[0],
                             poll_scen_dec_budget_cap=poll_scen_dec_budget_cap,
+                            c_prince_dec=c_prince_dec,
+                            c_non_prince_dec=c_non_prince_dec,
+                            max_prince_row_share=max_prince_row_share,
+                            poll_prince_dec_claimed=poll_prince_dec_claimed[0],
+                            poll_prince_dec_claimed_fresh=poll_prince_dec_claimed_fresh[0],
+                            poll_prince_dec_budget_cap=poll_prince_dec_budget_cap,
+                            poll_non_prince_dec_claimed=poll_non_prince_dec_claimed[0],
+                            poll_non_prince_dec_budget_cap=poll_non_prince_dec_budget_cap,
                         )
                         if pull_action != "pull":
                             stop_reason = budget_reason
                             if pull_action == "purge_remote":
-                                backpressure_state["excess_scenario_purged"] += 1
+                                if budget_reason == "excess_prince_cap":
+                                    backpressure_state["excess_prince_purged"] += 1
+                                else:
+                                    backpressure_state["excess_scenario_purged"] += 1
                         if not stop_reason and min_controller_free_bytes > 0:
                             try:
                                 du_free = int(shutil.disk_usage(staging_chunks_dir).free)
@@ -8175,14 +8267,21 @@ class OnlineRLLineage:
                                 # Do NOT break out of rem_jsons: keep scanning to purge remote stale/foreign/duplicate chunks!
                                 skip_pull_fresh = True
                             elif pull_action == "purge_remote":
-                                out["excess_scenario_dropped"] += 1
-                                out["excess_scenario_chunk_ids"].append(local_j_name)
+                                if stop_reason == "excess_prince_cap":
+                                    out["excess_prince_dropped"] += 1
+                                    out["excess_prince_chunk_ids"].append(local_j_name)
+                                else:
+                                    out["excess_scenario_dropped"] += 1
+                                    out["excess_scenario_chunk_ids"].append(local_j_name)
                         else:
                             poll_dec_claimed[0] += c_dec
                             poll_full_dec_claimed[0] += c_full_dec
                             poll_scen_dec_claimed[0] += c_scen_dec
+                            poll_prince_dec_claimed[0] += c_prince_dec
+                            poll_non_prince_dec_claimed[0] += c_non_prince_dec
                             if c_is_fresh_scen:
                                 poll_scen_dec_claimed_fresh[0] += c_scen_dec
+                                poll_prince_dec_claimed_fresh[0] += c_prince_dec
                             inflight_bytes[0] += est_chunk_bytes
                             cur_peak = staged_bytes[0] + inflight_bytes[0]
                             if cur_peak > backpressure_state["peak_staged_plus_inflight_bytes"]:
@@ -8207,8 +8306,11 @@ class OnlineRLLineage:
                             poll_dec_claimed[0] = max(0, poll_dec_claimed[0] - c_dec)
                             poll_full_dec_claimed[0] = max(0, poll_full_dec_claimed[0] - c_full_dec)
                             poll_scen_dec_claimed[0] = max(0, poll_scen_dec_claimed[0] - c_scen_dec)
+                            poll_prince_dec_claimed[0] = max(0, poll_prince_dec_claimed[0] - c_prince_dec)
+                            poll_non_prince_dec_claimed[0] = max(0, poll_non_prince_dec_claimed[0] - c_non_prince_dec)
                             if c_is_fresh_scen:
                                 poll_scen_dec_claimed_fresh[0] = max(0, poll_scen_dec_claimed_fresh[0] - c_scen_dec)
+                                poll_prince_dec_claimed_fresh[0] = max(0, poll_prince_dec_claimed_fresh[0] - c_prince_dec)
                             inflight_bytes[0] = max(0, inflight_bytes[0] - est_chunk_bytes)
                         out["error"] = f"{vm_name}:pull_chunk_npz_error:{type(exc).__name__}:{exc}"
                         continue
@@ -8217,8 +8319,11 @@ class OnlineRLLineage:
                             poll_dec_claimed[0] = max(0, poll_dec_claimed[0] - c_dec)
                             poll_full_dec_claimed[0] = max(0, poll_full_dec_claimed[0] - c_full_dec)
                             poll_scen_dec_claimed[0] = max(0, poll_scen_dec_claimed[0] - c_scen_dec)
+                            poll_prince_dec_claimed[0] = max(0, poll_prince_dec_claimed[0] - c_prince_dec)
+                            poll_non_prince_dec_claimed[0] = max(0, poll_non_prince_dec_claimed[0] - c_non_prince_dec)
                             if c_is_fresh_scen:
                                 poll_scen_dec_claimed_fresh[0] = max(0, poll_scen_dec_claimed_fresh[0] - c_scen_dec)
+                                poll_prince_dec_claimed_fresh[0] = max(0, poll_prince_dec_claimed_fresh[0] - c_prince_dec)
                             inflight_bytes[0] = max(0, inflight_bytes[0] - est_chunk_bytes)
                         try:
                             if local_npz_path.exists():
@@ -8391,6 +8496,10 @@ class OnlineRLLineage:
                         self._mark_chunks_consumed(
                             res["excess_scenario_chunk_ids"], iteration=iteration, reason="excess_scenario_remote"
                         )
+                    if res.get("excess_prince_chunk_ids"):
+                        self._mark_chunks_consumed(
+                            res["excess_prince_chunk_ids"], iteration=iteration, reason="excess_prince_remote"
+                        )
                     duplicate_chunks_skipped += int(res["duplicate_skipped"])
                     for entry in res["entries"]:
                         cid = str(entry["chunk_id"])
@@ -8530,6 +8639,7 @@ class OnlineRLLineage:
             "free_disk_floor_hits": int(backpressure_state["free_disk_floor_hits"]),
             "min_observed_free_bytes": backpressure_state["min_observed_free_bytes"],
             "excess_scenario_purged": int(backpressure_state["excess_scenario_purged"]),
+            "excess_prince_purged": int(backpressure_state["excess_prince_purged"]),
         }
 
         # If we stopped or timed out before hitting poll_target_decisions, keep pulled chunks staged for next cycle!

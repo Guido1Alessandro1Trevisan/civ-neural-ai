@@ -4327,6 +4327,129 @@ def test_bug345_immortal_deity_diff_id_telemetry_mapping(tmp_path: Path) -> None
         assert abs(shares[k] - 0.2) < 1e-5
 
 
+def test_bug350_prince_flood_pull_budget_never_starves_non_prince_chunks() -> None:
+    """Bug #350 regression (arb1270/arb1271 stream-stall deadlock):
+    When `max_prince_row_share` is active (e.g. `emperor_immortal` with `hold_complete_crn_groups`),
+    fast pure-Prince Archipelago chunks must be capped tightly and excess remote pure-Prince chunks
+    purged cleanly (`excess_prince_cap`), while Emperor/Immortal/Deity (`c_non_prince_dec > 0`)
+    chunks are ALWAYS pulled up to `non_prince_cap` even if total `poll_dec_claimed >= poll_dec_cap`.
+    """
+    import fc_online_rl as online_rl
+
+    poll_target = 220000
+    max_prince = 0.30
+    poll_cap, full_cap, scen_cap = online_rl.compute_stream_pull_budget_caps(
+        poll_target,
+        max_prince_row_share=max_prince,
+        max_scenario_row_share=None,
+    )
+    prince_cap, non_prince_cap = online_rl.compute_stream_prince_pull_budget_caps(
+        poll_target,
+        max_prince_row_share=max_prince,
+    )
+    assert prince_cap == 106000
+    assert non_prince_cap >= 300000
+
+    # Flood 20 fast pure-Prince chunks (30k each = 600k > poll_cap=550k):
+    dec_claimed = 0
+    prince_claimed = 0
+    prince_fresh_claimed = 0
+    non_prince_claimed = 0
+    pulled_prince = 0
+    purged_prince = 0
+    for _ in range(20):
+        act, reason = online_rl.decide_stream_chunk_pull_action(
+            c_scen_dec=0,
+            c_full_dec=30000,
+            c_policy_iter=0,
+            ref_policy_iter=0,
+            max_scenario_row_share=None,
+            poll_dec_claimed=dec_claimed,
+            poll_dec_budget_cap=poll_cap,
+            poll_full_dec_claimed=dec_claimed,
+            poll_full_dec_budget_cap=full_cap,
+            poll_scen_dec_claimed=0,
+            poll_scen_dec_claimed_fresh=0,
+            poll_scen_dec_budget_cap=scen_cap,
+            c_prince_dec=30000,
+            c_non_prince_dec=0,
+            max_prince_row_share=max_prince,
+            poll_prince_dec_claimed=prince_claimed,
+            poll_prince_dec_claimed_fresh=prince_fresh_claimed,
+            poll_prince_dec_budget_cap=prince_cap,
+            poll_non_prince_dec_claimed=non_prince_claimed,
+            poll_non_prince_dec_budget_cap=non_prince_cap,
+        )
+        if act == "pull":
+            pulled_prince += 1
+            dec_claimed += 30000
+            prince_claimed += 30000
+            prince_fresh_claimed += 30000
+        elif act == "purge_remote":
+            assert reason == "excess_prince_cap"
+            purged_prince += 1
+        else:
+            raise AssertionError(f"Unexpected action on pure-Prince flood: {act} ({reason})")
+
+    assert pulled_prince == 4
+    assert purged_prince == 16
+    assert prince_claimed == 120000
+
+    # Even if legacy carryover put poll_dec_claimed > poll_cap (exact arb1270 570k state),
+    # mixed and pure Emperor/Immortal/Deity chunks MUST still pull!
+    for c_p, c_np in [(28000, 16000), (0, 40000), (0, 45000)]:
+        act, reason = online_rl.decide_stream_chunk_pull_action(
+            c_scen_dec=0,
+            c_full_dec=c_p + c_np,
+            c_policy_iter=0,
+            ref_policy_iter=0,
+            max_scenario_row_share=None,
+            poll_dec_claimed=max(dec_claimed, poll_cap + 20000),
+            poll_dec_budget_cap=poll_cap,
+            poll_full_dec_claimed=max(dec_claimed, full_cap + 20000),
+            poll_full_dec_budget_cap=full_cap,
+            poll_scen_dec_claimed=0,
+            poll_scen_dec_claimed_fresh=0,
+            poll_scen_dec_budget_cap=scen_cap,
+            c_prince_dec=c_p,
+            c_non_prince_dec=c_np,
+            max_prince_row_share=max_prince,
+            poll_prince_dec_claimed=max(prince_claimed, 500000),
+            poll_prince_dec_claimed_fresh=max(prince_fresh_claimed, 500000),
+            poll_prince_dec_budget_cap=prince_cap,
+            poll_non_prince_dec_claimed=non_prince_claimed,
+            poll_non_prince_dec_budget_cap=non_prince_cap,
+        )
+        assert act == "pull", f"Non-Prince chunk MUST pull despite Prince saturation, got {act} ({reason})"
+        non_prince_claimed += c_np
+
+    # Once BOTH non-Prince and fresh Prince budgets are full, stop_vm fires cleanly.
+    act_done, reason_done = online_rl.decide_stream_chunk_pull_action(
+        c_scen_dec=0,
+        c_full_dec=40000,
+        c_policy_iter=0,
+        ref_policy_iter=0,
+        max_scenario_row_share=None,
+        poll_dec_claimed=poll_cap + 50000,
+        poll_dec_budget_cap=poll_cap,
+        poll_full_dec_claimed=full_cap + 50000,
+        poll_full_dec_budget_cap=full_cap,
+        poll_scen_dec_claimed=0,
+        poll_scen_dec_claimed_fresh=0,
+        poll_scen_dec_budget_cap=scen_cap,
+        c_prince_dec=0,
+        c_non_prince_dec=40000,
+        max_prince_row_share=max_prince,
+        poll_prince_dec_claimed=prince_cap,
+        poll_prince_dec_claimed_fresh=prince_cap,
+        poll_prince_dec_budget_cap=prince_cap,
+        poll_non_prince_dec_claimed=non_prince_cap,
+        poll_non_prince_dec_budget_cap=non_prince_cap,
+    )
+    assert (act_done, reason_done) == ("stop_vm", "decision_budget_cap")
+
+
+
 
 
 
