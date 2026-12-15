@@ -578,8 +578,8 @@ def test_level2_independent_research_critic_digest_and_strategic_autonomy(tmp_pa
     assert "strongest unrestricted legitimate agent" in prompt
     assert "strongest search-free neural agent" in prompt
     assert "Continuous Expert Iteration" in prompt
-    assert "+$300 diagnostic tranche" in prompt
-    assert "$262 scaling reserve" in prompt
+    assert "$1,550 cap / $20 hard floor" in prompt
+    assert "UNLOCKED" in prompt and "$20 hard floor" in prompt
     assert "HIGH-VELOCITY PARALLEL THROUGHPUT" in prompt
     assert "certify Wave 14 binary" not in prompt
 
@@ -651,9 +651,9 @@ def test_exp_queue_deterministic_dispatch_and_reserve_guard(tmp_path: Path) -> N
     # Unmet dependency -> nothing launched
     assert sup.dispatch_ready_queue_jobs(runs, tmp_path, {"remaining_budget_usd": 330.0}, budget_halt_lock_path=halt, spawner=fake_spawn) == []
 
-    # Dependency finished rc=0, but budget below locked $285 guard -> refused!
+    # Dependency finished rc=0, but budget below $20 hard floor guard -> refused!
     dep_rc.write_text("0\n", encoding="utf-8")
-    assert sup.dispatch_ready_queue_jobs(runs, tmp_path, {"remaining_budget_usd": 280.0}, budget_halt_lock_path=halt, spawner=fake_spawn) == []
+    assert sup.dispatch_ready_queue_jobs(runs, tmp_path, {"remaining_budget_usd": 15.0}, budget_halt_lock_path=halt, spawner=fake_spawn) == []
 
     # Budget safe & dependency rc=0 -> launched once, j_bad skipped (no pred_id)
     out = sup.dispatch_ready_queue_jobs(runs, tmp_path, {"remaining_budget_usd": 330.0}, budget_halt_lock_path=halt, spawner=fake_spawn)
@@ -1160,7 +1160,7 @@ def test_director_and_council_prompts_inject_method_roi_hyperband_and_causal_tri
         "guided_es",
         "rl_ppo_awr",
         "1550",
-        "$282",
+        "$20 hard floor",
     ):
         assert required_tok in dir_prompt, f"Missing {required_tok!r} in Director prompt"
 
@@ -1469,8 +1469,9 @@ def test_lab_efficiency_telemetry_bundling_and_anti_hype_prompt_injection(tmp_pa
     assert "DEV-DEITY CADENCE STALE" in prompt
     assert "Emperor+Immortal" in prompt
     assert "36-seed King Dev Panel" not in prompt
-    assert "Anti-Hype & Reserve-Lock Rule" in prompt
-    assert "$282" in prompt
+    assert "Anti-Hype Rule" in prompt
+    assert "$20 hard floor" in prompt
+    assert "PRIMARY OPERATIONAL METRIC" in prompt
     assert "p < 0.05" in prompt
     assert "n >= 100" in prompt
 
@@ -1658,6 +1659,55 @@ def test_arb11xx_paradigm_classifier_active_wave_suppression_compact_prompt_and_
     )
     assert res["dispatched"] is True
     assert councils_called == []
+
+
+def test_unlocked_reserve_floor_and_async_council_nonblocking(tmp_path: Path, monkeypatch) -> None:
+    cfg = _make_cfg(tmp_path, enable_councils=True, async_councils=True, min_dispatch_cooldown_sec=0.0)
+    assert cfg.runs_dir is not None and cfg.budget_halt_lock_path is not None
+
+    # Queue dispatches cleanly at remaining=$150 (above $20 floor) and blocks at remaining=$19
+    qpath = cfg.runs_dir / "exp_queue.jsonl"
+    qpath.write_text(
+        json.dumps({"id": "q_low", "pred_id": "p1", "cmd": "echo hi", "status": "queued"}) + "\n",
+        encoding="utf-8",
+    )
+    blocked = sup.dispatch_ready_queue_jobs(
+        cfg.runs_dir,
+        tmp_path,
+        {"remaining_budget_usd": 19.0},
+        budget_halt_lock_path=cfg.budget_halt_lock_path,
+        spawner=lambda *_a: 12345,
+    )
+    assert blocked == []
+    launched = sup.dispatch_ready_queue_jobs(
+        cfg.runs_dir,
+        tmp_path,
+        {"remaining_budget_usd": 150.0},
+        budget_halt_lock_path=cfg.budget_halt_lock_path,
+        spawner=lambda *_a: 12345,
+    )
+    assert len(launched) == 1 and launched[0]["id"] == "q_low"
+
+    # Async council reads already-completed report in <1ms without blocking and does not spawn on healthy routine turn
+    cdir = cfg.runs_dir / "council_reports"
+    cdir.mkdir(parents=True, exist_ok=True)
+    (cdir / "1797300000_scientific_research.json").write_text(
+        json.dumps({"kind": "scientific_research", "surface": "next", "seats": [], "stage2_cross_exam": {"S": "ASYNC_NOTE"}}),
+        encoding="utf-8",
+    )
+    spawned: List[str] = []
+    monkeypatch.setattr(sup, "_spawn_async_council", lambda **kw: spawned.append(kw["kind"]) or 9999)
+    seen_prompts: List[str] = []
+    res = sup.run_cycle(
+        cfg,
+        now_ts=1_797_300_100.0,
+        provider_runner=lambda _p, pr, *_a: (seen_prompts.append(pr) or True, "ok"),
+    )
+    assert res["dispatched"] is True
+    assert "ASYNC_NOTE" in seen_prompts[0]
+    assert "PRIMARY OPERATIONAL METRIC" in seen_prompts[0]
+    assert spawned == []  # Healthy routine turn: zero background council spawned
+
 
 
 

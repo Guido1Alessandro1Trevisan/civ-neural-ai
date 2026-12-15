@@ -88,6 +88,7 @@ class DirectorConfig:
     max_finished_age_hours: float = 24.0
     min_dispatch_cooldown_sec: float = 120.0
     enable_councils: bool = True
+    async_councils: bool = True
     enable_specialists: bool = True
 
     def __post_init__(self) -> None:
@@ -118,13 +119,13 @@ def dispatch_ready_queue_jobs(
     budget_state: Mapping[str, Any],
     *,
     budget_halt_lock_path: Path,
-    reserve_guard_usd: float = 285.0,
+    reserve_guard_usd: float = 20.0,
     now_ts: Optional[float] = None,
     spawner: Optional[Callable[[str, Path, Path], int]] = None,
 ) -> List[Dict[str, Any]]:
     """Deterministically launch ready preregistered jobs from `runs/exp_queue.jsonl` without waiting on LLM turns.
 
-    Fail-closed on BUDGET_HALT.lock, locked scaling reserve (`reserve_guard_usd=285.0`), missing `pred_id`,
+    Fail-closed on BUDGET_HALT.lock, hard reserve floor (`reserve_guard_usd=20.0`), missing `pred_id`,
     or unmet `depends_on` artifact/rc files. Uses an independent flock (`runs/exp_queue.lock`) so queued jobs
     dispatch in <100ms even while a 30-min Director turn holds `director_supervisor.lock`.
     """
@@ -685,6 +686,7 @@ def summarize_lab_efficiency_telemetry(
     budget_state: Optional[Mapping[str, Any]] = None,
     *,
     now_ts: Optional[float] = None,
+    registry_db: Optional[Path] = None,
 ) -> Dict[str, Any]:
     """Deterministically audit the lab's speed & dollar efficiency every cycle.
 
@@ -799,6 +801,44 @@ def summarize_lab_efficiency_telemetry(
         if not (str(res).lower() == "gpu" or str(res).lower().startswith(("civ5-rl-learner", "civ5-rl-gpu")))
     )
 
+    # 4. Primary operational North-Star metric: time & dollars since last verified PROMOTE
+    hours_since_last_promotion: Optional[float] = None
+    last_promo_tag: Optional[str] = None
+    db_p = registry_db or (runs_dir / "scientific_registry.db")
+    if db_p.is_file():
+        try:
+            conn = sqlite3.connect(str(db_p), timeout=3.0)
+            conn.row_factory = sqlite3.Row
+            try:
+                row = conn.execute(
+                    "SELECT tag, created_at FROM experiments WHERE UPPER(COALESCE(verdict, '')) = 'PROMOTE' "
+                    "ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                if row is not None:
+                    last_promo_tag = str(row["tag"] or "")
+                    ts_raw = row["created_at"]
+                    if isinstance(ts_raw, (int, float)) and float(ts_raw) > 0:
+                        hours_since_last_promotion = round(max(0.0, (now - float(ts_raw)) / 3600.0), 2)
+                    elif isinstance(ts_raw, str) and ts_raw.strip():
+                        try:
+                            import datetime as _dt
+                            dt_obj = _dt.datetime.fromisoformat(ts_raw.strip().replace("Z", "+00:00"))
+                            if dt_obj.tzinfo is None:
+                                dt_obj = dt_obj.replace(tzinfo=_dt.timezone.utc)
+                            hours_since_last_promotion = round(max(0.0, (now - dt_obj.timestamp()) / 3600.0), 2)
+                        except ValueError:
+                            pass
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            pass
+    spend_since_last_success_usd = 0.0
+    for r in reversed(resolves):
+        if r.get("succeeded") is True:
+            break
+        spend_since_last_success_usd += float(r.get("actual_cost_usd") or 0.0)
+    spend_since_last_success_usd = round(spend_since_last_success_usd, 2)
+
     return {
         "queued_total": queued_total,
         "queued_serial_eval_count": queued_serial_eval_count,
@@ -818,7 +858,82 @@ def summarize_lab_efficiency_telemetry(
         "active_gpu_tracks": active_gpu_tracks,
         "gpu_utilization_pct": gpu_utilization_pct,
         "active_cpu_claims": active_cpu_claims,
+        "last_promotion_tag": last_promo_tag,
+        "hours_since_last_promotion": hours_since_last_promotion,
+        "spend_since_last_success_usd": spend_since_last_success_usd,
     }
+
+
+def _load_unread_council_dossiers(runs_dir: Path, *, since_ts: float = 0.0, limit: int = 2) -> List[Dict[str, Any]]:
+    """Read recently completed background Council JSON dossiers in <1ms without blocking Director turns."""
+    out_dir = runs_dir / "council_reports"
+    if not out_dir.is_dir():
+        return []
+    found: List[Tuple[float, Dict[str, Any]]] = []
+    for p in out_dir.glob("*.json"):
+        try:
+            mt = p.stat().st_mtime
+        except OSError:
+            continue
+        if mt <= since_ts:
+            continue
+        obj = _load_json(p)
+        if obj and isinstance(obj, dict) and obj.get("kind"):
+            found.append((mt, obj))
+    found.sort(key=lambda x: x[0], reverse=True)
+    return [obj for _, obj in found[:max(1, int(limit))]]
+
+
+def _spawn_async_council(
+    *,
+    kind: str,
+    repo_dir: Path,
+    runs_dir: Path,
+    registry_db: Path,
+    cycle_idx: int,
+    context_summary: str,
+    surface: Optional[str],
+) -> Optional[int]:
+    """Launch an advisory Council in a detached background process so it NEVER blocks Director turns."""
+    ctx_dir = runs_dir / "council_reports"
+    ctx_dir.mkdir(parents=True, exist_ok=True)
+    ctx_file = ctx_dir / f".async_ctx_{kind}_{int(time.time())}.json"
+    write_json_atomic(
+        ctx_file,
+        {
+            "kind": kind,
+            "repo_dir": str(repo_dir),
+            "runs_dir": str(runs_dir),
+            "registry_db": str(registry_db),
+            "cycle_idx": int(cycle_idx),
+            "context_summary": str(context_summary),
+            "surface": surface,
+        },
+    )
+    runner_code = (
+        "import json, sys; from pathlib import Path; "
+        f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r}); "
+        "import fc_council_runner as c; "
+        f"p = Path({str(ctx_file)!r}); cfg = json.loads(p.read_text(encoding='utf-8')); "
+        "c.run_two_stage_council(kind=cfg['kind'], repo_dir=Path(cfg['repo_dir']), "
+        "runs_dir=Path(cfg['runs_dir']), registry_db=Path(cfg['registry_db']), "
+        "cycle_idx=int(cfg['cycle_idx']), context_summary=cfg['context_summary'], surface=cfg['surface']); "
+        "p.unlink(missing_ok=True)"
+    )
+    log_p = ctx_dir / f"async_{kind}.log"
+    try:
+        with log_p.open("a", encoding="utf-8") as fh:
+            proc = subprocess.Popen(
+                [sys.executable, "-c", runner_code],
+                cwd=str(repo_dir),
+                stdin=subprocess.DEVNULL,
+                stdout=fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            return int(proc.pid)
+    except OSError:
+        return None
 
 
 _ACTIVE_ONLINE_WAVE_MARKERS: Tuple[str, ...] = (
@@ -1222,6 +1337,9 @@ def build_director_prompt(
         "OBJECTIVE (Owner-Owned): Build the strongest legitimate vanilla-BNW Civ V AI to consistently beat Deity under strict FoW. "
         "Track TWO benchmarks separately: (1) strongest unrestricted legitimate agent (hybrid/search/planning/ES/RL all authorized) "
         "and (2) strongest search-free neural agent (PureCivFormer).",
+        f"PRIMARY OPERATIONAL METRIC: time & dollars per verified playing-strength improvement "
+        f"(hours_since_last_promo={le.get('hours_since_last_promotion')}, spend_since_last_success=${le.get('spend_since_last_success_usd', pt.get('spend_since_last_success_usd', 0.0))}). "
+        "Every experiment and process must justify itself against this metric.",
         "FULL STRATEGIC AUTONOMY (Director-Owned): Abandon stagnant configs, replace algorithms/architectures/curricula, challenge prior methods via controlled experiments, "
         "and invest in high-leverage paradigms (Continuous Expert Iteration, FoW-safe ISMCTS/planning, credit-assignment RL, Guided ES, non-Space victories). "
         "Escalate ONLY fundamental objectives, hard constraints (BNW/FoW/untouched panels), or new budget.",
@@ -1349,8 +1467,8 @@ def build_director_prompt(
         "For multi-gen ES climbs, pass `--keep-warm-sec 240` on gens 1..N-1 (`0` on final gen), `--pair-chunks 0`, `--max-invalid-seeds-per-pair 1..2`, and wire `fc_es_policy_opt.decide_es_step_action()`: "
         "2-gen smoke gate on unproven scopes only, 2-consecutive-declining-gen rollback & sigma damping, and skip `final_eval.sh` when `recommend_skip_final_eval` is True. "
         "Verify code fixes via `make verify` + Gate 0/1, commit & push `origin main`.",
-        "4. Hard Limits & Anti-Hype & Reserve-Lock Rule (Owner-Owned): $1,550 cap / $20 floor (+$300 diagnostic tranche + $200 top-up; $262 scaling reserve + $20 floor = $282 LOCKED). "
-        "NEVER unlock the $282 reserve or claim breakthrough/promotion from p >= 0.05, interim slices, or offline proxies: require standalone BM2 (temp=0) closed-loop PROMOTE (exact McNemar p < 0.05, paired CI_lo > 0, n >= 100 paired games, cp_leak == 0) plus non-sealed Dev-Deity check. "
+        "4. Hard Limits & Anti-Hype Rule (Owner-Owned): $1,550 cap / $20 hard floor (former $262 scaling reserve UNLOCKED by owner — full remaining balance down to the $20 floor is authorized). "
+        "NEVER claim breakthrough/promotion from p >= 0.05, interim slices, or offline proxies: require closed-loop PROMOTE (exact McNemar p < 0.05, paired CI_lo > 0, n >= 100 paired games, cp_leak == 0) plus non-sealed Dev-Deity check. "
         "Enforce vanilla BNW, zero cheating, local FoW cert (`passed: true`) before cloud launch, untouched promotion (`970001..970072`) & sealed Deity (`900001..900036`) panels. "
         "Append concise learnings to docs/LAB_BOOK.md and keep runs/HANDOFF.md under 150 lines (rolling summary, NOT append-only!).",
     ])
@@ -1507,6 +1625,7 @@ def run_cycle(
             cfg.runs_dir,
             budget_state,
             now_ts=now,
+            registry_db=cfg.registry_db,
         )
         method_roi_ledger = compute_method_roi_ledger(cfg.runs_dir)
         researcher_calibration = lab_mem.summarize_researcher_calibration(db_path=cfg.registry_db)
@@ -1528,6 +1647,7 @@ def run_cycle(
                 specialist_result = {"ran": [], "skipped": [], "error": f"{type(exc).__name__}:{exc}"}
 
         council_dossiers: List[Dict[str, Any]] = []
+        async_councils_spawned: List[str] = []
         if councils_to_run:
             c_fn = council_runner or council.run_two_stage_council
             spec_ctx = f" specialist_analysts={specialist_digest};" if specialist_digest else ""
@@ -1545,25 +1665,55 @@ def run_cycle(
                 f"new_bugs={[(b['id'], b['severity'], b['title']) for b in new_bugs]};{spec_ctx} "
                 f"READ docs/LAB_BOOK.md, docs/RESEARCH_TASTE.md, and docs/STRATEGY_REGISTRY.jsonl FIRST to avoid repeating documented dead ends and build on calibrated priors."
             )
-            def _run_one_council(c_kind: str) -> Dict[str, Any]:
-                try:
-                    return c_fn(
-                        kind=c_kind,
-                        repo_dir=cfg.repo_dir,
-                        runs_dir=cfg.runs_dir,
-                        registry_db=cfg.registry_db,
-                        cycle_idx=council_cycle_idx,
-                        context_summary=ctx_summary,
-                        surface=audit_surface if c_kind == "bug_hunting" else None,
-                    )
-                except Exception as exc:
-                    return {"kind": c_kind, "error": f"{type(exc).__name__}:{exc}"}
-
-            if len(councils_to_run) == 1:
-                council_dossiers.append(_run_one_council(councils_to_run[0]))
+            if cfg.async_councils and council_runner is None:
+                # Non-blocking background advisor: read already-completed dossiers in <1ms and spawn
+                # exception-only background reviews without ever delaying the Director turn.
+                last_read_ts = float(state.get("last_read_council_ts") or 0.0)
+                council_dossiers.extend(_load_unread_council_dossiers(cfg.runs_dir, since_ts=last_read_ts))
+                exception_trigger = bool(
+                    plateau_telemetry.get("plateau_pivot_required")
+                    or int(plateau_telemetry.get("recent_falsified_streak") or 0) >= 3
+                    or int(plateau_telemetry.get("recent_confounded_streak") or 0) >= 2
+                    or new_bugs
+                    or lab_efficiency.get("redundant_baseline_bundle_recommended")
+                    or progress_awareness.get("dev_deity_stale")
+                )
+                if exception_trigger:
+                    for c_kind in councils_to_run:
+                        pid = _spawn_async_council(
+                            kind=c_kind,
+                            repo_dir=cfg.repo_dir,
+                            runs_dir=cfg.runs_dir,
+                            registry_db=cfg.registry_db,
+                            cycle_idx=council_cycle_idx,
+                            context_summary=ctx_summary,
+                            surface=audit_surface if c_kind == "bug_hunting" else None,
+                        )
+                        if pid is not None:
+                            async_councils_spawned.append(f"{c_kind}:{pid}")
             else:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=len(councils_to_run)) as ex:
-                    council_dossiers.extend(ex.map(_run_one_council, councils_to_run))
+                def _run_one_council(c_kind: str) -> Dict[str, Any]:
+                    try:
+                        return c_fn(
+                            kind=c_kind,
+                            repo_dir=cfg.repo_dir,
+                            runs_dir=cfg.runs_dir,
+                            registry_db=cfg.registry_db,
+                            cycle_idx=council_cycle_idx,
+                            context_summary=ctx_summary,
+                            surface=audit_surface if c_kind == "bug_hunting" else None,
+                        )
+                    except Exception as exc:
+                        return {"kind": c_kind, "error": f"{type(exc).__name__}:{exc}"}
+
+                if len(councils_to_run) == 1:
+                    council_dossiers.append(_run_one_council(councils_to_run[0]))
+                else:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=len(councils_to_run)) as ex:
+                        council_dossiers.extend(ex.map(_run_one_council, councils_to_run))
+        elif cfg.enable_councils and cfg.async_councils and council_runner is None:
+            last_read_ts = float(state.get("last_read_council_ts") or 0.0)
+            council_dossiers.extend(_load_unread_council_dossiers(cfg.runs_dir, since_ts=last_read_ts))
 
         prompt = build_director_prompt(
             cfg,
@@ -1622,6 +1772,8 @@ def run_cycle(
             state["handled_waves"] = sorted(handled_waves | {w["sig"] for w in newly_finished})[-200:]
             state["handled_queue_jobs"] = sorted(handled_queue_jobs | {e["sig"] for e in new_queue_events})[-200:]
             state["handled_bugs"] = sorted(handled_bugs | {int(b["id"]) for b in new_bugs})[-200:]
+            if council_dossiers:
+                state["last_read_council_ts"] = now
             if councils_to_run:
                 state["council_cycle_idx"] = council_cycle_idx + 1
                 if "scientific_research" in councils_to_run:
@@ -1629,6 +1781,8 @@ def run_cycle(
                 state["last_council_reports"] = [
                     str(d.get("report_path") or d.get("error") or "") for d in council_dossiers
                 ]
+                if async_councils_spawned:
+                    state["last_async_councils_spawned"] = async_councils_spawned
                 any_degraded = any(
                     bool(d.get("error")) or bool((d.get("council_health") or {}).get("degraded"))
                     for d in council_dossiers

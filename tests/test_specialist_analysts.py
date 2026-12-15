@@ -367,10 +367,16 @@ def test_eval_control_budget_referee_confounders_kd_mirage_mcnemar_and_reserve(t
     assert d["statistical_power"]["paired_mcnemar"][0]["rescued"] == 10
     assert d["statistical_power"]["paired_mcnemar"][0]["mcnemar_p"] < 0.01
     assert d["promotion_readiness"]["L2_training_incumbent_ready"] is True
-    # Because L2 is ready, remaining=240 is allowed; verify breach when L2 is NOT ready:
+    # Former $262 reserve unlocked by owner; remaining=240 stays compliant while remaining=15 breaches $20 floor
     (runs / "eval_paired" / "eval_games.jsonl").unlink()
+    d_ok = spec.digest_eval_control_budget_referee(tmp_path, runs, registry_db=db)
+    assert d_ok["promotion_readiness"]["L2_training_incumbent_ready"] is False
+    assert d_ok["budget_compliance"]["reserve_262_compliant"] is True
+    (runs / "budget_state.json").write_text(
+        json.dumps({"total_budget_usd": 750.0, "remaining_budget_usd": 15.0, "reserve_floor_usd": 20.0}),
+        encoding="utf-8",
+    )
     d_breach = spec.digest_eval_control_budget_referee(tmp_path, runs, registry_db=db)
-    assert d_breach["promotion_readiness"]["L2_training_incumbent_ready"] is False
     assert d_breach["budget_compliance"]["reserve_262_compliant"] is False
     assert any(a["code"] == "RESERVE_262_BREACH_WITHOUT_L2_METHOD" for a in d_breach["alerts"])
 

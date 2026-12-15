@@ -101,7 +101,7 @@ BUDGET_TIERS_USD: Dict[str, float] = {
     "diagnostic_cap": 10.0,
     "tournament_cap": 25.0,
     "fullgame_transfer_cap": 50.0,
-    "winning_method_reserve": 262.0,
+    "winning_method_reserve": 20.0,  # Owner unlocked former $262 reserve; enforce only $20 hard floor
     "hard_reserve_floor": 20.0,
 }
 
