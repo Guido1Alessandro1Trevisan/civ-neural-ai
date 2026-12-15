@@ -355,6 +355,66 @@ def test_frontier_ensemble_pins_order_and_mode(tmp_path):
         _frontier_ensemble(env)
 
 
+def _check_frontier_ensemble_effect(
+    mode: str,
+    primary_decisions,
+    ens_decisions,
+    ens_worlds,
+) -> str:
+    """Verify ensemble observable-effect contract on the T0..T12 frontier replay.
+
+    Static modes (`prob`/`logit`) must differ from `primary` on the T0..T12 trace.
+    War-conditioned routers (`war_switch`/`war_switch_tact`) must match `primary`
+    identically during peace (`EF_AT_WAR_COUNT == 0`, zero peace dilution) and are
+    then checked for observable divergence on an active-war probe (`991022`).
+    """
+    m = str(mode or "prob").strip().lower()
+    if m in ("war_switch", "war_switch_tact"):
+        at_war = any(
+            getattr(w, "feat", None) is not None
+            and len(w.feat) > 0
+            and len(w.feat[0]) > 15
+            and float(w.feat[0, 15]) > 0.0
+            for w in (ens_worlds or ())
+        )
+        if not at_war:
+            assert cert._equal_objs(primary_decisions, ens_decisions), (
+                f"{m} altered peaceful decisions while EF_AT_WAR_COUNT==0"
+            )
+            return "needs_war_effect_probe"
+        assert not cert._equal_objs(primary_decisions, ens_decisions), (
+            f"no observable {m} effect despite active major war"
+        )
+        return "verified"
+    assert not cert._equal_objs(primary_decisions, ens_decisions), (
+        "no observable ensemble effect on frontier replay"
+    )
+    return "verified"
+
+
+def test_frontier_ensemble_effect_war_switch_contract():
+    from types import SimpleNamespace
+
+    class _W:
+        def __init__(self, war_cnt: float):
+            self.feat = np.zeros((1, 24), dtype=np.float32)
+            self.feat[0, 15] = war_cnt
+
+    same_a = [SimpleNamespace(act=1), SimpleNamespace(act=2)]
+    same_b = [SimpleNamespace(act=1), SimpleNamespace(act=2)]
+    diff_b = [SimpleNamespace(act=1), SimpleNamespace(act=3)]
+    with pytest.raises(AssertionError, match="no observable ensemble effect"):
+        _check_frontier_ensemble_effect("prob", same_a, same_b, [_W(0.0)])
+    assert _check_frontier_ensemble_effect("prob", same_a, diff_b, [_W(0.0)]) == "verified"
+    for ws_mode in ("war_switch", "war_switch_tact"):
+        assert _check_frontier_ensemble_effect(ws_mode, same_a, same_b, [_W(0.0)]) == "needs_war_effect_probe"
+        with pytest.raises(AssertionError, match="altered peaceful decisions"):
+            _check_frontier_ensemble_effect(ws_mode, same_a, diff_b, [_W(0.0)])
+        with pytest.raises(AssertionError, match="no observable"):
+            _check_frontier_ensemble_effect(ws_mode, same_a, same_b, [_W(0.25)])
+        assert _check_frontier_ensemble_effect(ws_mode, same_a, diff_b, [_W(0.25)]) == "verified"
+
+
 _CANONICAL_FRONTIER_PAIR = (55, 26, 54, 25)
 
 
@@ -470,6 +530,8 @@ end)
                     "CIV5_FC_MACRO_EPS",
                     "CIV5_FC_SEED",
                     "CIV5_FC_TEMP",
+                    "CIV5_FC_V18_CULTURE_OBS",
+                    "CIV5_FC_V18_CS_GIFT_UNCAP",
                 ):
                     if os.environ.get(knob) is not None:
                         env[knob] = os.environ[knob]
@@ -481,8 +543,41 @@ end)
                 if mode == "primary":
                     control = cert.read_cpp_fct1_stream(path)
                     assert control.decisions and streams[0].decisions
-                    assert not cert._equal_objs(control.decisions, streams[0].decisions), (
-                        "no observable ensemble effect on frontier replay")
+                    effect_status = _check_frontier_ensemble_effect(
+                        ensemble.get("CIV5_FC_ENSEMBLE_MODE", "prob"),
+                        control.decisions,
+                        streams[0].decisions,
+                        streams[0].worlds,
+                    )
+                    if effect_status == "needs_war_effect_probe":
+                        # Bug #342: war-conditioned routers are identical to primary during
+                        # T0..T12 peace; verify observable divergence during active major war.
+                        script.write_text("-- no-op war-effect probe\n")
+                        war_ctrl_path = sub_root / "war_primary.fct1"
+                        war_ens_path = sub_root / "war_ens.fct1"
+                        war_ctrl_env = dict(env, CIV5_FC_FCT1_PATH=str(war_ctrl_path),
+                                            CIV5_FC_RECORD_BC_PATH=str(sub_root / "war_primary" / "choices.jsonl"))
+                        war_ens_env = dict(war_ctrl_env, CIV5_FC_FCT1_PATH=str(war_ens_path),
+                                           CIV5_FC_RECORD_BC_PATH=str(sub_root / "war_ens" / "choices.jsonl"))
+                        war_ens_env.update(ensemble)
+                        r_wc = cert._run_local_game(
+                            sub_root / "war_primary", binary=Path(binary).resolve(), checkpoint=elite,
+                            seed=991022, map_name="Pangaea", turns=66, env_map=war_ctrl_env,
+                        )
+                        r_we = cert._run_local_game(
+                            sub_root / "war_ens", binary=Path(binary).resolve(), checkpoint=elite,
+                            seed=991022, map_name="Pangaea", turns=66, env_map=war_ens_env,
+                        )
+                        assert r_wc == {"rc": 0, "cp_leak": 0, "unhandled": 0}
+                        assert r_we == {"rc": 0, "cp_leak": 0, "unhandled": 0}
+                        wc_stream = cert.read_cpp_fct1_stream(war_ctrl_path)
+                        we_stream = cert.read_cpp_fct1_stream(war_ens_path)
+                        assert any(float(w.feat[0, 15]) > 0.0 for w in we_stream.worlds), (
+                            "war_effect probe 991022@66 did not enter active major war"
+                        )
+                        assert not cert._equal_objs(wc_stream.decisions, we_stream.decisions), (
+                            "no observable war_switch ensemble effect during active major war"
+                        )
                     continue
                 log = (work / "stderr.log").read_text()
                 if not all(f"frontier-verified-{t}" in log for t in (10, 11)):
