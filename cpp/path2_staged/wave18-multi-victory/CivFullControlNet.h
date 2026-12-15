@@ -6005,7 +6005,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
             const CvCity* pCity = ownCities[static_cast<size_t>(i)];
             const CvCityBuildings* pCB = (pCity != NULL) ? pCity->GetCityBuildings() : NULL;
             int cityTotalSlots = 0;
-            int cityFilledGW   = (pCB != NULL) ? std::max(0, pCB->GetNumGreatWorks()) : 0;
+            int cityFilledGW   = (pCB != NULL) ? std::max(0, pCB->GetNumGreatWorks(false)) : 0;
             bool cityHasGuild  = false;
             bool cityHasTMult  = false;
             if (pCB != NULL) {
@@ -6045,14 +6045,14 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         std::memset(hasTrWithPlayer, 0, sizeof(hasTrWithPlayer));
         std::memset(hasDipInPlayer, 0, sizeof(hasDipInPlayer));
         if (GC.getGame().GetGameTrade() != NULL) {
-            const std::vector<uint> trIndices = GC.getGame().GetGameTrade()->GetTradeConnectionsForPlayer(ePlayer);
-            for (size_t ti = 0; ti < trIndices.size(); ++ti) {
-                const int trIdx = static_cast<int>(trIndices[ti]);
-                const PlayerTypes eFrom = GC.getGame().GetGameTrade()->GetFromPlayer(trIdx);
-                const PlayerTypes eTo   = GC.getGame().GetGameTrade()->GetToPlayer(trIdx);
-                const PlayerTypes ePeer = (eFrom == ePlayer) ? eTo : ((eTo == ePlayer) ? eFrom : NO_PLAYER);
-                if (ePeer >= 0 && static_cast<int>(ePeer) < MAX_MAJOR_CIVS && ePeer != ePlayer) {
-                    hasTrWithPlayer[static_cast<int>(ePeer)] = true;
+            for (int i = 0; i < layout.n_opp; ++i) {
+                const int pid = metOppPids[static_cast<size_t>(i)];
+                if (pid >= 0 && pid < MAX_MAJOR_CIVS && pid != static_cast<int>(ePlayer)) {
+                    const PlayerTypes ePeer = static_cast<PlayerTypes>(pid);
+                    if (GC.getGame().GetGameTrade()->IsPlayerConnectedToPlayer(ePlayer, ePeer, false) ||
+                        GC.getGame().GetGameTrade()->IsPlayerConnectedToPlayer(ePeer, ePlayer, false)) {
+                        hasTrWithPlayer[pid] = true;
+                    }
                 }
             }
         }
@@ -6086,10 +6086,10 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
             const int pid = metOppPids[static_cast<size_t>(i)];
             const PlayerTypes eOther = static_cast<PlayerTypes>(pid);
             const CvPlayer& kOther   = GET_PLAYER(eOther);
-            const int ourAccum  = (pOwnCult != NULL) ? std::max(0, pOwnCult->GetInfluenceOn(eOther)) : 0;
-            const int theirCult = std::max(1, kOther.GetJONSCultureEverGenerated());
+            const int ourAccum  = (pOwnCult != NULL) ? std::max(0, pOwnCult->GetInfluenceOnTimes100(eOther) / 100) : 0;
+            const int theirCult = std::max(1, static_cast<int>(kOther.GetJONSCultureEverGeneratedTimes100() / 100LL));
             const int ourLvl    = (pOwnCult != NULL) ? std::max(0, static_cast<int>(pOwnCult->GetInfluenceLevel(eOther))) : 0;
-            const int ourEffPT  = (pOwnCult != NULL) ? std::max(0, pOwnCult->GetInfluencePerTurn(eOther)) : 0;
+            const int ourEffPT  = (pOwnCult != NULL) ? std::max(0, pOwnCult->GetInfluencePerTurnTimes100(eOther) / 100) : 0;
             const ReligionTypes otherMajRel = (kOther.GetReligions() != NULL)
                                                   ? kOther.GetReligions()->GetReligionInMostCities()
                                                   : NO_RELIGION;
