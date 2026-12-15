@@ -57,6 +57,28 @@ AWR_EXTRA_KEYS: Tuple[str, ...] = (
 )
 
 
+def parse_sub_mult_spec(spec: Optional[str], *, n_subs: int = 16) -> np.ndarray:
+    """Parse a comma-separated `sub_id:mult` specification (e.g. `12:12.0,14:4.0`) into a length-`n_subs` float32 array."""
+    arr = np.ones(int(n_subs), dtype=np.float32)
+    if not spec:
+        return arr
+    for raw in str(spec).split(","):
+        tok = raw.strip()
+        if not tok:
+            continue
+        if ":" not in tok:
+            raise ValueError(f"Invalid sub-mult token {tok!r}; expected 'sub_id:mult'")
+        k_s, v_s = tok.split(":", 1)
+        sid = int(k_s.strip())
+        mult = float(v_s.strip())
+        if not (0 <= sid < int(n_subs)):
+            raise ValueError(f"sub_id {sid} out of range [0, {n_subs})")
+        if not math.isfinite(mult) or mult < 0.0:
+            raise ValueError(f"Invalid multiplier {mult} for sub_id {sid}")
+        arr[sid] = float(mult)
+    return arr
+
+
 def _cosine_lr_scale(step: int, total_steps: int, warmup_steps: int) -> float:
     if step <= warmup_steps:
         return max(0.05, float(step) / max(1, warmup_steps))
@@ -465,6 +487,8 @@ def evaluate_critic_awr_holdout(
     total_kl_init = 0.0
     total_agree = 0
     total_n = 0
+    sub_kl_init_sum: Dict[int, float] = {}
+    sub_kl_init_cnt: Dict[int, int] = {}
     # Per (source_seed, episode_id) accumulate mean dlogp = logp_student - logp_init
     ep_dlogp_sum: Dict[Tuple[int, int, int], float] = {}
     ep_dlogp_cnt: Dict[Tuple[int, int, int], int] = {}
@@ -507,6 +531,13 @@ def evaluate_critic_awr_holdout(
                 total_kl_init += float(kl_init_row.sum().item())
                 total_agree += int((s_top1 == e_top1).sum().item())
                 total_n += int(len(idx))
+                sid_np = batch["sub_id"][idx]
+                kl_init_np = kl_init_row.detach().cpu().numpy()
+                for s_u in np.unique(sid_np).tolist():
+                    s_int = int(s_u)
+                    m_s = sid_np == s_u
+                    sub_kl_init_sum[s_int] = sub_kl_init_sum.get(s_int, 0.0) + float(kl_init_np[m_s].sum())
+                    sub_kl_init_cnt[s_int] = sub_kl_init_cnt.get(s_int, 0) + int(m_s.sum())
 
                 a = torch.from_numpy(batch["chosen_idx"][idx]).to(device=device, dtype=torch.long)
                 s_nll, a_ok = compute_awr_nll_per_row(s_logits, a, cm)
@@ -555,10 +586,16 @@ def evaluate_critic_awr_holdout(
             "frac_pos": round(float(np.mean(arr > 0.0)), 4),
         }
 
+    sub_kl_vs_init = {
+        str(s_i): round(sub_kl_init_sum[s_i] / max(1, sub_kl_init_cnt[s_i]), 6)
+        for s_i in sorted(sub_kl_init_cnt)
+        if sub_kl_init_cnt[s_i] > 0
+    }
     return {
         "n_rows": total_n,
         "mean_kl_vs_ens": round(total_kl / max(1, total_n), 6),
         "mean_kl_vs_init": round(total_kl_init / max(1, total_n), 6),
+        "sub_kl_vs_init": sub_kl_vs_init,
         "top1_vs_ens": round(total_agree / max(1, total_n), 5),
         "holdout_causal_all": _agg_mixed(ep_dlogp_sum, ep_dlogp_cnt),
         "holdout_causal_t60_260": _agg_mixed(ep_mid_sum, ep_mid_cnt),
@@ -594,6 +631,8 @@ def train_critic_awr_distill(
     adv_mode: str = "awr",
     kl_anchor: str = "teachers",
     kl_coef: float = 1.0,
+    sub_kl_mult: Optional[str] = None,
+    sub_pg_mult: Optional[str] = None,
     clip_eps: float = 0.15,
     use_terminal_bootstrap: bool = True,
     tail_mode: str = "zero_mask",
@@ -638,6 +677,7 @@ def train_critic_awr_distill(
 
     print(
         f"[critic-awr] scope={scope} adv_mode={adv_mode} tail_mode={tail_mode} kl_anchor={kl_anchor} kl_coef={kl_coef} "
+        f"sub_kl_mult={sub_kl_mult or 'uniform'} sub_pg_mult={sub_pg_mult or 'uniform'} "
         f"trainable={n_train:,}/{n_total:,} critic={critic_checkpoint.name} "
         f"awr_coef={awr_coef} clip_eps={clip_eps} h={horizon_turns} risk_lam={risk_lambda} cap50_lam={cap50_lambda} term_a={terminal_alpha} "
         f"train_shards={len(train_shards)} val_shards={len(val_shards)} openings={split_info}",
@@ -684,6 +724,8 @@ def train_critic_awr_distill(
     est_steps_per_ep = sum(max(1, (int(b["sub_id"].shape[0]) + batch_size - 1) // batch_size) for b in cached_shards)
     total_steps = max(1, est_steps_per_ep * int(epochs))
     warmup_steps = max(10, int(0.05 * total_steps))
+    sub_kl_mult_t = torch.from_numpy(parse_sub_mult_spec(sub_kl_mult, n_subs=16)).to(device=device, dtype=torch.float32)
+    sub_pg_mult_t = torch.from_numpy(parse_sub_mult_spec(sub_pg_mult, n_subs=16)).to(device=device, dtype=torch.float32)
     rng = np.random.default_rng(int(seed))
     global_step = 0
     history: List[Dict[str, Any]] = []
@@ -747,11 +789,11 @@ def train_critic_awr_distill(
                     pg_row, _ = compute_contrastive_ppo_loss_per_row(
                         s_logits, i_logits, a_t, cm, w_centered, clip_eps=clip_eps
                     )
-                    awr_term = float(awr_coef) * pg_row
+                    awr_term = float(awr_coef) * sub_pg_mult_t[sid] * pg_row
                 else:
                     nll_row, _ = compute_awr_nll_per_row(s_logits, a_t, cm)
-                    awr_term = float(awr_coef) * w_awr * nll_row
-                loss = ((float(kl_coef) * kl_row + awr_term) * sw).sum() / sw.sum().clamp(min=1e-6)
+                    awr_term = float(awr_coef) * sub_pg_mult_t[sid] * w_awr * nll_row
+                loss = ((float(kl_coef) * sub_kl_mult_t[sid] * kl_row + awr_term) * sw).sum() / sw.sum().clamp(min=1e-6)
 
                 opt.zero_grad(set_to_none=True)
                 loss.backward()
@@ -817,6 +859,8 @@ def train_critic_awr_distill(
             "min_tail_turns": int(min_tail_turns),
             "kl_anchor": kl_anchor,
             "kl_coef": kl_coef,
+            "sub_kl_mult": sub_kl_mult,
+            "sub_pg_mult": sub_pg_mult,
             "clip_eps": clip_eps,
             "horizon_turns": horizon_turns,
             "risk_lambda": risk_lambda,
@@ -868,6 +912,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--adv-mode", default="awr", choices=("awr", "contrastive_ppo"), help="Advantage mode: positive-only AWR or zero-mean clipped-ratio contrastive PPO")
     ap.add_argument("--kl-anchor", default="teachers", choices=("teachers", "init"), help="Forward-KL trust-region anchor: teachers ensemble or init_checkpoint")
     ap.add_argument("--kl-coef", type=float, default=1.0, help="Forward-KL trust-region coefficient")
+    ap.add_argument("--sub-kl-mult", default=None, help="Optional per-subsystem KL multipliers (e.g. '12:12.0,14:4.0,7:3.0,10:3.0') to stop high-variance head drift")
+    ap.add_argument("--sub-pg-mult", default=None, help="Optional per-subsystem policy-gradient multipliers (e.g. '12:0.25,1:1.5')")
     ap.add_argument("--clip-eps", type=float, default=0.15, help="Probability-ratio clip epsilon for contrastive_ppo mode")
     ap.add_argument("--no-terminal-bootstrap", action="store_true", help="Disable terminal y_win bootstrap on final <h turns (100%% pure-critic TD when terminal_alpha=0)")
     ap.add_argument("--tail-mode", default="zero_mask", choices=("zero_mask", "clamp_end"), help="Bug #298 tail handling when --no-terminal-bootstrap is set: zero_mask excludes <h tail from centering with exact 0.0 weight; clamp_end uses remaining-horizon critic TD V(end)-V(t) for >=min_tail_turns")
@@ -906,6 +952,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         adv_mode=str(args.adv_mode),
         kl_anchor=str(args.kl_anchor),
         kl_coef=float(args.kl_coef),
+        sub_kl_mult=args.sub_kl_mult,
+        sub_pg_mult=args.sub_pg_mult,
         clip_eps=float(args.clip_eps),
         use_terminal_bootstrap=not bool(args.no_terminal_bootstrap),
         tail_mode=str(args.tail_mode),

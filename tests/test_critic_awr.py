@@ -470,6 +470,106 @@ def test_bug298_tail_zero_mask_prevents_losing_tail_sign_inversion():
     assert st_ce["tail_loss_w_mean"] < 0.0 and st_ce["tail_win_w_mean"] > 0.0
 
 
+def test_parse_sub_mult_spec_and_per_subsystem_kl_anchoring(tmp_path):
+    """Verify --sub-kl-mult / --sub-pg-mult parsing and that heavy sub12 KL anchoring
+    strictly cuts sub12 drift relative to an unanchored control on identical synthetic shards."""
+    import fc_train_value_critic as vc
+    from civ_ai.civ5.models.pure_civformer import PureCivFormer, export_cvfc_binary, load_cvfc_binary
+
+    arr = cawr.parse_sub_mult_spec("12:12.0,14:4.0,1:0.5")
+    assert arr.shape == (16,)
+    assert np.isclose(arr[12], 12.0) and np.isclose(arr[14], 4.0) and np.isclose(arr[1], 0.5) and np.isclose(arr[0], 1.0)
+    assert np.allclose(cawr.parse_sub_mult_spec(None), np.ones(16, dtype=np.float32))
+
+    torch.manual_seed(11)
+    model_a = PureCivFormer()
+    ckpt_a = tmp_path / "init.cvfc"
+    export_cvfc_binary(model_a.eval(), str(ckpt_a))
+    critic = vc.PureCivFormerValueCritic(PureCivFormer(), unfreeze_top_blocks=0)
+    critic_pt = tmp_path / "critic.pt"
+    torch.save({"base_checkpoint": str(ckpt_a), "unfreeze_top_blocks": 0, "state_dict": critic.state_dict()}, str(critic_pt))
+
+    shards_dir = tmp_path / "shards"
+    shards_dir.mkdir()
+    rng = np.random.default_rng(19)
+    L, K, N = 64, 8, 64
+    rel_bytes = (L * L + 3) // 4
+    for s_idx, ss_base in enumerate((3000, 4000)):
+        ep = np.repeat(np.array([s_idx * 10 + 1, s_idx * 10 + 2], dtype=np.int64), N // 2)
+        tr = np.tile(np.linspace(40, 180, N // 2, dtype=np.int16), 2)
+        yo = np.repeat(np.array([1, 0], dtype=np.int8), N // 2)
+        cm = np.zeros((N, K), dtype=bool)
+        cm[:, :4] = True
+        # Half sub12 (DIPLO), half sub1 (CITY_PROD)
+        sub_ids = np.tile(np.array([12, 1], dtype=np.uint8), N // 2)
+        np.savez_compressed(
+            shards_dir / f"shard_{s_idx:02d}.npz",
+            world_feat=rng.standard_normal((N, L, 24)).astype(np.float16),
+            world_type=rng.integers(0, 12, size=(N, L), dtype=np.uint8),
+            world_mask=np.concatenate([np.ones((N, 16), dtype=bool), np.zeros((N, L - 16), dtype=bool)], axis=1),
+            world_hex_qr=rng.integers(0, 20, size=(N, L, 2), dtype=np.int16),
+            world_rel_packed=rng.integers(0, 255, size=(N, rel_bytes), dtype=np.uint8),
+            world_len=np.full(N, 16, dtype=np.int16),
+            mem_prev=rng.standard_normal((N, 64)).astype(np.float16),
+            map_w=np.full(N, 66, dtype=np.int16),
+            act_feat=rng.standard_normal((N, 16)).astype(np.float16),
+            act_qr=rng.integers(0, 20, size=(N, 2), dtype=np.int16),
+            sub_id=sub_ids,
+            cand_feat=rng.standard_normal((N, K, 16)).astype(np.float16),
+            cand_verb=rng.integers(0, 60, size=(N, K), dtype=np.uint8),
+            cand_ptr=rng.integers(0, 16, size=(N, K), dtype=np.int16),
+            cand_rel_qr=rng.integers(-3, 4, size=(N, K, 2), dtype=np.int16),
+            cand_mask=cm,
+            chosen_idx=rng.integers(0, 4, size=N, dtype=np.int16),
+            episode_id=ep,
+            turn=tr,
+            diff_id=np.full(N, 3, dtype=np.uint8),
+            source_seed=np.full(N, ss_base, dtype=np.int64),
+            cf_group_id=np.full(N, ss_base, dtype=np.int64),
+            official_outcome=yo,
+            cap_risk_20t_label=np.zeros(N, dtype=np.float32),
+            cap_risk_20t_valid=np.ones(N, dtype=bool),
+        )
+
+    common = dict(
+        teacher_paths=[ckpt_a],
+        init_checkpoint=ckpt_a,
+        critic_checkpoint=critic_pt,
+        critic_base_checkpoint=ckpt_a,
+        shards_dir=shards_dir,
+        scope="bridge_head",
+        holdout_shards=1,
+        epochs=2,
+        batch_size=32,
+        lr=1e-3,
+        adv_mode="contrastive_ppo",
+        kl_anchor="init",
+        kl_coef=0.1,
+        awr_coef=1.0,
+        seed=7,
+        device_str="cpu",
+    )
+    rep_un = cawr.train_critic_awr_distill(out_dir=tmp_path / "unanchored", **common)
+    rep_an = cawr.train_critic_awr_distill(
+        out_dir=tmp_path / "anchored",
+        sub_kl_mult="12:25.0",
+        sub_pg_mult="12:0.0",
+        **common,
+    )
+    assert "sub_kl_vs_init" in rep_an["final_val"]
+    assert "12" in rep_an["final_val"]["sub_kl_vs_init"]
+    kl12_un = rep_un["final_val"]["sub_kl_vs_init"]["12"]
+    kl12_an = rep_an["final_val"]["sub_kl_vs_init"]["12"]
+    assert kl12_an < 0.75 * kl12_un, f"Expected sub12 KL ({kl12_an:.6f}) < 0.75x unanchored ({kl12_un:.6f})"
+    sd0 = load_cvfc_binary(str(ckpt_a)).state_dict()
+    sd_un = load_cvfc_binary(rep_un["out_cvfc"]).state_dict()
+    sd_an = load_cvfc_binary(rep_an["out_cvfc"]).state_dict()
+    d_un = sum(float((sd_un[k][12].float() - sd0[k][12].float()).norm().item()) ** 2 for k in ("sub_emb.weight", "sub_film_gamma.weight", "sub_film_beta.weight")) ** 0.5
+    d_an = sum(float((sd_an[k][12].float() - sd0[k][12].float()).norm().item()) ** 2 for k in ("sub_emb.weight", "sub_film_gamma.weight", "sub_film_beta.weight")) ** 0.5
+    assert d_an < d_un, f"Expected sub12 anchored delta ({d_an:.5f}) < unanchored ({d_un:.5f})"
+
+
+
 
 
 
