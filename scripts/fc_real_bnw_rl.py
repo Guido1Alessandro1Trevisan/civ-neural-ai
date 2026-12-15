@@ -60,10 +60,12 @@ from civ_ai.civ5.training.rl_methodology_fixes import (  # noqa: E402
     VALID_ANCHOR_MODES,
     build_recurrent_turn_chunks,
     compute_clipped_is_ratio,
+    compute_clipped_pbrs_decision_deltas,
     compute_decision_level_turn_gae,
     compute_ref_normalized_cf_dpo_loss,
     compute_turn_gae,
     extract_behavior_old_logp,
+    extract_episode_turn_first_indices,
     merge_behavior_and_init_logp,
     pack_recurrent_chunk_minibatches,
     resolve_trust_region_anchor,
@@ -189,25 +191,28 @@ def compute_ppo_pg_row(
     adv_eff: Any,
     *,
     clip_eps: float,
+    clip_eps_high: Optional[float] = None,
     rho_bar: Optional[float] = None,
     behavior_temp: Optional[Any] = None,
 ) -> Any:
-    """Compute temperature-invariant, V-Trace-bounded PPO clipped surrogate per row.
+    """Compute temperature-invariant, V-Trace-bounded PPO/DAPO clipped surrogate per row.
 
     - Multiplies `pg_row` by detached `behavior_temp` so differentiating `new_lp_beh = log_softmax(logits / T)`
       cancels the `1/T` gradient amplification across `T in [0.15, 0.35]` and matches `ema_kl`/`ent` at `T=1.0`.
-    - When `rho_bar > 0`, caps positive clipping at `min(1 + clip_eps, rho_bar)` and bounds extreme off-policy
+    - Supports DAPO Clip-Higher via optional `clip_eps_high` (asymmetric `[1 - clip_eps, 1 + clip_eps_high]`).
+    - When `rho_bar > 0`, caps positive clipping at `min(1 + clip_eps_high, rho_bar)` and bounds extreme off-policy
       negative-advantage gradients by detached `min(1, rho_bar / ratio)` while ALWAYS preserving a live
       negative gradient when `adv_eff < 0` and `ratio >= 1 - clip_eps`.
     """
     import torch
 
-    eps_f = float(clip_eps)
+    eps_lo = float(clip_eps)
+    eps_hi = float(clip_eps if clip_eps_high is None else clip_eps_high)
     has_rho = rho_bar is not None and float(rho_bar) > 0.0
     if has_rho:
         rho_f = float(rho_bar)
-        r_hi = min(1.0 + eps_f, rho_f)
-        r_lo = min(1.0 - eps_f, r_hi)
+        r_hi = min(1.0 + eps_hi, rho_f)
+        r_lo = min(max(0.0, 1.0 - eps_lo), r_hi)
         r_clip_ppo = ratio.clamp(r_lo, r_hi)
         vt_scale = (vtrace_rho / ratio.clamp(min=1e-8)).detach()
         use_unclipped = torch.where(adv_eff >= 0.0, ratio <= r_hi, ratio >= r_lo)
@@ -388,12 +393,14 @@ def compute_normalized_advantages(
     min_group_decisions: int = 32,
     min_group_episodes: int = DEFAULT_CRN_GRPO_MIN_EPISODES,
     crn_grpo_weight: float = DEFAULT_CRN_GRPO_WEIGHT,
+    dr_grpo: bool = False,
+    dynamic_sampling_min_std: float = 0.0,
     done_t: Optional[Any] = None,
     cf_score_t: Optional[Any] = None,
     turn_t: Optional[Any] = None,
     turn_weights_t: Optional[Any] = None,
 ) -> Tuple[Any, Dict[str, Any]]:
-    """Normalize advantages safely with turn-uniform `diff_adv` and episode-level CRN-GRPO.
+    """Normalize advantages safely with turn-uniform `diff_adv` and episode-level CRN-GRPO / Dr.GRPO.
 
     - Weights `diff_adv` mean & std by `1.0 / decisions_in_turn` (per `(episode_id, turn)`)
       when turn metadata or `turn_weights_t` is provided so 25-unit war turns do not dominate
@@ -401,9 +408,13 @@ def compute_normalized_advantages(
     - Single-episode and partial-replicate (`n_eps_g < min_group_episodes`, default `4`)
       `(diff_id, seed)` groups fall back cleanly to per-difficulty `diff_adv` to avoid
       streaming partial-group bias.
-    - Complete CRN groups (`n_eps_g >= min_group_episodes` and `cnt_g >= min_group_decisions`)
-      blend episode-uniform CRN-GRPO with per-difficulty GAE via
-      `0.25 * grpo_g + 0.75 * crit_g` (configurable via `crn_grpo_weight`).
+    - Complete CRN groups (`n_eps_g >= min_group_episodes` and `cnt_g >= min_group_decisions`):
+      - When `dynamic_sampling_min_std > 0`, drops degenerate zero-variance groups (`std_ep < min_std`)
+        by setting `adv[m_g] = 0.0` (DAPO Dynamic Sampling) so dead groups do not dilute active gradients.
+      - When `dr_grpo=True`, centers `(ep_outcomes - mean_ep)` WITHOUT per-group std division
+        (divided only by a single batch-wide RMS scale >= 0.25), eliminating GRPO difficulty/noise bias.
+      - Blends episode-uniform CRN-GRPO/Dr.GRPO with per-difficulty GAE via
+        `w_grpo * grpo_g + (1 - w_grpo) * crit_g`.
     """
     import torch
 
@@ -413,6 +424,10 @@ def compute_normalized_advantages(
             "crn_grpo_multi_ep_frac": 0.0,
             "crn_grpo_multi_ep_groups": 0,
             "crn_grpo_fallback_diff_frac": 0.0,
+            "dr_grpo": bool(dr_grpo),
+            "dynamic_sampling_min_std": float(dynamic_sampling_min_std),
+            "dynamic_sampling_dropped_groups": 0,
+            "dynamic_sampling_dropped_frac": 0.0,
         }
 
     raw_f = raw_adv.float()
@@ -462,6 +477,10 @@ def compute_normalized_advantages(
             "crn_grpo_multi_ep_frac": 0.0,
             "crn_grpo_multi_ep_groups": 0,
             "crn_grpo_fallback_diff_frac": 1.0,
+            "dr_grpo": bool(dr_grpo),
+            "dynamic_sampling_min_std": float(dynamic_sampling_min_std),
+            "dynamic_sampling_dropped_groups": 0,
+            "dynamic_sampling_dropped_frac": 0.0,
         }
 
     adv = diff_adv.clone()
@@ -469,10 +488,16 @@ def compute_normalized_advantages(
     multi_ep_samples = 0
     multi_ep_groups = 0
     fallback_diff_samples = 0
+    dropped_zero_var_groups = 0
+    dropped_zero_var_samples = 0
     min_dec = int(min_group_decisions)
     min_eps = int(min_group_episodes)
     w_grpo = max(0.0, min(1.0, float(crn_grpo_weight)))
     w_crit = 1.0 - w_grpo
+    dyn_min_std = max(0.0, float(dynamic_sampling_min_std))
+    use_dr_grpo = bool(dr_grpo)
+    dr_pending: List[Tuple[Any, Any, Any]] = []
+    dr_centered_chunks: List[Any] = []
 
     for gk in torch.unique(group_key).tolist():
         m_g = group_key == int(gk)
@@ -526,21 +551,47 @@ def compute_normalized_advantages(
             # Episode-uniform mean & std across the K distinct episodes (NOT decision-count weighted!)
             mean_ep = ep_outcomes.mean()
             std_ep = ep_outcomes.std(unbiased=False) if n_eps_g >= 2 else torch.zeros((), device=raw_f.device, dtype=raw_f.dtype)
-            grpo_ep = (ep_outcomes - mean_ep) / (std_ep + 0.10)
-            grpo_g = grpo_ep[ep_inv]
-            # Keep crit_g from turn-uniform per-difficulty GAE so intra-episode R6 events drive credit assignment!
-            crit_g = diff_adv[m_g]
-            adv[m_g] = w_grpo * grpo_g + w_crit * crit_g
+            if dyn_min_std > 0.0 and float(std_ep.item()) < dyn_min_std:
+                # DAPO Dynamic Sampling: zero out degenerate zero-variance CRN groups completely
+                adv[m_g] = 0.0
+                dropped_zero_var_groups += 1
+                dropped_zero_var_samples += cnt_g
+                continue
+            if use_dr_grpo:
+                centered_ep = ep_outcomes - mean_ep
+                dr_pending.append((m_g, ep_inv, centered_ep))
+                dr_centered_chunks.append(centered_ep)
+            else:
+                grpo_ep = (ep_outcomes - mean_ep) / (std_ep + 0.10)
+                grpo_g = grpo_ep[ep_inv]
+                # Keep crit_g from turn-uniform per-difficulty GAE so intra-episode R6 events drive credit assignment!
+                crit_g = diff_adv[m_g]
+                adv[m_g] = w_grpo * grpo_g + w_crit * crit_g
             multi_ep_samples += cnt_g
             multi_ep_groups += 1
         else:
             fallback_diff_samples += cnt_g
+
+    dr_global_scale = 1.0
+    if use_dr_grpo and dr_pending:
+        all_c = torch.cat(dr_centered_chunks, dim=0)
+        rms = float(torch.sqrt((all_c ** 2).mean().clamp(min=0.0)).item())
+        dr_global_scale = max(0.25, rms)
+        for m_g, ep_inv, centered_ep in dr_pending:
+            grpo_g = (centered_ep / dr_global_scale)[ep_inv]
+            crit_g = diff_adv[m_g]
+            adv[m_g] = w_grpo * grpo_g + w_crit * crit_g
 
     adv = adv.clamp(-4.0, 4.0).to(dtype=raw_adv.dtype)
     stats = {
         "crn_grpo_multi_ep_frac": round(float(multi_ep_samples) / float(max(1, n)), 5),
         "crn_grpo_multi_ep_groups": int(multi_ep_groups),
         "crn_grpo_fallback_diff_frac": round(float(fallback_diff_samples) / float(max(1, n)), 5),
+        "dr_grpo": bool(use_dr_grpo),
+        "dr_grpo_global_scale": round(float(dr_global_scale), 5),
+        "dynamic_sampling_min_std": float(dyn_min_std),
+        "dynamic_sampling_dropped_groups": int(dropped_zero_var_groups),
+        "dynamic_sampling_dropped_frac": round(float(dropped_zero_var_samples) / float(max(1, n)), 5),
     }
     return adv, stats
 
@@ -5801,10 +5852,74 @@ def cmd_train(args: argparse.Namespace) -> int:
     # self-referential `gae_ret_t` which copies `old_val` and breaks train/val EV parity!).
     gamma_turn_eff = float(getattr(args, "gamma_turn", DEFAULT_GAMMA_TURN))
     gae_lambda_eff = float(getattr(args, "gae_lambda", DEFAULT_GAE_LAMBDA))
+    pbrs_stats: Optional[Dict[str, Any]] = None
+    pbrs_deltas_np: Optional[np.ndarray] = None
+    pbrs_critic_pt_str = str(getattr(args, "pbrs_critic_pt", "") or "").strip()
+    pbrs_coef_eff = float(getattr(args, "pbrs_coef", 0.0) or 0.0)
+    if (
+        pbrs_critic_pt_str
+        and pbrs_coef_eff > 0.0
+        and ("turn_reward" in data)
+        and ("done" in data)
+        and ("turn" in data)
+    ):
+        import fc_critic_awr_distill as _cad  # noqa: E402
+        import fc_train_value_critic as _vc  # noqa: E402
+
+        pbrs_base_str = str(getattr(args, "pbrs_critic_base", "") or "").strip() or str(args.init_cvfc)
+        pbrs_critic = _cad.load_frozen_value_critic(Path(pbrs_critic_pt_str), Path(pbrs_base_str), dev)
+        fidx = extract_episode_turn_first_indices(ep_ids_all_np, data["turn"].astype(np.int64, copy=False))
+        snap_keys = (
+            "world_feat",
+            "world_type",
+            "world_mask",
+            "world_hex_qr",
+            "world_rel_packed",
+            "mem_prev",
+            "turn",
+            "diff_id",
+            "world_len",
+            "map_w",
+        )
+        snaps_pbrs = {k: data[k][fidx] for k in snap_keys if k in data}
+        wl_p, cl20_p, cl50_p = _vc._predict_all(
+            pbrs_critic, snaps_pbrs, device=dev, batch_size=512, use_bf16=use_bf16, return_cap50=True
+        )
+        del pbrs_critic
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+        p_win_s = 1.0 / (1.0 + np.exp(-np.clip(wl_p.astype(np.float64), -30.0, 30.0)))
+        p_c20_s = 1.0 / (1.0 + np.exp(-np.clip(cl20_p.astype(np.float64), -30.0, 30.0)))
+        p_c50_s = (
+            1.0 / (1.0 + np.exp(-np.clip(cl50_p.astype(np.float64), -30.0, 30.0)))
+            if cl50_p is not None
+            else np.zeros_like(p_win_s)
+        )
+        c50_lam = float(getattr(args, "pbrs_cap50_lambda", 0.80))
+        c20_lam = float(getattr(args, "pbrs_cap20_lambda", 0.40))
+        phi_s = pbrs_coef_eff * (p_win_s - c50_lam * p_c50_s - c20_lam * p_c20_s)
+        pbrs_deltas_np, pbrs_stats = compute_clipped_pbrs_decision_deltas(
+            N,
+            ep_ids_all_np,
+            data["turn"].astype(np.int64, copy=False),
+            data["done"].astype(np.bool_, copy=False),
+            fidx,
+            phi_s,
+            gamma=gamma_turn_eff,
+            pbrs_clip=float(getattr(args, "pbrs_clip", 0.08)),
+        )
+        pbrs_stats["pbrs_coef"] = round(float(pbrs_coef_eff), 5)
+        pbrs_stats["pbrs_clip"] = round(float(getattr(args, "pbrs_clip", 0.08)), 5)
+        pbrs_stats["pbrs_cap50_lambda"] = round(float(c50_lam), 5)
+        pbrs_stats["pbrs_cap20_lambda"] = round(float(c20_lam), 5)
+        print(f"[bnw-rl-train] pbrs={pbrs_stats}", flush=True)
+
     if ("turn_reward" in data) and ("done" in data) and ("turn" in data):
         ep_ids_np = ep_ids_all_np
+        raw_turn_rew_np = data["turn_reward"].astype(np.float32, copy=False)
+        gae_turn_rew_np = (raw_turn_rew_np + pbrs_deltas_np) if pbrs_deltas_np is not None else raw_turn_rew_np
         gae_adv_t, _gae_ret_t = compute_decision_level_turn_gae(
-            torch.from_numpy(data["turn_reward"].astype(np.float32, copy=False)).to(dev),
+            torch.from_numpy(gae_turn_rew_np).to(dev),
             old_val,
             torch.from_numpy(data["turn"].astype(np.int64, copy=False)).to(dev),
             torch.from_numpy(data["done"].astype(np.bool_, copy=False)).to(dev),
@@ -5815,14 +5930,29 @@ def cmd_train(args: argparse.Namespace) -> int:
             bootstrap_truncated=True,
         )
         raw_adv = gae_adv_t
-        adv_mode = "decision_level_turn_gae"
+        adv_mode = "decision_level_turn_gae_pbrs" if pbrs_deltas_np is not None else "decision_level_turn_gae"
         # Exact truncation bootstrap for critic & CRN-GRPO targets (Playbook §3.3, Bug #38):
-        # Complete episodes (`done == True` on final row) keep exact realized `mc_returns_t` (preserving
-        # full-game train/val EV parity), while genuinely truncated scenario episodes (`done == False`
-        # on final row) use properly bootstrapped `_gae_ret_t` (with V(s_{T_end}) continuation value).
+        # Complete episodes (`done == True` on final row) keep exact realized `mc_returns_t` (unshaped!),
+        # preserving full-game train/val EV parity and strict G_0(win) > G_0(loss) dominance!
         if bool(trunc_row_mask_np.any()):
+            if pbrs_deltas_np is not None:
+                # Recompute unshaped truncated return bootstrap so critic targets stay strictly unshaped
+                _, _unshaped_gae_ret_t = compute_decision_level_turn_gae(
+                    torch.from_numpy(raw_turn_rew_np).to(dev),
+                    old_val,
+                    torch.from_numpy(data["turn"].astype(np.int64, copy=False)).to(dev),
+                    torch.from_numpy(data["done"].astype(np.bool_, copy=False)).to(dev),
+                    episode_ids=ep_ids_np,
+                    gamma=gamma_turn_eff,
+                    lam=gae_lambda_eff,
+                    normalize=False,
+                    bootstrap_truncated=True,
+                )
+                trunc_ret_src = _unshaped_gae_ret_t
+            else:
+                trunc_ret_src = _gae_ret_t
             trunc_mask_t = torch.from_numpy(trunc_row_mask_np).to(dev)
-            mc_returns_t = torch.where(trunc_mask_t, _gae_ret_t.to(mc_returns_t.dtype), mc_returns_t)
+            mc_returns_t = torch.where(trunc_mask_t, trunc_ret_src.to(mc_returns_t.dtype), mc_returns_t)
     else:
         raw_adv = mc_returns_t - old_val
         adv_mode = "legacy_mc_return"
@@ -5892,6 +6022,8 @@ def cmd_train(args: argparse.Namespace) -> int:
         ep_id_t,
         crn_grpo=bool(args.crn_grpo),
         crn_grpo_weight=float(getattr(args, "crn_grpo_weight", DEFAULT_CRN_GRPO_WEIGHT)),
+        dr_grpo=bool(getattr(args, "dr_grpo", False)),
+        dynamic_sampling_min_std=float(getattr(args, "dynamic_sampling_min_std", 0.0) or 0.0),
         done_t=done_adv_t,
         cf_score_t=adv_cf_t,
         turn_t=adv_turn_t,
@@ -6378,11 +6510,13 @@ def cmd_train(args: argparse.Namespace) -> int:
                 plan_aux_v = 0.0
                 plan_pg_v = 0.0
                 ema_kl_v = 0.0
+                raw_clip_hi = getattr(args, "clip_eps_high", None)
+                eff_clip_hi = float(raw_clip_hi) if raw_clip_hi is not None else float(args.clip_eps)
                 raw_rho_bar = getattr(args, "vtrace_rho_bar", None)
                 if raw_rho_bar is not None:
                     eff_rho_bar = float(raw_rho_bar) if float(raw_rho_bar) > 0.0 else None
                 else:
-                    eff_rho_bar = 1.2 if args.use_behavior_logp else None
+                    eff_rho_bar = max(1.2, 1.0 + eff_clip_hi) if args.use_behavior_logp else None
                 with torch.amp.autocast(device_type=dev.type, enabled=False):
                     lg_f = lg.float()
                     lp_all = F.log_softmax(lg_f.masked_fill(~cm[idx], -1e9), dim=-1)
@@ -6396,6 +6530,7 @@ def cmd_train(args: argparse.Namespace) -> int:
                         new_lp_beh,
                         old_lp[idx],
                         clip_eps=float(args.clip_eps),
+                        clip_eps_high=eff_clip_hi,
                         rho_bar=eff_rho_bar,
                     )
                     log_ratio = is_out["log_ratio"]
@@ -6403,7 +6538,7 @@ def cmd_train(args: argparse.Namespace) -> int:
                     vtrace_rho = is_out["vtrace_rho"]
                     r_clip = is_out["clipped_ratio"]
                     r_clip_vt = is_out.get("vtrace_clipped_ratio", r_clip)
-                    clip_frac = ((ratio - 1.0).abs() > float(args.clip_eps)).float().mean()
+                    clip_frac = ((ratio < (1.0 - float(args.clip_eps))) | (ratio > (1.0 + eff_clip_hi))).float().mean()
                     adv_eff = adv[idx]
                     w_pg = sub_pg_weights[sid[idx].long().clamp(0, bm.N_SUBSYSTEMS - 1)] if sub_balance_alpha > 0.0 else None
                     if args.loss == "cispo":
@@ -6433,6 +6568,7 @@ def cmd_train(args: argparse.Namespace) -> int:
                             vtrace_rho,
                             adv_eff,
                             clip_eps=float(args.clip_eps),
+                            clip_eps_high=eff_clip_hi,
                             rho_bar=eff_rho_bar,
                             behavior_temp=bt_idx,
                         )
@@ -7395,6 +7531,13 @@ def cmd_train(args: argparse.Namespace) -> int:
         "crn_grpo_multi_ep_frac": adv_norm_stats["crn_grpo_multi_ep_frac"],
         "crn_grpo_multi_ep_groups": adv_norm_stats["crn_grpo_multi_ep_groups"],
         "crn_grpo_fallback_diff_frac": adv_norm_stats["crn_grpo_fallback_diff_frac"],
+        "dr_grpo": adv_norm_stats.get("dr_grpo", False),
+        "dr_grpo_global_scale": adv_norm_stats.get("dr_grpo_global_scale", 1.0),
+        "dynamic_sampling_min_std": adv_norm_stats.get("dynamic_sampling_min_std", 0.0),
+        "dynamic_sampling_dropped_groups": adv_norm_stats.get("dynamic_sampling_dropped_groups", 0),
+        "dynamic_sampling_dropped_frac": adv_norm_stats.get("dynamic_sampling_dropped_frac", 0.0),
+        "clip_eps_high": float(args.clip_eps_high) if getattr(args, "clip_eps_high", None) is not None else float(args.clip_eps),
+        "pbrs_stats": pbrs_stats,
         "plan_probs_override_active": bool(plan_probs_override_t is not None),
         "plan_probs_override_frac": round(float(plan_probs_override_frac), 5),
         "v_win_min": round(float(v_win_min_eff), 4),
@@ -7530,12 +7673,21 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t.add_argument("--loss", choices=("ppo", "cispo", "awr"), default="ppo")
     t.add_argument("--crn-grpo", action="store_true", help="Compute exact same-seed CRN GRPO group-relative advantages on complete groups (n_eps>=4)")
     t.add_argument("--crn-grpo-weight", type=float, default=DEFAULT_CRN_GRPO_WEIGHT, help="Blend weight w_grpo in [0,1] for exact same-seed CRN-GRPO vs per-difficulty critic GAE (default 0.25; 1.0 = pure critic-free CRN-GRPO)")
+    t.add_argument("--dr-grpo", action="store_true", help="Dr.GRPO: center complete CRN groups without per-group std division (removes difficulty/noise bias)")
+    t.add_argument("--dynamic-sampling-min-std", type=float, default=0.0, help="DAPO Dynamic Sampling: drop zero-variance complete CRN groups with episode return std < threshold (0.0 disables)")
     t.add_argument("--awr-beta", type=float, default=1.0)
     t.add_argument("--space-turn-aug", action="store_true", help="Augment turn fraction on Space demo bank so ERA_FUTURE generalizes to Turn-0 T240..T325")
     t.add_argument("--epochs", type=int, default=4)
     t.add_argument("--minibatch-size", type=int, default=1024)
     t.add_argument("--lr", type=float, default=2e-5)
     t.add_argument("--clip-eps", type=float, default=0.15)
+    t.add_argument("--clip-eps-high", type=float, default=None, help="DAPO Clip-Higher upper clip epsilon (default None = symmetric clip_eps; e.g. 0.30 with --clip-eps 0.16)")
+    t.add_argument("--pbrs-critic-pt", default="", help="Optional frozen PureCivFormerValueCritic .pt for clipped policy-invariant PBRS (e.g. arb1226 critic_real.pt)")
+    t.add_argument("--pbrs-critic-base", default="", help="Base .cvfc backbone for --pbrs-critic-pt (defaults to --init-cvfc)")
+    t.add_argument("--pbrs-coef", type=float, default=0.0, help="PBRS potential scale coefficient (0.0 disables; e.g. 0.15)")
+    t.add_argument("--pbrs-clip", type=float, default=0.08, help="Per-turn clip bound for PBRS shaping delta (default 0.08)")
+    t.add_argument("--pbrs-cap50-lambda", type=float, default=0.80, help="Weight on cap_risk_50t inside PBRS potential Phi(s) (default 0.80)")
+    t.add_argument("--pbrs-cap20-lambda", type=float, default=0.40, help="Weight on cap_risk_20t inside PBRS potential Phi(s) (default 0.40)")
     t.add_argument("--ent-coef", type=float, default=0.005)
     t.add_argument("--vf-coef", type=float, default=0.5, help="Value head loss weight lambda_2")
     t.add_argument("--critic-grad-scale", type=float, default=None, help="Critic-to-world-trunk grad_scale_factor override (default None -> 0.1 for bptt=1, 0.015 for bptt>1)")

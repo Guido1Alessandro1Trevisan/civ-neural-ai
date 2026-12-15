@@ -5148,6 +5148,15 @@ def build_gpu_learner_command(
     loss: str = "ppo",
     vtrace_rho_bar: float = 1.2,
     clip_eps: float = 0.16,
+    clip_eps_high: Optional[float] = None,
+    dr_grpo: bool = False,
+    dynamic_sampling_min_std: float = 0.0,
+    pbrs_critic_pt: Optional[str] = None,
+    pbrs_critic_base: Optional[str] = None,
+    pbrs_coef: float = 0.0,
+    pbrs_clip: float = 0.08,
+    pbrs_cap50_lambda: float = 0.80,
+    pbrs_cap20_lambda: float = 0.40,
     kl_min: float = 0.04,
     kl_max: float = 2.0,
     minibatch_size: int = 1024,
@@ -5193,6 +5202,11 @@ def build_gpu_learner_command(
     ref_arg = frozen_ref_cvfc if (eff_anchor_mode == "dual_anchor" and frozen_ref_cvfc is not None) else anchor_cvfc
     eff_ent_coef = float(ent_coef) if ent_coef is not None else (0.008 if mode == "bold_escape" else 0.005)
     eff_kl_min = min(float(kl_min), float(ema_kl_coef)) if float(ema_kl_coef) > 0.0 else float(kl_min)
+    eff_vtrace_rho_bar = (
+        max(float(vtrace_rho_bar), 1.0 + float(clip_eps_high))
+        if clip_eps_high is not None
+        else float(vtrace_rho_bar)
+    )
     cmd = [
         python_exe,
         script_path or str(SCRIPTS_DIR / "fc_real_bnw_rl.py"),
@@ -5241,9 +5255,12 @@ def build_gpu_learner_command(
         f"{float(ema_kl_coef):.6g}",
         "--use-behavior-logp",
         "--vtrace-rho-bar",
-        f"{float(vtrace_rho_bar):.6g}",
+        f"{eff_vtrace_rho_bar:.6g}",
         "--clip-eps",
         f"{float(clip_eps):.6g}",
+        *(["--clip-eps-high", f"{float(clip_eps_high):.6g}"] if clip_eps_high is not None else []),
+        *(["--dr-grpo"] if dr_grpo else []),
+        *(["--dynamic-sampling-min-std", f"{float(dynamic_sampling_min_std):.6g}"] if float(dynamic_sampling_min_std) > 0.0 else []),
         "--minibatch-size",
         str(int(minibatch_size)),
         "--val-frac",
@@ -5286,6 +5303,23 @@ def build_gpu_learner_command(
         cmd.extend(["--init-critic-sidecar", str(init_critic_sidecar)])
     if save_critic_sidecar:
         cmd.extend(["--save-critic-sidecar", str(save_critic_sidecar)])
+    if pbrs_critic_pt and float(pbrs_coef) > 0.0:
+        cmd.extend(
+            [
+                "--pbrs-critic-pt",
+                str(pbrs_critic_pt),
+                "--pbrs-coef",
+                f"{float(pbrs_coef):.6g}",
+                "--pbrs-clip",
+                f"{float(pbrs_clip):.6g}",
+                "--pbrs-cap50-lambda",
+                f"{float(pbrs_cap50_lambda):.6g}",
+                "--pbrs-cap20-lambda",
+                f"{float(pbrs_cap20_lambda):.6g}",
+            ]
+        )
+        if pbrs_critic_base:
+            cmd.extend(["--pbrs-critic-base", str(pbrs_critic_base)])
     return cmd
 
 
@@ -5757,6 +5791,17 @@ class OnlineRLConfig:
     ent_coef: Optional[float] = None
     vf_coef: Optional[float] = None
     crn_grpo_weight: Optional[float] = None
+    clip_eps: float = 0.16
+    clip_eps_high: Optional[float] = None
+    dr_grpo: bool = False
+    dynamic_sampling_min_std: float = 0.0
+    ref_reset_every: int = 0
+    pbrs_critic_pt: str = ""
+    pbrs_critic_base: str = ""
+    pbrs_coef: float = 0.0
+    pbrs_clip: float = 0.08
+    pbrs_cap50_lambda: float = 0.80
+    pbrs_cap20_lambda: float = 0.40
     epochs: int = 3
     max_sub_kl_stop: float = 0.10
     curriculum_stage: str = "prince_king"
@@ -6106,6 +6151,8 @@ class OnlineRLLineage:
 
         self.iteration: int = 0
         self.accepted_steps: int = 0
+        self.ref_resets_count: int = 0
+        self.last_ref_reset_step: int = 0
         self.rollbacks: int = 0
         self.consecutive_rollbacks: int = 0
         self.last_rollback_info: Optional[Dict[str, Any]] = None
@@ -6248,8 +6295,12 @@ class OnlineRLLineage:
             self.current_cvfc = Path(str(data["current_cvfc"]))
         if data.get("anchor_cvfc"):
             self.anchor_cvfc = Path(str(data["anchor_cvfc"]))
+        if data.get("frozen_ref_cvfc"):
+            self.frozen_ref_cvfc = Path(str(data["frozen_ref_cvfc"]))
         if data.get("prev_cvfc"):
             self.prev_cvfc = Path(str(data["prev_cvfc"]))
+        self.ref_resets_count = int(data.get("ref_resets_count", 0) or 0)
+        self.last_ref_reset_step = int(data.get("last_ref_reset_step", 0) or 0)
         if isinstance(data.get("curriculum_state"), Mapping):
             self.curriculum = CurriculumScheduler.from_state_dict(data["curriculum_state"])
         self.last_vgs_iteration = int(data.get("last_vgs_iteration", 0) or 0)
@@ -6394,6 +6445,8 @@ class OnlineRLLineage:
             "anchor_cvfc": str(self.anchor_cvfc),
             "anchor_sha256": sha256_file_short(self.anchor_cvfc),
             "frozen_ref_cvfc": str(self.frozen_ref_cvfc) if self.frozen_ref_cvfc is not None else None,
+            "ref_resets_count": self.ref_resets_count,
+            "last_ref_reset_step": self.last_ref_reset_step,
             "prev_cvfc": str(self.prev_cvfc) if self.prev_cvfc is not None else None,
             "engine_profile": self.config.engine_profile,
             "engine_binary": self.config.binary,
@@ -6414,6 +6467,14 @@ class OnlineRLLineage:
                 "val_frac": self.config.val_frac,
                 "dual_anchor_sub12_coef": self.config.dual_anchor_sub12_coef,
                 "dual_anchor_sub1_peace_coef": self.config.dual_anchor_sub1_peace_coef,
+                "clip_eps": self.config.clip_eps,
+                "clip_eps_high": self.config.clip_eps_high,
+                "dr_grpo": self.config.dr_grpo,
+                "dynamic_sampling_min_std": self.config.dynamic_sampling_min_std,
+                "ref_reset_every": self.config.ref_reset_every,
+                "pbrs_critic_pt": self.config.pbrs_critic_pt,
+                "pbrs_coef": self.config.pbrs_coef,
+                "pbrs_clip": self.config.pbrs_clip,
                 "plan_aux_coef": self.config.plan_aux_coef,
                 "cap_risk_aux_coef": self.config.cap_risk_aux_coef,
                 "preserve_bank": self.config.preserve_bank,
@@ -9279,6 +9340,8 @@ class OnlineRLLineage:
         )
         eff_preserve_bank: Optional[str] = config.preserve_bank or None
         eff_space_bank: Optional[str] = config.space_bank or None
+        eff_pbrs_critic_pt: Optional[str] = config.pbrs_critic_pt or None
+        eff_pbrs_critic_base: Optional[str] = config.pbrs_critic_base or None
         local_init_sidecar = critic_sidecar_path(init_cvfc)
         eff_init_critic_sidecar: Optional[Path] = local_init_sidecar if local_init_sidecar.is_file() else None
         eff_save_critic_sidecar: Path = critic_sidecar_path(remote_out_cvfc)
@@ -9354,6 +9417,10 @@ class OnlineRLLineage:
                 eff_preserve_bank = self._stage_gpu_bank_once(gpu_ip, "preserve", config.preserve_bank)
             if config.space_bank:
                 eff_space_bank = self._stage_gpu_bank_once(gpu_ip, "space", config.space_bank)
+            if config.pbrs_critic_pt and float(config.pbrs_coef) > 0.0:
+                eff_pbrs_critic_pt = self._stage_gpu_bank_once(gpu_ip, "pbrs_critic", config.pbrs_critic_pt)
+                if config.pbrs_critic_base:
+                    eff_pbrs_critic_base = self._stage_gpu_bank_once(gpu_ip, "pbrs_base", config.pbrs_critic_base)
             if config.anchor_mode == "dual_anchor":
                 eff_frozen_ref_cvfc = self._stage_gpu_frozen_ref_once(
                     gpu_ip, self.frozen_ref_cvfc or self.init_cvfc
@@ -9396,6 +9463,16 @@ class OnlineRLLineage:
                 ent_coef=config.ent_coef,
                 vf_coef=config.vf_coef,
                 crn_grpo_weight=config.crn_grpo_weight,
+                clip_eps=config.clip_eps,
+                clip_eps_high=config.clip_eps_high,
+                dr_grpo=config.dr_grpo,
+                dynamic_sampling_min_std=config.dynamic_sampling_min_std,
+                pbrs_critic_pt=eff_pbrs_critic_pt,
+                pbrs_critic_base=eff_pbrs_critic_base,
+                pbrs_coef=config.pbrs_coef,
+                pbrs_clip=config.pbrs_clip,
+                pbrs_cap50_lambda=config.pbrs_cap50_lambda,
+                pbrs_cap20_lambda=config.pbrs_cap20_lambda,
                 epochs=config.epochs,
                 loss=config.loss,
                 max_sub_kl_stop=config.max_sub_kl_stop,
@@ -10107,6 +10184,19 @@ class OnlineRLLineage:
             self.anchor_cvfc = Path(produced_cvfc)
             self._register_known_policy_sha(self.current_cvfc)
             self.accepted_steps += 1
+            if (
+                self.config.anchor_mode == "dual_anchor"
+                and int(self.config.ref_reset_every) > 0
+                and (self.accepted_steps % int(self.config.ref_reset_every) == 0)
+            ):
+                self.frozen_ref_cvfc = Path(self.current_cvfc)
+                self.ref_resets_count += 1
+                self.last_ref_reset_step = int(self.accepted_steps)
+                print(
+                    f"[online-rl:{self.config.lineage_id}] PERIODIC KL REF RESET #{self.ref_resets_count} "
+                    f"at accepted_steps={self.accepted_steps} -> frozen_ref_cvfc={self.frozen_ref_cvfc.name}",
+                    flush=True,
+                )
             if post_tel.val_loss is not None and math.isfinite(float(post_tel.val_loss)):
                 self.val_losses.append(float(post_tel.val_loss))
             if str(self.current_cvfc) not in self.league_pool:
@@ -10692,6 +10782,17 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--ent-coef", type=float, default=None, help="Override PPO entropy bonus coef (default mode-based 0.005/0.008)")
     parser.add_argument("--vf-coef", type=float, default=None, help="Override value-head loss weight (e.g. 0.0 for critic-free CRN-GRPO)")
     parser.add_argument("--crn-grpo-weight", type=float, default=None, help="Override same-seed CRN-GRPO blend weight in [0,1] (default 0.25; 1.0 = pure critic-free CRN-GRPO)")
+    parser.add_argument("--clip-eps", type=float, default=0.16, help="PPO lower/symmetric clip epsilon (default 0.16)")
+    parser.add_argument("--clip-eps-high", type=float, default=None, help="DAPO Clip-Higher upper clip epsilon (e.g. 0.30 with --clip-eps 0.16)")
+    parser.add_argument("--dr-grpo", action="store_true", default=False, help="Enable Dr.GRPO (no per-group std division in CRN-GRPO)")
+    parser.add_argument("--dynamic-sampling-min-std", type=float, default=0.0, help="DAPO Dynamic Sampling: drop zero-variance complete CRN groups with episode return std < threshold")
+    parser.add_argument("--ref-reset-every", type=int, default=0, help="Periodic KL reference reset cadence in accepted updates for --anchor-mode dual_anchor (0 disables; e.g. 5)")
+    parser.add_argument("--pbrs-critic-pt", default="", help="Optional frozen PureCivFormerValueCritic .pt for clipped policy-invariant PBRS")
+    parser.add_argument("--pbrs-critic-base", default="", help="Optional base .cvfc backbone for --pbrs-critic-pt")
+    parser.add_argument("--pbrs-coef", type=float, default=0.0, help="Clipped PBRS potential scale coefficient (0.0 disables; e.g. 0.15)")
+    parser.add_argument("--pbrs-clip", type=float, default=0.08, help="Per-turn PBRS shaping clip bound (default 0.08)")
+    parser.add_argument("--pbrs-cap50-lambda", type=float, default=0.80, help="Weight on cap_risk_50t in PBRS potential (default 0.80)")
+    parser.add_argument("--pbrs-cap20-lambda", type=float, default=0.40, help="Weight on cap_risk_20t in PBRS potential (default 0.40)")
     parser.add_argument("--epochs", type=int, default=3, help="Epochs per online RL update (default 3)")
     parser.add_argument("--max-sub-kl-stop", type=float, default=0.10, help="Per-subsystem KL early-stop/rollback ceiling inside trainer (default 0.10)")
     parser.add_argument(
@@ -10924,6 +11025,17 @@ def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
         ent_coef=(float(args.ent_coef) if getattr(args, "ent_coef", None) is not None else None),
         vf_coef=(float(args.vf_coef) if getattr(args, "vf_coef", None) is not None else None),
         crn_grpo_weight=(float(args.crn_grpo_weight) if getattr(args, "crn_grpo_weight", None) is not None else None),
+        clip_eps=float(getattr(args, "clip_eps", 0.16)),
+        clip_eps_high=(float(args.clip_eps_high) if getattr(args, "clip_eps_high", None) is not None else None),
+        dr_grpo=bool(getattr(args, "dr_grpo", False)),
+        dynamic_sampling_min_std=float(getattr(args, "dynamic_sampling_min_std", 0.0) or 0.0),
+        ref_reset_every=max(0, int(getattr(args, "ref_reset_every", 0) or 0)),
+        pbrs_critic_pt=str(getattr(args, "pbrs_critic_pt", "") or ""),
+        pbrs_critic_base=str(getattr(args, "pbrs_critic_base", "") or ""),
+        pbrs_coef=float(getattr(args, "pbrs_coef", 0.0) or 0.0),
+        pbrs_clip=float(getattr(args, "pbrs_clip", 0.08) or 0.08),
+        pbrs_cap50_lambda=float(getattr(args, "pbrs_cap50_lambda", 0.80) or 0.80),
+        pbrs_cap20_lambda=float(getattr(args, "pbrs_cap20_lambda", 0.40) or 0.40),
         epochs=int(getattr(args, "epochs", 3)),
         max_sub_kl_stop=float(getattr(args, "max_sub_kl_stop", 0.10)),
         curriculum_stage=str(getattr(args, "curriculum_stage", "prince_king") or "prince_king"),

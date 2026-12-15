@@ -732,6 +732,7 @@ def compute_clipped_is_ratio(
     old_logp: torch.Tensor,
     *,
     clip_eps: float = 0.15,
+    clip_eps_high: Optional[float] = None,
     rho_bar: Optional[float] = None,
     log_ratio_clamp: float = 10.0,
 ) -> Dict[str, torch.Tensor]:
@@ -739,11 +740,16 @@ def compute_clipped_is_ratio(
 
     Supports:
       - Standard PPO clipping `[1 - clip_eps, 1 + clip_eps]`
+      - Asymmetric DAPO Clip-Higher `[1 - clip_eps, 1 + clip_eps_high]` when `clip_eps_high` is set
       - Optional V-trace truncation `vtrace_rho = min(rho_bar, ratio)` when `rho_bar` is set.
     """
     _require_torch("compute_clipped_is_ratio")
-    if clip_eps < 0.0:
+    eps_lo = float(clip_eps)
+    eps_hi = float(clip_eps if clip_eps_high is None else clip_eps_high)
+    if eps_lo < 0.0:
         raise ValueError(f"clip_eps must be >= 0, got {clip_eps}")
+    if eps_hi < 0.0:
+        raise ValueError(f"clip_eps_high must be >= 0, got {clip_eps_high}")
     if rho_bar is not None and float(rho_bar) <= 0.0:
         raise ValueError(f"rho_bar must be > 0, got {rho_bar}")
 
@@ -759,8 +765,10 @@ def compute_clipped_is_ratio(
         vtrace_rho = ratio.clamp(max=float(rho_bar))
     else:
         vtrace_rho = ratio
-    clipped_ratio = ratio.clamp(1.0 - float(clip_eps), 1.0 + float(clip_eps))
-    vtrace_clipped_ratio = vtrace_rho.clamp(1.0 - float(clip_eps), 1.0 + float(clip_eps))
+    lo_bound = max(0.0, 1.0 - eps_lo)
+    hi_bound = 1.0 + eps_hi
+    clipped_ratio = ratio.clamp(lo_bound, hi_bound)
+    vtrace_clipped_ratio = vtrace_rho.clamp(lo_bound, hi_bound)
     return {
         "log_ratio": log_ratio,
         "ratio": ratio,
@@ -776,21 +784,27 @@ def compute_ppo_clipped_surrogate(
     advantages: Union[np.ndarray, torch.Tensor],
     *,
     clip_eps: float = 0.15,
+    clip_eps_high: Optional[float] = None,
     log_ratio_clamp: float = 10.0,
 ) -> Union[np.ndarray, torch.Tensor]:
-    """Compute per-row PPO clipped surrogate loss `-min(ratio * adv, clip(ratio) * adv)`.
+    """Compute per-row PPO/DAPO clipped surrogate loss `-min(ratio * adv, clip(ratio) * adv)`.
 
     Always uses UNCLAMPED `ratio = exp(cur_logp - old_logp)` (never V-Trace `vtrace_rho`)
-    so negative-advantage samples (`adv < 0`) with `ratio > 1 + clip_eps` always receive
+    so negative-advantage samples (`adv < 0`) with `ratio > 1 + clip_eps_high` always receive
     a live negative-policy-gradient signal instead of zero gradient.
     """
-    if clip_eps < 0.0:
+    eps_lo = float(clip_eps)
+    eps_hi = float(clip_eps if clip_eps_high is None else clip_eps_high)
+    if eps_lo < 0.0:
         raise ValueError(f"clip_eps must be >= 0, got {clip_eps}")
+    if eps_hi < 0.0:
+        raise ValueError(f"clip_eps_high must be >= 0, got {clip_eps_high}")
     if _is_torch_tensor(cur_logp):
         is_out = compute_clipped_is_ratio(
             cur_logp,
             old_logp,  # type: ignore[arg-type]
-            clip_eps=clip_eps,
+            clip_eps=eps_lo,
+            clip_eps_high=eps_hi,
             rho_bar=None,
             log_ratio_clamp=log_ratio_clamp,
         )
@@ -801,7 +815,7 @@ def compute_ppo_clipped_surrogate(
     adv_np = np.asarray(advantages, dtype=np.float64)
     log_ratio = np.clip(cur_np - old_np, -float(log_ratio_clamp), float(log_ratio_clamp))
     ratio = np.exp(log_ratio)
-    r_clip = np.clip(ratio, 1.0 - float(clip_eps), 1.0 + float(clip_eps))
+    r_clip = np.clip(ratio, max(0.0, 1.0 - eps_lo), 1.0 + eps_hi)
     return -np.minimum(ratio * adv_np, r_clip * adv_np)
 
 
@@ -1211,6 +1225,122 @@ def pack_recurrent_chunk_minibatches(
     return batches
 
 
+def extract_episode_turn_first_indices(
+    episode_ids: Union[np.ndarray, Sequence[int]],
+    turns: Union[np.ndarray, Sequence[int]],
+) -> np.ndarray:
+    """Return the first decision row index of each contiguous `(episode_id, turn)` bucket.
+
+    Matches `compute_decision_level_turn_gae(..., value_agg='first')` so frozen-critic
+    potential evaluations align 1-to-1 with start-of-turn state transitions.
+    """
+    ep_np = _to_1d_int64_np(episode_ids, "episode_ids")
+    tr_np = _to_1d_int64_np(turns, "turns")
+    n = int(ep_np.shape[0])
+    if int(tr_np.shape[0]) != n:
+        raise ValueError(f"turns length {tr_np.shape[0]} != episode_ids length {n}")
+    if n == 0:
+        return np.zeros(0, dtype=np.int64)
+    is_new = np.empty(n, dtype=np.bool_)
+    is_new[0] = True
+    is_new[1:] = (ep_np[1:] != ep_np[:-1]) | (tr_np[1:] != tr_np[:-1])
+    return np.flatnonzero(is_new).astype(np.int64, copy=False)
+
+
+def compute_clipped_pbrs_decision_deltas(
+    n_decisions: int,
+    episode_ids: Union[np.ndarray, Sequence[int]],
+    turns: Union[np.ndarray, Sequence[int]],
+    dones: Union[np.ndarray, Sequence[bool]],
+    turn_first_idx: Union[np.ndarray, Sequence[int]],
+    turn_potentials: Union[np.ndarray, Sequence[float]],
+    *,
+    gamma: float = DEFAULT_GAMMA_TURN,
+    pbrs_clip: float = 0.08,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Compute clipped policy-invariant Potential-Based Reward Shaping (Ng, Harada & Russell 1999).
+
+    Places each turn's shaping transition `f_k = clip(gamma^dt * Phi(s_{t_{k+1}}) - Phi(s_{t_k}), -c, +c)`
+    onto `deltas[turn_first_idx[k]]` (all other rows in that turn stay `0.0`), matching
+    `compute_decision_level_turn_gae`'s per-turn reward sum.
+
+    Exact boundary invariants:
+      - Terminated episodes (`any(done)` on the episode's final turn): `Phi(s_terminal) = 0.0`,
+        so `f_last = clip(0.0 - Phi(s_last), -c, +c)`. When unclipped, the discounted shaping sum
+        telescopes identically to `-Phi(s_0)` independent of actions.
+      - Truncated episodes (`done == False` on the final turn): `f_last = 0.0` (no spurious
+        terminal cliff; truncated GAE bootstrap handles continuation).
+    """
+    n = int(n_decisions)
+    ep_np = _to_1d_int64_np(episode_ids, "episode_ids")
+    tr_np = _to_1d_int64_np(turns, "turns")
+    dn_np = np.asarray(dones, dtype=np.bool_).reshape(-1)
+    fidx = _to_1d_int64_np(turn_first_idx, "turn_first_idx")
+    phi = np.asarray(turn_potentials, dtype=np.float64).reshape(-1)
+    if not (ep_np.shape[0] == tr_np.shape[0] == dn_np.shape[0] == n):
+        raise ValueError("episode_ids, turns, dones must all have length n_decisions")
+    k_tot = int(fidx.shape[0])
+    if int(phi.shape[0]) != k_tot:
+        raise ValueError(f"turn_potentials length {phi.shape[0]} != turn_first_idx length {k_tot}")
+    gamma_f = float(gamma)
+    clip_f = float(pbrs_clip)
+    if clip_f < 0.0 or not bool(np.isfinite(clip_f)):
+        raise ValueError(f"pbrs_clip must be finite and >= 0, got {pbrs_clip}")
+    deltas = np.zeros(n, dtype=np.float32)
+    if n == 0 or k_tot == 0:
+        return deltas, {
+            "n_turn_buckets": 0,
+            "n_episodes": 0,
+            "clip_frac": 0.0,
+            "mean_abs_delta": 0.0,
+            "max_abs_delta": 0.0,
+            "mean_phi": 0.0,
+        }
+
+    phi = np.where(np.isfinite(phi), phi, 0.0)
+    b_ep = ep_np[fidx]
+    b_tr = tr_np[fidx]
+    # Determine per-bucket done flag (True if ANY decision in that bucket has done=True)
+    b_done = np.zeros(k_tot, dtype=np.bool_)
+    for bi in range(k_tot):
+        st = int(fidx[bi])
+        ed = int(fidx[bi + 1]) if (bi + 1 < k_tot) else n
+        b_done[bi] = bool(dn_np[st:ed].any())
+
+    raw_f = np.zeros(k_tot, dtype=np.float64)
+    n_eps = 0
+    for bi in range(k_tot):
+        is_last_in_ep = (bi + 1 == k_tot) or (b_ep[bi + 1] != b_ep[bi])
+        if is_last_in_ep:
+            n_eps += 1
+            if b_done[bi]:
+                raw_f[bi] = -phi[bi]
+            else:
+                raw_f[bi] = 0.0
+        else:
+            dt = max(1, int(b_tr[bi + 1] - b_tr[bi]))
+            raw_f[bi] = (gamma_f ** dt) * phi[bi + 1] - phi[bi]
+
+    if clip_f > 0.0:
+        clipped_mask = np.abs(raw_f) > clip_f
+        eff_f = np.clip(raw_f, -clip_f, clip_f)
+    else:
+        clipped_mask = np.zeros(k_tot, dtype=np.bool_)
+        eff_f = raw_f
+
+    deltas[fidx] = eff_f.astype(np.float32)
+    stats = {
+        "n_turn_buckets": int(k_tot),
+        "n_episodes": int(n_eps),
+        "clip_frac": round(float(clipped_mask.mean()), 5),
+        "mean_abs_delta": round(float(np.abs(eff_f).mean()), 6),
+        "max_abs_delta": round(float(np.abs(eff_f).max()), 6),
+        "mean_phi": round(float(phi.mean()), 6),
+        "std_phi": round(float(phi.std()), 6),
+    }
+    return deltas, stats
+
+
 __all__ = [
     "DEFAULT_BPTT_BURN_IN",
     "DEFAULT_BPTT_LEN",
@@ -1222,11 +1352,13 @@ __all__ = [
     "broadcast_turn_to_decisions",
     "build_recurrent_turn_chunks",
     "compute_clipped_is_ratio",
+    "compute_clipped_pbrs_decision_deltas",
     "compute_decision_level_turn_gae",
     "compute_ppo_clipped_surrogate",
     "compute_ref_normalized_cf_dpo_loss",
     "compute_turn_gae",
     "extract_behavior_old_logp",
+    "extract_episode_turn_first_indices",
     "merge_behavior_and_init_logp",
     "pack_recurrent_chunk_minibatches",
     "resolve_trust_region_anchor",
