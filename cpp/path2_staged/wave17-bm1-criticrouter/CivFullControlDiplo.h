@@ -2547,7 +2547,10 @@ inline int RunCityStateDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
                 bOk = pMinorAI->IsProtectedByMajor(eMyPlayer);
             }
             audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::CS::PledgeProtect", bOk, iTurn);
-            if (bOk) ++actionsExecuted;
+            if (bOk) {
+                ++actionsExecuted;
+                NotifyWorldCombatResolved(eMyPlayer);
+            }
             break;
         } else if (chosen.id == CS_DIPLO_DEMAND_TRIBUTE) {
             bool bOk = false;
@@ -2557,7 +2560,10 @@ inline int RunCityStateDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
                 bOk = (pTreasury->GetGold() > iGoldBefore);
             }
             audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::CS::DemandTribute", bOk, iTurn);
-            if (bOk) ++actionsExecuted;
+            if (bOk) {
+                ++actionsExecuted;
+                NotifyWorldCombatResolved(eMyPlayer);
+            }
             break;
         } else if (chosen.id == CS_DIPLO_GIFT_GOLD_SMALL ||
                    chosen.id == CS_DIPLO_GIFT_GOLD_MEDIUM ||
@@ -2572,6 +2578,7 @@ inline int RunCityStateDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
             audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::CS::GoldGift", bOk, iTurn);
             if (bOk) {
                 ++actionsExecuted;
+                NotifyWorldCombatResolved(eMyPlayer);
             } else {
                 break;
             }

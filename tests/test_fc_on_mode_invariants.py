@@ -730,3 +730,37 @@ def test_bug343_no_leaking_engine_combat_preview_calls() -> None:
         for forbidden in ("IsEmpireUnhappy", "isGoldenAge", "GetAreaEffectModifier", "IsFriendlyUnitAdjacent", "GetEffectiveFlankingBonus", "getOwningCity"):
             assert forbidden not in enemy_fn, f"VisibleEnemyDefense100FoW must not read {forbidden}"
 
+
+def test_rotating_audit3_cs_diplo_refreshes_world_encode_cache() -> None:
+    """Observation-integrity regression: RunCityStateDiplomacy must call NotifyWorldCombatResolved
+    after PledgeProtect, DemandTribute, and GoldGift so multi-pass CS gold gifts (up to 6/turn in v18)
+    and subsequent City-States never score against stale [EMP] gold or TOK_CITY_STATE influence."""
+    checked_paths = (
+        REPO_ROOT / "cpp" / "policy" / "CivFullControlDiplo.h",
+        REPO_ROOT / "cpp" / "path2_staged" / "wave17-bm1-criticrouter" / "CivFullControlDiplo.h",
+        REPO_ROOT / "cpp" / "path2_staged" / "wave18-multi-victory" / "CivFullControlDiplo.h",
+    )
+    for path in checked_paths:
+        clean = _read_clean(path)
+        for marker in ('"FC::CS::PledgeProtect"', '"FC::CS::DemandTribute"', '"FC::CS::GoldGift"'):
+            idx = clean.find(marker)
+            assert idx >= 0, f"Missing {marker} in {path.relative_to(REPO_ROOT)}"
+            window = clean[idx : idx + 260]
+            assert "NotifyWorldCombatResolved(eMyPlayer);" in window, (
+                f"Stale WorldEncodeCache bug: {marker} missing NotifyWorldCombatResolved(eMyPlayer) in {path.relative_to(REPO_ROOT)}"
+            )
+
+
+def test_rotating_audit3_v18_great_musician_requires_revealed_owner_fow() -> None:
+    """Observation-integrity FoW regression: v18 Great Musician Concert Tour pathing must verify
+    getRevealedOwner(eTeam) == eOther (or direct visibility) on revealed rival capitals so capital
+    relocation under Fog of War is never leaked."""
+    units_path = REPO_ROOT / "cpp" / "path2_staged" / "wave18-multi-victory" / "CivFullControlUnits.h"
+    clean = _read_clean(units_path)
+    idx = clean.find('moveTag = "GMU_CONCERT_TOUR"')
+    assert idx >= 0
+    window = clean[max(0, idx - 600) : idx]
+    assert "pOCap->plot()->getRevealedOwner(eTeam) == eOther" in window
+    assert "UnitsDetail::IsPlotVisible(pOCap->plot(), eTeam)" in window
+
+

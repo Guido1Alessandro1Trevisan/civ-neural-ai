@@ -5377,9 +5377,10 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                     if (!canEnter) continue;
                     const CvCity* pOCap = kOther.getCapitalCity();
                     const bool capKnown = (pOCap != NULL && pOCap->plot() != NULL) &&
-                        (UnitsDetail::IsV18CultureObsEnabled()
-                             ? pOCap->plot()->isRevealed(eTeam)
-                             : UnitsDetail::IsPlotVisible(pOCap->plot(), eTeam));
+                        (UnitsDetail::IsPlotVisible(pOCap->plot(), eTeam) ||
+                         (UnitsDetail::IsV18CultureObsEnabled() &&
+                          pOCap->plot()->isRevealed(eTeam) &&
+                          pOCap->plot()->getRevealedOwner(eTeam) == eOther));
                     if (!capKnown) continue;
                     const int d = plotDistance(curX, curY, pOCap->getX(), pOCap->getY());
                     if (d < bestDist) {
