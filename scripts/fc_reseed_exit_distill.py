@@ -86,6 +86,9 @@ REQUIRED_EXIT_KEYS: Tuple[str, ...] = (
 
 OPTIONAL_EXIT_KEYS: Tuple[str, ...] = (
     "official_outcome",
+    "episode_id",
+    "turn",
+    "decision_id",
 )
 
 
@@ -405,6 +408,463 @@ def evaluate_exit_holdout(
     }
 
 
+def _build_episode_turn_slots(
+    data: Mapping[str, np.ndarray],
+) -> List[Dict[str, Any]]:
+    """Group sequential decision rows into exact C++ Bug-#21 turn slots per episode.
+
+    In `CivFullControlNet.h::EncodeWorld`, turn `T`'s first scored decision (`commit_row`)
+    consumes `M_{T-1}` and commits `M_T = GRU(world(commit_row), M_{T-1})` for subsequent
+    re-encoded decisions of turn `T` (`post_rows`). Rows in turn `T` whose recorded
+    `mem_prev` matches `commit_row` (`pre_rows`, including `commit_row`) consume `M_{T-1}`.
+    """
+    n = len(data["sub_id"])
+    if n == 0:
+        return []
+    if "episode_id" in data:
+        ep_ids = np.asarray(data["episode_id"], dtype=np.int64)
+    else:
+        ep_ids = np.asarray(data["cf_group_id"], dtype=np.int64)
+    turns = np.asarray(data["turn"], dtype=np.int64) if "turn" in data else np.arange(n, dtype=np.int64)
+    dec_ids = np.asarray(data["decision_id"], dtype=np.int64) if "decision_id" in data else np.arange(n, dtype=np.int64)
+    mem_prev = np.asarray(data["mem_prev"], dtype=np.float32)
+    gids = np.asarray(data["cf_group_id"], dtype=np.int64)
+
+    # Sort once by (episode_id, turn, decision_id) preserving original row indices
+    order = np.lexsort((dec_ids, turns, ep_ids))
+    ep_s = ep_ids[order]
+    turn_s = turns[order]
+
+    episodes: List[Dict[str, Any]] = []
+    # Find episode boundaries
+    ep_starts = np.concatenate([[0], np.flatnonzero(ep_s[1:] != ep_s[:-1]) + 1, [n]])
+    for i in range(len(ep_starts) - 1):
+        s0, s1 = int(ep_starts[i]), int(ep_starts[i + 1])
+        ep_rows = order[s0:s1]
+        ep_turns = turn_s[s0:s1]
+        t_starts = np.concatenate([[0], np.flatnonzero(ep_turns[1:] != ep_turns[:-1]) + 1, [len(ep_rows)]])
+        slots: List[Dict[str, Any]] = []
+        for j in range(len(t_starts) - 1):
+            ts0, ts1 = int(t_starts[j]), int(t_starts[j + 1])
+            t_rows = ep_rows[ts0:ts1]
+            commit_row = int(t_rows[0])
+            base_m = mem_prev[commit_row]
+            if len(t_rows) == 1:
+                pre_rows = t_rows
+                post_rows = np.empty(0, dtype=np.int64)
+            else:
+                diffs = np.max(np.abs(mem_prev[t_rows] - base_m[None, :]), axis=-1)
+                is_pre = diffs <= 1e-4
+                is_pre[0] = True
+                pre_rows = t_rows[is_pre]
+                post_rows = t_rows[~is_pre]
+            slots.append(
+                {
+                    "turn": int(ep_turns[ts0]),
+                    "commit_row": commit_row,
+                    "pre_rows": pre_rows,
+                    "post_rows": post_rows,
+                }
+            )
+        episodes.append(
+            {
+                "episode_id": int(ep_s[s0]),
+                "cf_group_id": int(gids[ep_rows[0]]),
+                "slots": slots,
+            }
+        )
+    return episodes
+
+
+def build_turn_bptt_windows(
+    data: Mapping[str, np.ndarray],
+    *,
+    bptt_len: int = 8,
+    stride: Optional[int] = None,
+    is_pos: Optional[np.ndarray] = None,
+) -> List[Dict[str, Any]]:
+    """Slice episode turn slots into contiguous `<= bptt_len`-turn R2D2 BPTT windows."""
+    k = max(1, int(bptt_len))
+    st = max(1, k // 2) if stride is None else max(1, int(stride))
+    episodes = _build_episode_turn_slots(data)
+    windows: List[Dict[str, Any]] = []
+    for ep in episodes:
+        slots = ep["slots"]
+        n_t = len(slots)
+        if n_t == 0:
+            continue
+        pos_flag = bool(is_pos[slots[0]["commit_row"]]) if is_pos is not None else True
+        if n_t <= k:
+            windows.append(
+                {
+                    "episode_id": ep["episode_id"],
+                    "cf_group_id": ep["cf_group_id"],
+                    "is_pos": pos_flag,
+                    "slots": slots,
+                }
+            )
+            continue
+        starts = list(range(0, n_t - k + 1, st))
+        if starts[-1] != n_t - k:
+            starts.append(n_t - k)
+        for s in starts:
+            windows.append(
+                {
+                    "episode_id": ep["episode_id"],
+                    "cf_group_id": ep["cf_group_id"],
+                    "is_pos": pos_flag,
+                    "slots": slots[s : s + k],
+                }
+            )
+    return windows
+
+
+def _group_paired_bptt_windows(
+    windows: Sequence[Dict[str, Any]],
+) -> List[Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]]:
+    """Group `(pos_windows, neg_windows)` by `cf_group_id` for zero-skew paired BPTT sampling."""
+    by_g: Dict[int, Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]] = {}
+    for w in windows:
+        g = int(w["cf_group_id"])
+        p_list, n_list = by_g.setdefault(g, ([], []))
+        if w["is_pos"]:
+            p_list.append(w)
+        else:
+            n_list.append(w)
+    return [(p, n) for g, (p, n) in sorted(by_g.items()) if p and n]
+
+
+def compute_bptt_window_losses(
+    student: PureCivFormer,
+    init_model: PureCivFormer,
+    data: Mapping[str, np.ndarray],
+    adv_w: np.ndarray,
+    sub_table_t: torch.Tensor,
+    batch_windows: Sequence[Dict[str, Any]],
+    *,
+    mode: str,
+    rng: np.random.Generator,
+    dec_per_turn: int = 2,
+    clip_eps: float = 0.25,
+    device: torch.device,
+    use_bf16: bool = True,
+) -> Tuple[torch.Tensor, torch.Tensor, int]:
+    """Unroll live turn-level `[MEM]` across `K` turns with autograd and return `(loss_pg, loss_kl, n_rows)`.
+
+    Initializes `mem_s = mem_i = stored mem_prev[commit_row_0]` (R2D2 stored-state burn-in) so
+    `KL(P_init || P_student) == 0.0` at `theta == theta_init`, then propagates `mem_next` live
+    across all turns in the window WITHOUT detaching inside the BPTT horizon.
+    """
+    b_win = len(batch_windows)
+    if b_win == 0:
+        z = torch.tensor(0.0, device=device)
+        return z, z, 0
+    max_t = max(len(w["slots"]) for w in batch_windows)
+    extra_k = max(0, int(dec_per_turn) - 1)
+
+    c0_idx = np.asarray([w["slots"][0]["commit_row"] for w in batch_windows], dtype=np.int64)
+    mem_s = torch.from_numpy(data["mem_prev"][c0_idx]).to(device=device, dtype=torch.float32)
+    mem_i = mem_s.detach().clone()
+
+    pg_terms: List[torch.Tensor] = []
+    kl_terms: List[torch.Tensor] = []
+    sw_terms: List[torch.Tensor] = []
+    n_scored = 0
+
+    for t in range(max_t):
+        active_pos = [wi for wi, w in enumerate(batch_windows) if t < len(w["slots"])]
+        if not active_pos:
+            break
+        active_t = torch.as_tensor(active_pos, device=device, dtype=torch.long)
+        c_idx = np.asarray([batch_windows[wi]["slots"][t]["commit_row"] for wi in active_pos], dtype=np.int64)
+
+        cur_mem_s = mem_s.index_select(0, active_t)
+        cur_mem_i = mem_i.index_select(0, active_t)
+
+        # 1. Turn-commit decision: consumes M_{t-1} and produces live M_t with autograd!
+        s_logits, cm, next_mem_s = de._forward_logits_and_mem_batch(
+            student, data, c_idx, device=device, use_bf16=use_bf16, mem_prev_override=cur_mem_s
+        )
+        with torch.no_grad():
+            i_logits, _, next_mem_i = de._forward_logits_and_mem_batch(
+                init_model, data, c_idx, device=device, use_bf16=use_bf16, mem_prev_override=cur_mem_i
+            )
+            i_probs = F.softmax(i_logits.float().masked_fill(~cm, -1e9), dim=-1) * cm.float()
+
+        chosen_t = torch.from_numpy(data["chosen_idx"][c_idx]).to(device=device, dtype=torch.long)
+        adv_t = torch.from_numpy(adv_w[c_idx]).to(device=device, dtype=torch.float32)
+        sw_c = sub_table_t[torch.from_numpy(data["sub_id"][c_idx]).to(device=device, dtype=torch.long)]
+        pg_terms.append(
+            compute_clipped_contrastive_loss_per_row(s_logits, i_logits, chosen_t, cm, adv_t, clip_eps=float(clip_eps))
+        )
+        kl_terms.append(de.compute_forward_kl_per_row(s_logits, i_probs, cm))
+        sw_terms.append(sw_c)
+        n_scored += len(c_idx)
+
+        # 2. Additional decisions inside turn t (post_rows consume live next_mem_s; extra pre_rows consume cur_mem_s)
+        if extra_k > 0:
+            ex_rows: List[int] = []
+            ex_mem_s_list: List[torch.Tensor] = []
+            ex_mem_i_list: List[torch.Tensor] = []
+            for loc_i, wi in enumerate(active_pos):
+                slot = batch_windows[wi]["slots"][t]
+                post_r = slot["post_rows"]
+                pre_r = slot["pre_rows"][1:]  # exclude commit_row already scored
+                picked = 0
+                if len(post_r) > 0:
+                    take = min(extra_k, len(post_r))
+                    chosen_r = (
+                        post_r
+                        if len(post_r) <= take
+                        else rng.choice(post_r, size=take, replace=False)
+                    )
+                    for r in np.asarray(chosen_r, dtype=np.int64).tolist():
+                        ex_rows.append(r)
+                        ex_mem_s_list.append(next_mem_s[loc_i])
+                        ex_mem_i_list.append(next_mem_i[loc_i])
+                        picked += 1
+                if picked < extra_k and len(pre_r) > 0:
+                    take = min(extra_k - picked, len(pre_r))
+                    chosen_r = (
+                        pre_r
+                        if len(pre_r) <= take
+                        else rng.choice(pre_r, size=take, replace=False)
+                    )
+                    for r in np.asarray(chosen_r, dtype=np.int64).tolist():
+                        ex_rows.append(r)
+                        ex_mem_s_list.append(cur_mem_s[loc_i])
+                        ex_mem_i_list.append(cur_mem_i[loc_i])
+            if ex_rows:
+                ex_idx = np.asarray(ex_rows, dtype=np.int64)
+                ex_ms = torch.stack(ex_mem_s_list, dim=0)
+                ex_mi = torch.stack(ex_mem_i_list, dim=0)
+                es_logits, ecm = de._forward_logits_batch(
+                    student, data, ex_idx, device=device, use_bf16=use_bf16, mem_prev_override=ex_ms
+                )
+                with torch.no_grad():
+                    ei_logits, _ = de._forward_logits_batch(
+                        init_model, data, ex_idx, device=device, use_bf16=use_bf16, mem_prev_override=ex_mi
+                    )
+                    ei_probs = F.softmax(ei_logits.float().masked_fill(~ecm, -1e9), dim=-1) * ecm.float()
+                e_chosen = torch.from_numpy(data["chosen_idx"][ex_idx]).to(device=device, dtype=torch.long)
+                e_adv = torch.from_numpy(adv_w[ex_idx]).to(device=device, dtype=torch.float32)
+                e_sw = sub_table_t[torch.from_numpy(data["sub_id"][ex_idx]).to(device=device, dtype=torch.long)]
+                pg_terms.append(
+                    compute_clipped_contrastive_loss_per_row(
+                        es_logits, ei_logits, e_chosen, ecm, e_adv, clip_eps=float(clip_eps)
+                    )
+                )
+                kl_terms.append(de.compute_forward_kl_per_row(es_logits, ei_probs, ecm))
+                sw_terms.append(e_sw)
+                n_scored += len(ex_idx)
+
+        # 3. Advance recurrent memory state (preserve autograd graph without in-place mutation)
+        if len(active_pos) == b_win:
+            mem_s = next_mem_s
+            mem_i = next_mem_i
+        else:
+            new_mem_s = mem_s.clone()
+            new_mem_s[active_t] = next_mem_s
+            mem_s = new_mem_s
+            new_mem_i = mem_i.clone()
+            new_mem_i[active_t] = next_mem_i
+            mem_i = new_mem_i
+
+    all_pg = torch.cat(pg_terms, dim=0)
+    all_kl = torch.cat(kl_terms, dim=0)
+    all_sw = torch.cat(sw_terms, dim=0)
+    all_sw = all_sw / torch.clamp(all_sw.mean(), min=1e-6)
+    loss_pg = all_pg.mean() if mode.startswith("contrastive_") else (all_pg * all_sw).mean()
+    loss_kl = (all_kl * all_sw).mean()
+    return loss_pg, loss_kl, int(n_scored)
+
+
+@torch.no_grad()
+def evaluate_exit_holdout_recurrent(
+    student: PureCivFormer,
+    init_model: PureCivFormer,
+    val_pos: Mapping[str, np.ndarray],
+    val_neg: Mapping[str, np.ndarray],
+    val_k1: Mapping[str, np.ndarray],
+    *,
+    device: torch.device,
+    batch_size: int = 512,
+    use_bf16: bool = True,
+    n_bootstrap: int = 2000,
+    boot_seed: int = 42,
+) -> Dict[str, Any]:
+    """Evaluate student vs init_model on disjoint held-out openings using LIVE-UNROLLED `[MEM]` per episode."""
+    student.eval()
+    init_model.eval()
+
+    def _score_dataset_recurrent(ds: Mapping[str, np.ndarray]) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        n = len(ds["sub_id"])
+        dlogp = np.zeros(n, dtype=np.float64)
+        kl = np.zeros(n, dtype=np.float64)
+        agree = np.zeros(n, dtype=np.float64)
+        sub = np.asarray(ds["sub_id"], dtype=np.int64)
+        if n == 0:
+            return dlogp, kl, agree, sub
+        episodes = _build_episode_turn_slots(ds)
+        n_ep = len(episodes)
+        max_t = max((len(ep["slots"]) for ep in episodes), default=0)
+        c0_idx = np.asarray([ep["slots"][0]["commit_row"] for ep in episodes], dtype=np.int64)
+        mem_s = torch.from_numpy(ds["mem_prev"][c0_idx]).to(device=device, dtype=torch.float32)
+        mem_i = mem_s.clone()
+
+        def _record_scores(rows_idx: np.ndarray, ms_in: torch.Tensor, mi_in: torch.Tensor) -> None:
+            for start in range(0, len(rows_idx), batch_size):
+                end = min(len(rows_idx), start + batch_size)
+                r_sub = rows_idx[start:end]
+                s_l, cm = de._forward_logits_batch(
+                    student, ds, r_sub, device=device, use_bf16=use_bf16, mem_prev_override=ms_in[start:end]
+                )
+                i_l, _ = de._forward_logits_batch(
+                    init_model, ds, r_sub, device=device, use_bf16=use_bf16, mem_prev_override=mi_in[start:end]
+                )
+                chosen = torch.from_numpy(ds["chosen_idx"][r_sub]).to(device=device, dtype=torch.long)
+                ms_f = s_l.float().masked_fill(~cm, -1e9)
+                mi_f = i_l.float().masked_fill(~cm, -1e9)
+                lps = F.log_softmax(ms_f, dim=-1)
+                lpi = F.log_softmax(mi_f, dim=-1)
+                pi = torch.exp(lpi) * cm.float()
+                dlogp[r_sub] = (
+                    lps.gather(1, chosen.unsqueeze(1)).squeeze(1) - lpi.gather(1, chosen.unsqueeze(1)).squeeze(1)
+                ).cpu().numpy()
+                kl[r_sub] = torch.sum(pi * (lpi - lps), dim=-1).cpu().numpy()
+                agree[r_sub] = (torch.argmax(ms_f, dim=-1) == torch.argmax(mi_f, dim=-1)).float().cpu().numpy()
+
+        for t in range(max_t):
+            active = [ei for ei, ep in enumerate(episodes) if t < len(ep["slots"])]
+            if not active:
+                break
+            act_t = torch.as_tensor(active, device=device, dtype=torch.long)
+            c_idx = np.asarray([episodes[ei]["slots"][t]["commit_row"] for ei in active], dtype=np.int64)
+            cur_ms = mem_s.index_select(0, act_t)
+            cur_mi = mem_i.index_select(0, act_t)
+            # Chunk commit calls if n_ep > batch_size
+            next_ms_parts: List[torch.Tensor] = []
+            next_mi_parts: List[torch.Tensor] = []
+            for start in range(0, len(c_idx), batch_size):
+                end = min(len(c_idx), start + batch_size)
+                r_sub = c_idx[start:end]
+                s_l, cm, nms = de._forward_logits_and_mem_batch(
+                    student, ds, r_sub, device=device, use_bf16=use_bf16, mem_prev_override=cur_ms[start:end]
+                )
+                i_l, _, nmi = de._forward_logits_and_mem_batch(
+                    init_model, ds, r_sub, device=device, use_bf16=use_bf16, mem_prev_override=cur_mi[start:end]
+                )
+                next_ms_parts.append(nms)
+                next_mi_parts.append(nmi)
+                chosen = torch.from_numpy(ds["chosen_idx"][r_sub]).to(device=device, dtype=torch.long)
+                ms_f = s_l.float().masked_fill(~cm, -1e9)
+                mi_f = i_l.float().masked_fill(~cm, -1e9)
+                lps = F.log_softmax(ms_f, dim=-1)
+                lpi = F.log_softmax(mi_f, dim=-1)
+                pi = torch.exp(lpi) * cm.float()
+                dlogp[r_sub] = (
+                    lps.gather(1, chosen.unsqueeze(1)).squeeze(1) - lpi.gather(1, chosen.unsqueeze(1)).squeeze(1)
+                ).cpu().numpy()
+                kl[r_sub] = torch.sum(pi * (lpi - lps), dim=-1).cpu().numpy()
+                agree[r_sub] = (torch.argmax(ms_f, dim=-1) == torch.argmax(mi_f, dim=-1)).float().cpu().numpy()
+
+            next_ms = torch.cat(next_ms_parts, dim=0)
+            next_mi = torch.cat(next_mi_parts, dim=0)
+
+            # Score all remaining pre_rows and post_rows in turn t
+            rem_rows: List[int] = []
+            rem_ms: List[torch.Tensor] = []
+            rem_mi: List[torch.Tensor] = []
+            for loc_i, ei in enumerate(active):
+                slot = episodes[ei]["slots"][t]
+                for r in slot["pre_rows"][1:].tolist():
+                    rem_rows.append(int(r))
+                    rem_ms.append(cur_ms[loc_i])
+                    rem_mi.append(cur_mi[loc_i])
+                for r in slot["post_rows"].tolist():
+                    rem_rows.append(int(r))
+                    rem_ms.append(next_ms[loc_i])
+                    rem_mi.append(next_mi[loc_i])
+            if rem_rows:
+                _record_scores(np.asarray(rem_rows, dtype=np.int64), torch.stack(rem_ms, dim=0), torch.stack(rem_mi, dim=0))
+
+            mem_s[act_t] = next_ms
+            mem_i[act_t] = next_mi
+
+        return dlogp, kl, agree, sub
+
+    pos_dlogp, pos_kl, pos_agree, _ = _score_dataset_recurrent(val_pos)
+    neg_dlogp, neg_kl, neg_agree, _ = _score_dataset_recurrent(val_neg)
+    k1_dlogp, k1_kl, k1_agree, k1_sub = _score_dataset_recurrent(val_k1)
+
+    pos_g = np.asarray(val_pos["cf_group_id"], dtype=np.int64)
+    neg_g = np.asarray(val_neg["cf_group_id"], dtype=np.int64)
+    pos_ss = np.asarray(val_pos["source_seed"], dtype=np.int64)
+    common_g = sorted(set(pos_g.tolist()) & set(neg_g.tolist()))
+
+    group_margins: List[float] = []
+    opening_margins_map: Dict[int, List[float]] = {}
+    for g in common_g:
+        pm = pos_g == g
+        nm = neg_g == g
+        m_val = float(np.mean(pos_dlogp[pm]) - np.mean(neg_dlogp[nm]))
+        op = int(pos_ss[pm][0])
+        group_margins.append(m_val)
+        opening_margins_map.setdefault(op, []).append(m_val)
+
+    gm_arr = np.asarray(group_margins, dtype=np.float64)
+    op_keys = sorted(opening_margins_map.keys())
+    op_means = np.asarray([float(np.mean(opening_margins_map[k])) for k in op_keys], dtype=np.float64)
+
+    rng = np.random.default_rng(int(boot_seed))
+    boot_lo, boot_hi, p_boot_gt0 = 0.0, 0.0, 1.0
+    if len(op_means) >= 2:
+        draws = rng.integers(0, len(op_means), size=(int(n_bootstrap), len(op_means)))
+        bmeans = np.mean(op_means[draws], axis=1)
+        boot_lo = float(np.percentile(bmeans, 2.5))
+        boot_hi = float(np.percentile(bmeans, 97.5))
+        p_boot_gt0 = float(np.mean(bmeans <= 0.0))
+
+    sub_kl: Dict[str, float] = {}
+    sub_agree: Dict[str, float] = {}
+    max_sub_kl = 0.0
+    for s in sorted(np.unique(k1_sub).tolist()):
+        m = k1_sub == s
+        sk = float(np.mean(k1_kl[m]))
+        sa = float(np.mean(k1_agree[m]))
+        sub_kl[str(s)] = round(sk, 6)
+        sub_agree[str(s)] = round(sa, 6)
+        if int(np.sum(m)) >= 20:
+            max_sub_kl = max(max_sub_kl, sk)
+
+    u_mask = k1_sub == 5
+    unit_order_agree = float(np.mean(k1_agree[u_mask])) if np.any(u_mask) else 1.0
+
+    return {
+        "eval_mode": "live_recurrent_unroll",
+        "n_val_openings": int(len(op_keys)),
+        "n_val_groups": int(len(gm_arr)),
+        "val_pos_rows": int(len(pos_dlogp)),
+        "val_neg_rows": int(len(neg_dlogp)),
+        "val_k1_rows": int(len(k1_dlogp)),
+        "val_pos_mean_dlogp": round(float(np.mean(pos_dlogp)), 6) if len(pos_dlogp) else 0.0,
+        "val_neg_mean_dlogp": round(float(np.mean(neg_dlogp)), 6) if len(neg_dlogp) else 0.0,
+        "val_group_margin_mean": round(float(np.mean(gm_arr)), 6) if len(gm_arr) else 0.0,
+        "val_opening_margin_mean": round(float(np.mean(op_means)), 6) if len(op_means) else 0.0,
+        "val_opening_margin_ci95": [round(boot_lo, 6), round(boot_hi, 6)],
+        "val_opening_margin_p_le0": round(p_boot_gt0, 6),
+        "val_group_rank_acc": round(float(np.mean(gm_arr > 0.0) + 0.5 * np.mean(gm_arr == 0.0)), 6) if len(gm_arr) else 0.5,
+        "val_opening_rank_acc": round(float(np.mean(op_means > 0.0) + 0.5 * np.mean(op_means == 0.0)), 6) if len(op_means) else 0.5,
+        "val_k1_mean_kl": round(float(np.mean(k1_kl)), 6) if len(k1_kl) else 0.0,
+        "val_k1_max_sub_kl": round(max_sub_kl, 6),
+        "val_k1_top1_agree": round(float(np.mean(k1_agree)), 6) if len(k1_agree) else 1.0,
+        "val_unit_order_agree": round(unit_order_agree, 6),
+        "val_per_sub_kl": sub_kl,
+        "val_per_sub_agree": sub_agree,
+        "per_opening_margins": {str(k): round(float(np.mean(opening_margins_map[k])), 6) for k in op_keys},
+    }
+
+
 def train_reseed_exit(
     *,
     init_checkpoint: Path,
@@ -429,11 +889,16 @@ def train_reseed_exit(
     sub_weight_power: float = 0.5,
     outcome_gate: bool = False,
     loss_weight_scale: float = 0.25,
+    bptt_len: int = 1,
+    bptt_dec_per_turn: int = 2,
+    eval_recurrent: bool = False,
     seed: int = 42,
     device_str: str = "auto",
 ) -> Dict[str, Any]:
     if mode not in ("contrastive_real", "contrastive_shuffled", "pos_sft_real", "ctrl_k1"):
         raise ValueError(f"Unsupported mode: {mode!r}")
+    eff_bptt_len = max(1, int(bptt_len))
+    eff_dec_per_turn = max(1, int(bptt_dec_per_turn))
 
     out_dir.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(int(seed))
@@ -498,8 +963,10 @@ def train_reseed_exit(
         keep_nz = np.flatnonzero(np.abs(adv_w) > 0.0)
         tr_main = slice_batch(tr_main, keep_nz)
         adv_w = adv_w[keep_nz]
+        tr_is_pos: Optional[np.ndarray] = is_pos[keep_nz]
     elif mode == "pos_sft_real":
         tr_main = tr_pos
+        tr_is_pos = None
         raw_mag = np.clip(
             np.log1p(np.maximum(0.0, tr_main["cf_score"].astype(np.float64))) / math.log1p(25.0),
             0.25,
@@ -522,6 +989,7 @@ def train_reseed_exit(
         pick = np.sort(rng_k1.choice(len(tr_k1["sub_id"]), size=cap_n, replace=False))
         tr_main = slice_batch(tr_k1, pick)
         adv_w = np.ones(len(tr_main["sub_id"]), dtype=np.float32)
+        tr_is_pos = None
         weight_stats = {"n_rows": int(len(adv_w)), "weight_mean": 1.0}
 
     if not mode.startswith("contrastive_"):
@@ -561,12 +1029,37 @@ def train_reseed_exit(
     n_anc = len(tr_k1["sub_id"])
     warmup_steps = max(20, int(0.08 * steps))
 
+    # Pre-build R2D2 turn-level BPTT windows when bptt_len > 1
+    bptt_windows: List[Dict[str, Any]] = []
+    bptt_paired_groups: List[Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]] = []
+    bptt_windows_per_step = 0
+    if eff_bptt_len > 1:
+        bptt_windows = build_turn_bptt_windows(
+            tr_main,
+            bptt_len=eff_bptt_len,
+            stride=max(1, eff_bptt_len // 2),
+            is_pos=tr_is_pos,
+        )
+        if mode.startswith("contrastive_"):
+            bptt_paired_groups = _group_paired_bptt_windows(bptt_windows)
+            if not bptt_paired_groups:
+                raise RuntimeError("No paired pos/neg BPTT windows available for contrastive mode")
+            # Target ~batch_size decisions per step: 2 windows per pair * bptt_len * dec_per_turn
+            n_pairs_step = max(1, int(round(float(batch_size) / max(1.0, float(2 * eff_bptt_len * eff_dec_per_turn)))))
+            bptt_windows_per_step = 2 * n_pairs_step
+        else:
+            if not bptt_windows:
+                raise RuntimeError("No BPTT windows available")
+            bptt_windows_per_step = max(1, int(round(float(batch_size) / max(1.0, float(eff_bptt_len * eff_dec_per_turn)))))
+
     # PureCivFormer uses LayerNorm (no BatchNorm); keeping eval() disables dropout noise
     # so KL(P_init || P_student) == 0.0 and ratio == 1.0 EXACTLY at theta == theta_init.
     student.eval()
     loss_hist: List[float] = []
     pg_hist: List[float] = []
     kl_hist: List[float] = []
+    mem_gru_grad_norms: List[float] = []
+    bptt_scored_rows_total = 0
 
     for step in range(1, int(steps) + 1):
         # Cosine LR with linear warmup
@@ -579,25 +1072,53 @@ def train_reseed_exit(
             base_lr = float(lr) if (gi == 0 and bridge_params) else float(trunk_lr)
             pg["lr"] = base_lr * lr_scale
 
-        idx = rng.integers(0, n_main, size=min(int(batch_size), n_main))
-        s_logits, cm = de._forward_logits_batch(student, tr_main, idx, device=device, use_bf16=use_bf16)
-        with torch.no_grad():
-            i_logits, _ = de._forward_logits_batch(init_model, tr_main, idx, device=device, use_bf16=use_bf16)
-            i_probs = F.softmax(i_logits.float().masked_fill(~cm, -1e9), dim=-1) * cm.float()
+        if eff_bptt_len > 1:
+            if mode.startswith("contrastive_"):
+                n_pairs_step = max(1, bptt_windows_per_step // 2)
+                g_picks = rng.integers(0, len(bptt_paired_groups), size=n_pairs_step)
+                step_windows: List[Dict[str, Any]] = []
+                for gi_pick in g_picks.tolist():
+                    p_list, n_list = bptt_paired_groups[gi_pick]
+                    step_windows.append(p_list[int(rng.integers(0, len(p_list)))])
+                    step_windows.append(n_list[int(rng.integers(0, len(n_list)))])
+            else:
+                w_picks = rng.integers(0, len(bptt_windows), size=bptt_windows_per_step)
+                step_windows = [bptt_windows[int(wi)] for wi in w_picks.tolist()]
+            loss_pg, loss_kl_main, n_sc = compute_bptt_window_losses(
+                student,
+                init_model,
+                tr_main,
+                adv_w,
+                sub_table_t,
+                step_windows,
+                mode=mode,
+                rng=rng,
+                dec_per_turn=eff_dec_per_turn,
+                clip_eps=float(clip_eps),
+                device=device,
+                use_bf16=use_bf16,
+            )
+            bptt_scored_rows_total += n_sc
+        else:
+            idx = rng.integers(0, n_main, size=min(int(batch_size), n_main))
+            s_logits, cm = de._forward_logits_batch(student, tr_main, idx, device=device, use_bf16=use_bf16)
+            with torch.no_grad():
+                i_logits, _ = de._forward_logits_batch(init_model, tr_main, idx, device=device, use_bf16=use_bf16)
+                i_probs = F.softmax(i_logits.float().masked_fill(~cm, -1e9), dim=-1) * cm.float()
 
-        chosen_t = torch.from_numpy(tr_main["chosen_idx"][idx]).to(device=device, dtype=torch.long)
-        adv_t = torch.from_numpy(adv_w[idx]).to(device=device, dtype=torch.float32)
-        sw_t = sub_table_t[torch.from_numpy(tr_main["sub_id"][idx]).to(device=device, dtype=torch.long)]
-        sw_t = sw_t / torch.clamp(sw_t.mean(), min=1e-6)
+            chosen_t = torch.from_numpy(tr_main["chosen_idx"][idx]).to(device=device, dtype=torch.long)
+            adv_t = torch.from_numpy(adv_w[idx]).to(device=device, dtype=torch.float32)
+            sw_t = sub_table_t[torch.from_numpy(tr_main["sub_id"][idx]).to(device=device, dtype=torch.long)]
+            sw_t = sw_t / torch.clamp(sw_t.mean(), min=1e-6)
 
-        row_pg = compute_clipped_contrastive_loss_per_row(
-            s_logits, i_logits, chosen_t, cm, adv_t, clip_eps=float(clip_eps)
-        )
-        row_kl = de.compute_forward_kl_per_row(s_logits, i_probs, cm)
-        # Contrastive advantages already include the subsystem factors.
-        # Keep KL weighting independent of the signed objective.
-        loss_pg = row_pg.mean() if mode.startswith("contrastive_") else (row_pg * sw_t).mean()
-        loss_kl_main = (row_kl * sw_t).mean()
+            row_pg = compute_clipped_contrastive_loss_per_row(
+                s_logits, i_logits, chosen_t, cm, adv_t, clip_eps=float(clip_eps)
+            )
+            row_kl = de.compute_forward_kl_per_row(s_logits, i_probs, cm)
+            # Contrastive advantages already include the subsystem factors.
+            # Keep KL weighting independent of the signed objective.
+            loss_pg = row_pg.mean() if mode.startswith("contrastive_") else (row_pg * sw_t).mean()
+            loss_kl_main = (row_kl * sw_t).mean()
 
         # Selection-free k1 init-KL anchor batch (keeps peaceful/global policy tight to init)
         loss_kl_anc = torch.tensor(0.0, device=device)
@@ -614,6 +1135,9 @@ def train_reseed_exit(
         loss = loss_pg + float(kl_coef) * loss_kl_main + float(anchor_kl_coef) * loss_kl_anc
         opt.zero_grad(set_to_none=True)
         loss.backward()
+        mem_grads = [p.grad.detach().float().reshape(-1) for p in student.mem_gru.parameters() if p.grad is not None]
+        if mem_grads:
+            mem_gru_grad_norms.append(float(torch.linalg.vector_norm(torch.cat(mem_grads)).item()))
         torch.nn.utils.clip_grad_norm_(bridge_params + trunk_params, max_norm=1.0)
         opt.step()
 
@@ -640,10 +1164,40 @@ def train_reseed_exit(
         batch_size=max(256, int(batch_size)),
         use_bf16=use_bf16,
     )
+    final_val_recurrent: Optional[Dict[str, Any]] = None
+    if bool(eval_recurrent) or eff_bptt_len > 1 or scope in ("bridge_mem_u1", "full_trunk"):
+        if "episode_id" in va_pos and "turn" in va_pos:
+            final_val_recurrent = evaluate_exit_holdout_recurrent(
+                student,
+                init_model,
+                va_pos,
+                va_neg,
+                va_k1,
+                device=device,
+                batch_size=max(256, int(batch_size)),
+                use_bf16=use_bf16,
+            )
 
     cvfc_path = out_dir / f"student_exit_{mode}_{scope}.cvfc"
     export_cvfc_binary(student.eval().cpu(), str(cvfc_path))
 
+    mean_mem_grad = float(np.mean(mem_gru_grad_norms)) if mem_gru_grad_norms else 0.0
+    mem_gru_trainable = any(p.requires_grad for p in student.mem_gru.parameters())
+    mem_telemetry: Dict[str, Any] = {
+        "bptt_len": int(eff_bptt_len),
+        "state_source": "live_turn_unroll_r2d2" if eff_bptt_len > 1 else "stored_mem_prev",
+        "mem_gru_trainable": bool(mem_gru_trainable),
+    }
+    if eff_bptt_len > 1 or mem_gru_trainable:
+        mem_telemetry.update(
+            {
+                "bptt_dec_per_turn": int(eff_dec_per_turn),
+                "bptt_windows": int(len(bptt_windows)),
+                "bptt_paired_groups": int(len(bptt_paired_groups)),
+                "bptt_scored_rows_total": int(bptt_scored_rows_total),
+                "mem_gru_grad_norm": round(mean_mem_grad, 6),
+            }
+        )
     report = {
         "mode": mode,
         "scope": scope,
@@ -651,13 +1205,7 @@ def train_reseed_exit(
         "cvfc_path": str(cvfc_path),
         "n_trainable": int(n_train),
         "n_total": int(n_total),
-        # Each sampled decision reads a stored state. Even a trainable GRU
-        # receives gradients only through the current decision's residual.
-        "memory_telemetry": {
-            "bptt_len": 1,
-            "state_source": "stored_mem_prev",
-            "mem_gru_trainable": any(p.requires_grad for p in student.mem_gru.parameters()),
-        },
+        "memory_telemetry": mem_telemetry,
         "train_openings": sorted(int(x) for x in train_seed_set),
         "val_openings": sorted(int(x) for x in val_seed_set),
         "n_train_rows": int(n_main),
@@ -676,6 +1224,9 @@ def train_reseed_exit(
             "sub_weight_power": float(sub_weight_power),
             "outcome_gate": bool(outcome_gate),
             "loss_weight_scale": float(loss_weight_scale),
+            "bptt_len": int(eff_bptt_len),
+            "bptt_dec_per_turn": int(eff_dec_per_turn),
+            "eval_recurrent": bool(eval_recurrent),
             "seed": int(seed),
             "shuffle_seed": int(shuffle_seed),
             "split_seed": int(split_seed),
@@ -688,6 +1239,7 @@ def train_reseed_exit(
         "final_train_kl_sum": round(kl_hist[-1], 6) if kl_hist else 0.0,
         "baseline_val": baseline_val,
         "final_val": final_val,
+        "final_val_recurrent": final_val_recurrent,
         "elapsed_sec": round(time.time() - t0, 2),
     }
     (out_dir / "exit_distill_eval.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -706,7 +1258,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         choices=["contrastive_real", "contrastive_shuffled", "pos_sft_real", "ctrl_k1"],
         required=True,
     )
-    ap.add_argument("--scope", choices=["bridge_head", "bridge_head_u1", "full_trunk"], default="bridge_head_u1")
+    ap.add_argument(
+        "--scope",
+        choices=["bridge_head", "bridge_head_u1", "bridge_mem_u1", "full_trunk"],
+        default="bridge_head_u1",
+    )
     ap.add_argument("--val-frac", type=float, default=0.20)
     ap.add_argument("--split-seed", type=int, default=20261214)
     ap.add_argument("--shuffle-seed", type=int, default=1337)
@@ -730,6 +1286,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.25,
         help="Magnitude scale applied to losing-game groups (official_outcome <= 0) when --outcome-gate is active (default 0.25)",
+    )
+    ap.add_argument(
+        "--bptt-len",
+        type=int,
+        default=1,
+        help="Turn-level R2D2 recurrent BPTT unroll horizon (1=independent rows, >=2=live turn-level [MEM] BPTT)",
+    )
+    ap.add_argument(
+        "--bptt-dec-per-turn",
+        type=int,
+        default=2,
+        help="Max scored decisions per turn inside each BPTT window (commit row + up to N-1 post/pre rows)",
+    )
+    ap.add_argument(
+        "--eval-recurrent",
+        action="store_true",
+        help="Also run live-unrolled episode [MEM] evaluation on disjoint held-out openings",
     )
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--device", choices=["auto", "cuda", "cpu"], default="auto")
@@ -763,6 +1336,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         sub_weight_power=args.sub_weight_power,
         outcome_gate=args.outcome_gate,
         loss_weight_scale=args.loss_weight_scale,
+        bptt_len=args.bptt_len,
+        bptt_dec_per_turn=args.bptt_dec_per_turn,
+        eval_recurrent=args.eval_recurrent,
         seed=args.seed,
         device_str=args.device,
     )

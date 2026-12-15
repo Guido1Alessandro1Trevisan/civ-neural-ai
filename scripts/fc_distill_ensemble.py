@@ -211,7 +211,7 @@ def configure_student_trainable_params(
     student: PureCivFormer,
     scope: str,
 ) -> Tuple[List[nn.Parameter], List[nn.Parameter], int, int]:
-    """Freeze/unfreeze student parameters according to `scope` ('bridge_head', 'bridge_head_u1', or 'full_trunk').
+    """Freeze/unfreeze student parameters according to `scope` ('bridge_head', 'bridge_head_u1', 'bridge_mem_u1', or 'full_trunk').
 
     Returns `(bridge_params, trunk_params, n_trainable, n_total)`.
     """
@@ -219,6 +219,7 @@ def configure_student_trainable_params(
     inf_names = {n for n, _ in student.iter_inference_tensors()}
     n_world_blocks = len(getattr(student, "world_blocks", []))
     u1_prefixes = (f"world_blocks.{max(0, n_world_blocks - 1)}.", "world_norm.")
+    mem_prefixes = ("mem_gru.", "world_pma.")
     bridge_params: List[nn.Parameter] = []
     trunk_params: List[nn.Parameter] = []
     n_train = 0
@@ -246,6 +247,17 @@ def configure_student_trainable_params(
                 n_train += int(p.numel())
             else:
                 p.requires_grad_(False)
+        elif scope == "bridge_mem_u1":
+            if name in bridge_set:
+                p.requires_grad_(True)
+                bridge_params.append(p)
+                n_train += int(p.numel())
+            elif name.startswith(u1_prefixes) or name.startswith(mem_prefixes):
+                p.requires_grad_(True)
+                trunk_params.append(p)
+                n_train += int(p.numel())
+            else:
+                p.requires_grad_(False)
         elif scope == "full_trunk":
             p.requires_grad_(True)
             n_train += int(p.numel())
@@ -254,25 +266,26 @@ def configure_student_trainable_params(
             else:
                 trunk_params.append(p)
         else:
-            raise ValueError(f"Unknown distill scope: {scope!r} (expected 'bridge_head', 'bridge_head_u1', or 'full_trunk')")
+            raise ValueError(
+                f"Unknown distill scope: {scope!r} (expected 'bridge_head', 'bridge_head_u1', 'bridge_mem_u1', or 'full_trunk')"
+            )
     return bridge_params, trunk_params, n_train, n_total
 
 
-def _forward_logits_batch(
+def _forward_logits_and_mem_batch(
     model: PureCivFormer,
     batch: Mapping[str, np.ndarray],
     idx: np.ndarray,
     *,
     device: torch.device,
     use_bf16: bool,
-) -> Tuple[torch.Tensor, torch.Tensor]:
+    mem_prev_override: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     l_max = int(batch["world_feat"].shape[1])
     l_eff = int(np.max(batch["world_len"][idx])) if "world_len" in batch else l_max
     l_eff = max(1, min(l_max, l_eff))
 
     cm_np = batch["cand_mask"][idx]
-    k_eff = int(np.max(np.sum(cm_np, axis=-1))) if cm_np.size else int(cm_np.shape[1])
-    # Use actual max index of True in cand_mask (+1) so non-contiguous masks never clip
     true_cols = np.flatnonzero(np.any(cm_np, axis=0))
     k_eff = max(2, int(true_cols[-1]) + 1) if len(true_cols) > 0 else int(cm_np.shape[1])
 
@@ -284,7 +297,10 @@ def _forward_logits_batch(
         torch.from_numpy(np.asarray(batch["world_rel_packed"][idx], dtype=np.uint8)).to(device=device),
         l_max,
     )[:, :l_eff, :l_eff]
-    mp = torch.from_numpy(batch["mem_prev"][idx]).to(device=device, dtype=torch.float32)
+    if mem_prev_override is not None:
+        mp = mem_prev_override.to(device=device, dtype=torch.float32)
+    else:
+        mp = torch.from_numpy(batch["mem_prev"][idx]).to(device=device, dtype=torch.float32)
     af = torch.from_numpy(batch["act_feat"][idx]).to(device=device, dtype=torch.float32)
     aqr = torch.from_numpy(batch["act_qr"][idx]).to(device=device, dtype=torch.long)
     sid = torch.from_numpy(batch["sub_id"][idx]).to(device=device, dtype=torch.long)
@@ -296,7 +312,7 @@ def _forward_logits_batch(
     mw = int(batch["map_w"][idx[0]]) if "map_w" in batch else 0
 
     with _autocast_ctx(device, use_bf16):
-        H_world, _, _ = model.encode_world(
+        H_world, mem_next, _ = model.encode_world(
             wf,
             world_type=wt,
             world_mask=wm,
@@ -319,6 +335,26 @@ def _forward_logits_batch(
             cand_mask=cm,
             map_w=mw,
         )
+    return logits, cm, mem_next.float()
+
+
+def _forward_logits_batch(
+    model: PureCivFormer,
+    batch: Mapping[str, np.ndarray],
+    idx: np.ndarray,
+    *,
+    device: torch.device,
+    use_bf16: bool,
+    mem_prev_override: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    logits, cm, _ = _forward_logits_and_mem_batch(
+        model,
+        batch,
+        idx,
+        device=device,
+        use_bf16=use_bf16,
+        mem_prev_override=mem_prev_override,
+    )
     return logits, cm
 
 
