@@ -219,6 +219,83 @@ DEFAULT_EI_RESEED_BUCKETS: Tuple[str, ...] = (
 )
 
 
+def load_portfolio_specs(path: Path) -> List[Dict[str, Any]]:
+    """Load and validate a JSON portfolio spec list for multi-policy receding-horizon search.
+
+    Each entry requires `name` (str), `checkpoint` (existing .cvfc path), and `temp` (float >= 0).
+    Optional `ensemble_weights` (list of existing .cvfc paths) and `ensemble_mode` ('prob'|'logit'|'')
+    configure step-level ensembles cleanly under canonical v26 rules. Slot 0 must be greedy (`temp==0.0`).
+    """
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(raw, list) or len(raw) < 2:
+        raise ValueError(f"Portfolio config must be a JSON list with >=2 slots: {path}")
+    out: List[Dict[str, Any]] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"Portfolio slot {idx} must be a dict")
+        name = str(item.get("name") or f"slot_{idx}").strip()
+        ckpt = Path(str(item.get("checkpoint") or "")).resolve()
+        if not ckpt.is_file():
+            raise FileNotFoundError(f"Portfolio slot {idx} ({name}) missing checkpoint: {ckpt}")
+        temp = float(item.get("temp", 0.0))
+        if temp < 0.0:
+            raise ValueError(f"Portfolio slot {idx} ({name}) has negative temp={temp}")
+        ens_raw = item.get("ensemble_weights") or []
+        if not isinstance(ens_raw, list):
+            raise ValueError(f"Portfolio slot {idx} ({name}) ensemble_weights must be a list")
+        ens_paths: List[str] = []
+        for ep in ens_raw:
+            p = Path(str(ep)).resolve()
+            if not p.is_file():
+                raise FileNotFoundError(f"Portfolio slot {idx} ({name}) missing ensemble weight: {p}")
+            ens_paths.append(str(p))
+        ens_mode = str(item.get("ensemble_mode") or "").strip().lower()
+        if ens_paths and ens_mode not in ("prob", "logit"):
+            ens_mode = "prob"
+        if not ens_paths:
+            ens_mode = ""
+        out.append({
+            "name": name,
+            "checkpoint": str(ckpt),
+            "temp": temp,
+            "ensemble_weights": ens_paths,
+            "ensemble_mode": ens_mode,
+        })
+    if float(out[0]["temp"]) != 0.0:
+        raise ValueError(f"Portfolio slot 0 must be greedy anchor (temp=0.0), got {out[0]['temp']}")
+    return out
+
+
+def materialize_remote_portfolio(
+    specs: Sequence[Mapping[str, Any]],
+    remote_weights_dir: str,
+) -> Tuple[List[Tuple[Path, str]], List[Dict[str, Any]]]:
+    """Deduplicate local .cvfc paths and rewrite portfolio specs for remote VM execution."""
+    path_map: Dict[str, str] = {}
+    uploads: List[Tuple[Path, str]] = []
+
+    def _reg(local_str: str) -> str:
+        resolved = str(Path(local_str).resolve())
+        if resolved not in path_map:
+            idx = len(uploads)
+            p = Path(resolved)
+            remote_name = f"port_{idx:02d}_{p.name}"
+            path_map[resolved] = f"{remote_weights_dir.rstrip('/')}/{remote_name}"
+            uploads.append((p, remote_name))
+        return path_map[resolved]
+
+    remote_specs: List[Dict[str, Any]] = []
+    for spec in specs:
+        remote_specs.append({
+            "name": str(spec["name"]),
+            "checkpoint": _reg(str(spec["checkpoint"])),
+            "temp": float(spec.get("temp", 0.0)),
+            "ensemble_weights": [_reg(str(ep)) for ep in (spec.get("ensemble_weights") or [])],
+            "ensemble_mode": str(spec.get("ensemble_mode") or ""),
+        })
+    return uploads, remote_specs
+
+
 def _handicap_to_diff_id(handicap: str) -> int:
     h = str(handicap or "").strip().upper()
     if "PRINCE" in h:
@@ -763,6 +840,7 @@ def run_receding_horizon_game(
     reseed_verify: bool = False,
     record_ei_reseed: bool = False,
     unit_order_keep_prob: float = 1.0,
+    portfolio_specs: Optional[Sequence[Mapping[str, Any]]] = None,
 ) -> Dict[str, Any]:
     t0 = time.monotonic()
     diff_id = _handicap_to_diff_id(opp_handicap)
@@ -803,7 +881,10 @@ def run_receding_horizon_game(
     reseed_checked = 0
     reseed_retained = 0
     reseed_margin_sum = 0.0
+    slot_pick_counts: Dict[str, int] = {}
     ei_buckets: Dict[str, List[Dict[str, Any]]] = {k: [] for k in DEFAULT_EI_RESEED_BUCKETS}
+    n_cands = len(portfolio_specs) if portfolio_specs else len(temps)
+    anchor_ckpt = str(portfolio_specs[0]["checkpoint"]) if portfolio_specs else str(checkpoint)
 
     try:
         seg_idx = 0
@@ -814,13 +895,23 @@ def run_receding_horizon_game(
             seg_dir.mkdir(parents=True, exist_ok=True)
 
             def _eval_cand(ci: int) -> Tuple[int, Dict[str, Any], Path]:
-                temp = float(temps[ci])
+                if portfolio_specs:
+                    spec = portfolio_specs[ci]
+                    temp = float(spec.get("temp", 0.0))
+                    ckpt_ci = str(spec["checkpoint"])
+                    ens_w = list(spec.get("ensemble_weights") or [])
+                    ens_m = str(spec.get("ensemble_mode") or "")
+                else:
+                    temp = float(temps[ci])
+                    ckpt_ci = str(checkpoint)
+                    ens_w = []
+                    ens_m = ""
                 env = h10.build_arm_env(
                     "w7_greedy" if temp <= 0.0 else "w7_stoch",
                     engine_profile=ei.DEFAULT_ENGINE_PROFILE,
                     db_path=db_path,
                     lua_path=lua_root,
-                    checkpoint=checkpoint,
+                    checkpoint=ckpt_ci,
                     audit_path="/dev/null",
                     seed=int(seed) + seg_idx * 97 + ci * 13,
                     temp=temp,
@@ -829,6 +920,13 @@ def run_receding_horizon_game(
                 )
                 if v26_env:
                     env.update(v26_env)
+                env.pop("CIV5_FC_ENSEMBLE_WEIGHTS", None)
+                env.pop("CIV5_FC_ENSEMBLE_MODE", None)
+                if ens_w:
+                    env["CIV5_FC_ENSEMBLE_WEIGHTS"] = ":".join(ens_w)
+                    env["CIV5_FC_ENSEMBLE_MODE"] = ens_m or "prob"
+                if v26_env:
+                    fleet.validate_engine_env_contract(env, temp=temp)
                 so = seg_dir / f"cand_{ci:02d}.Civ5Save"
                 res = run_segment_rollout(
                     env=env,
@@ -850,11 +948,11 @@ def run_receding_horizon_game(
                 return ci, res, so
 
             cand_results: List[Tuple[int, Dict[str, Any], Path]] = []
-            if len(temps) == 1:
+            if n_cands == 1:
                 cand_results.append(_eval_cand(0))
             else:
-                with concurrent.futures.ThreadPoolExecutor(max_workers=min(inner_workers, len(temps))) as ex:
-                    cand_results = list(ex.map(_eval_cand, range(len(temps))))
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(inner_workers, n_cands)) as ex:
+                    cand_results = list(ex.map(_eval_cand, range(n_cands)))
 
             valid = [c for c in cand_results if c[1].get("ok") and int(c[1].get("cp_leak", 1)) == 0]
             if not valid:
@@ -911,7 +1009,7 @@ def run_receding_horizon_game(
                     engine_profile=ei.DEFAULT_ENGINE_PROFILE,
                     db_path=db_path,
                     lua_path=lua_root,
-                    checkpoint=checkpoint,
+                    checkpoint=anchor_ckpt,
                     audit_path="/dev/null",
                     seed=rs_seed,
                     temp=0.0,
@@ -962,10 +1060,13 @@ def run_receding_horizon_game(
                     if float(rs_best["fow_score"]) > float(rs_greedy["fow_score"]):
                         reseed_retained += 1
 
+            best_slot_name = str(portfolio_specs[best_ci]["name"]) if portfolio_specs else f"t{float(temps[best_ci]):.2f}"
+            slot_pick_counts[best_slot_name] = slot_pick_counts.get(best_slot_name, 0) + 1
             seg_trace.append({
                 "seg": seg_idx,
                 "t_end": int(best_r.get("end_turn", target_turn)),
                 "best_ci": best_ci,
+                "best_slot": best_slot_name,
                 "best_score": float(best_r["fow_score"]),
                 "greedy_score": float(cand_results[0][1]["fow_score"]),
                 "reseed_margin": seg_reseed_margin,
@@ -979,7 +1080,7 @@ def run_receding_horizon_game(
                 for _ci_drop, _r_drop, _s_drop in cand_results:
                     _r_drop.pop("_recs", None)
                 grp_id = int(seed) * 100 + int(seg_idx)
-                if len(temps) == 1:
+                if n_cands == 1:
                     ep_ctrl = int(seed) * 1000 + int(seg_idx) * 10 + 3
                     for rec in best_recs:
                         rec["episode_id"] = ep_ctrl
@@ -991,7 +1092,7 @@ def run_receding_horizon_game(
                     ei_buckets["ei_ctrl_k1"].extend(best_recs)
                 elif best_ci != 0 and seg_reseed_margin is not None and seg_reseed_margin > 0.0:
                     ep_pos = int(seed) * 1000 + int(seg_idx) * 10 + 1
-                    pos_temp = float(temps[best_ci])
+                    pos_temp = float(portfolio_specs[best_ci].get("temp", 0.0)) if portfolio_specs else float(temps[best_ci])
                     for rec in best_recs:
                         rec["episode_id"] = ep_pos
                         rec["cf_group_id"] = grp_id
@@ -1066,6 +1167,7 @@ def run_receding_horizon_game(
             "reseed_checked": int(reseed_checked),
             "reseed_retained": int(reseed_retained),
             "reseed_margin_sum": round(float(reseed_margin_sum), 3),
+            "slot_pick_counts": dict(slot_pick_counts),
             "seg_trace": seg_trace,
             "wall_s": round(time.monotonic() - t0, 2),
         }
@@ -1249,11 +1351,14 @@ def run_worker(args: argparse.Namespace) -> None:
         reseed_verify = bool(getattr(args, "reseed_verify", False))
         record_ei_reseed = bool(getattr(args, "record_ei_reseed", False))
         unit_keep_prob = float(getattr(args, "unit_keep_prob", 1.0))
+        portfolio_cfg_raw = str(getattr(args, "portfolio_config", "") or "").strip()
+        port_specs = load_portfolio_specs(Path(portfolio_cfg_raw)) if portfolio_cfg_raw else None
+        include_single_k6 = bool(getattr(args, "include_single_k6_baseline", False))
         if record_ei_reseed and not reseed_verify:
             reseed_verify = True
         h_specs = parse_handicap_specs(opp_handicap_raw, int(args.seeds_per_map), seed_base)
         protected = set(range(900001, 900037)) | set(range(970001, 970073))
-        jobs_s: List[Tuple[str, int, str, Tuple[float, ...], str]] = []
+        jobs_s: List[Tuple[str, int, str, Tuple[float, ...], str, Optional[List[Dict[str, Any]]], bool]] = []
         ctrl_spm_arg = int(getattr(args, "ctrl_seeds_per_map", 1))
         for h_name, spm, block_base in h_specs:
             seeds_blk = make_matched_king_seeds(spm, seed_base=block_base)
@@ -1261,20 +1366,29 @@ def run_worker(args: argparse.Namespace) -> None:
                 raise ValueError(f"Refusing to run receding-search on protected seeds (seed_base={block_base})")
             ctrl_spm = spm if (len(h_specs) > 1 and ctrl_spm_arg >= int(args.seeds_per_map)) else min(spm, max(1, ctrl_spm_arg))
             for s, m in make_matched_king_seeds(ctrl_spm, seed_base=block_base):
-                jobs_s.append(("receding_greedy_k1_ctrl", s, m, (0.0,), h_name))
-            for s, m in seeds_blk:
-                jobs_s.append(("receding_fow_k6", s, m, DEFAULT_SEARCH_TEMPS, h_name))
+                jobs_s.append(("receding_greedy_k1_ctrl", s, m, (0.0,), h_name, None, record_ei_reseed))
+            if port_specs is not None:
+                for s, m in seeds_blk:
+                    jobs_s.append(("receding_portfolio_k6", s, m, (), h_name, port_specs, record_ei_reseed))
+                if include_single_k6:
+                    for s, m in seeds_blk:
+                        jobs_s.append(("receding_fow_k6", s, m, DEFAULT_SEARCH_TEMPS, h_name, None, False))
+            else:
+                for s, m in seeds_blk:
+                    jobs_s.append(("receding_fow_k6", s, m, DEFAULT_SEARCH_TEMPS, h_name, None, record_ei_reseed))
         my_jobs_s = [j for i, j in enumerate(jobs_s) if (i % n_sh) == si]
         print(
             f"[p0-ceiling shard {si}/{n_sh}] receding-search jobs={len(my_jobs_s)} "
             f"(base={seed_base}, handicap={opp_handicap_raw}, v26={use_v26_env}, "
-            f"reseed_verify={reseed_verify}, record_ei_reseed={record_ei_reseed})",
+            f"reseed_verify={reseed_verify}, record_ei_reseed={record_ei_reseed}, "
+            f"portfolio_slots={len(port_specs) if port_specs else 0}, single_k6={include_single_k6})",
             flush=True,
         )
         outer_w = max(1, min(len(my_jobs_s), max(1, int(args.workers) // 6)))
 
-        def _run_s(job: Tuple[str, int, str, Tuple[float, ...], str]) -> Dict[str, Any]:
-            arm, seed, map_name, temps, h_name = job
+        def _run_s(job: Tuple[str, int, str, Tuple[float, ...], str, Optional[List[Dict[str, Any]]], bool]) -> Dict[str, Any]:
+            arm, seed, map_name, temps, h_name, p_specs, rec_ei = job
+            is_multi = (len(p_specs) > 1) if p_specs else (len(temps) > 1)
             return run_receding_horizon_game(
                 seed=seed,
                 map_name=map_name,
@@ -1290,9 +1404,10 @@ def run_worker(args: argparse.Namespace) -> None:
                 inner_workers=min(6, max(1, int(args.workers) // max(1, outer_w))),
                 opp_handicap=h_name,
                 use_v26_env=use_v26_env,
-                reseed_verify=reseed_verify and (len(temps) > 1),
-                record_ei_reseed=record_ei_reseed,
+                reseed_verify=reseed_verify and is_multi,
+                record_ei_reseed=rec_ei,
                 unit_order_keep_prob=unit_keep_prob,
+                portfolio_specs=p_specs,
             )
 
         if my_jobs_s:
@@ -1382,6 +1497,22 @@ def summarize_p0(out_dir: Path, *, baseline_h10_dir: Optional[Path] = None) -> D
             a: h10.summarize_paired_vs_base(by_arm["receding_greedy_k1_ctrl"], rs)
             for a, rs in by_arm.items() if a != "receding_greedy_k1_ctrl"
         }
+    if by_arm.get("receding_fow_k6") and by_arm.get("receding_portfolio_k6"):
+        summary["paired_portfolio_vs_single_k6"] = h10.summarize_paired_vs_base(
+            by_arm["receding_fow_k6"], by_arm["receding_portfolio_k6"]
+        )
+    slot_agg: Dict[str, Dict[str, int]] = {}
+    for a, rs in by_arm.items():
+        cnts: Dict[str, int] = {}
+        for r in rs:
+            if not r.get("ok"):
+                continue
+            for sname, c in (r.get("slot_pick_counts") or {}).items():
+                cnts[str(sname)] = cnts.get(str(sname), 0) + int(c)
+        if cnts:
+            slot_agg[a] = cnts
+    if slot_agg:
+        summary["slot_pick_counts"] = slot_agg
     reseed_summary: Dict[str, Any] = {}
     for a, rs in by_arm.items():
         chk = sum(int(r.get("reseed_checked", 0) or 0) for r in rs if r.get("ok"))
@@ -1410,6 +1541,10 @@ def summarize_p0(out_dir: Path, *, baseline_h10_dir: Optional[Path] = None) -> D
                     a: h10.summarize_paired_vs_base(d_by_arm["receding_greedy_k1_ctrl"], rs)
                     for a, rs in d_by_arm.items() if a != "receding_greedy_k1_ctrl"
                 }
+            if d_by_arm.get("receding_fow_k6") and d_by_arm.get("receding_portfolio_k6"):
+                entry["paired_portfolio_vs_single_k6"] = h10.summarize_paired_vs_base(
+                    d_by_arm["receding_fow_k6"], d_by_arm["receding_portfolio_k6"]
+                )
             by_diff[dname] = entry
         summary["by_difficulty"] = by_diff
     return summary
@@ -1425,6 +1560,8 @@ def launch_fleet(args: argparse.Namespace) -> int:
     binary_local = Path(args.binary).resolve()
     assert ckpt.is_file(), f"Missing checkpoint: {ckpt}"
     assert binary_local.is_file(), f"Missing binary: {binary_local}"
+    portfolio_cfg_raw = str(getattr(args, "portfolio_config", "") or "").strip()
+    local_port_specs = load_portfolio_specs(Path(portfolio_cfg_raw)) if portfolio_cfg_raw else None
 
     claimed: List[Tuple[str, str]] = []
     started: List[Tuple[str, str]] = []
@@ -1490,6 +1627,28 @@ def launch_fleet(args: argparse.Namespace) -> int:
                 ssh = " ".join(fleet._ssh_base(ip)).replace("ssh -n", "ssh", 1)
                 code_cmd = f"set -o pipefail; tar -C {REPO_ROOT} --exclude=__pycache__ -cf - scripts src | {ssh} 'tar -C {rr} -xf -'"
                 subprocess.run(["bash", "-c", code_cmd], check=True, timeout=600)
+                port_flag = ""
+                if local_port_specs is not None:
+                    uploads, remote_specs = materialize_remote_portfolio(local_port_specs, f"{rr}/weights")
+                    stage_dir = out_dir / f"_portfolio_stage_{si:02d}"
+                    shutil.rmtree(stage_dir, ignore_errors=True)
+                    stage_dir.mkdir(parents=True, exist_ok=True)
+                    try:
+                        staged_paths: List[Path] = []
+                        for lp, rname in uploads:
+                            sp = stage_dir / rname
+                            os.symlink(lp, sp)
+                            staged_paths.append(sp)
+                        rjson = stage_dir / "portfolio_remote.json"
+                        rjson.write_text(json.dumps(remote_specs, indent=2) + "\n", encoding="utf-8")
+                        staged_paths.append(rjson)
+                        fleet._scp_to(staged_paths, ip, f"{rr}/weights")
+                    finally:
+                        shutil.rmtree(stage_dir, ignore_errors=True)
+                    port_flag = (
+                        f"--portfolio-config {rr}/weights/portfolio_remote.json "
+                        f"{'--include-single-k6-baseline ' if getattr(args, 'include_single_k6_baseline', False) else ''}"
+                    )
                 remote_cmd = (
                     f"cd {rr} && PYTHONPATH={rr}/scripts:{rr}/src "
                     f"LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libmimalloc.so.2 "
@@ -1505,6 +1664,7 @@ def launch_fleet(args: argparse.Namespace) -> int:
                     f"{'--use-v26-env ' if getattr(args, 'use_v26_env', False) else ''}"
                     f"{'--reseed-verify ' if getattr(args, 'reseed_verify', False) else ''}"
                     f"{'--record-ei-reseed ' if getattr(args, 'record_ei_reseed', False) else ''}"
+                    f"{port_flag}"
                     f"--unit-keep-prob {float(getattr(args, 'unit_keep_prob', 1.0)):.3f} "
                     f"--workers {int(args.workers)}"
                 )
@@ -1593,6 +1753,8 @@ def main() -> int:
     ap.add_argument("--reseed-verify", action="store_true", help="Verify non-greedy receding segments under independent --reseed RNG")
     ap.add_argument("--record-ei-reseed", action="store_true", help="Record 31-key .npz shards for reseed-verified positive, same-save rejected greedy, and k1 control")
     ap.add_argument("--unit-keep-prob", type=float, default=1.0, help="Unit-order retention probability when --record-ei-reseed is active (default 1.0)")
+    ap.add_argument("--portfolio-config", default="", help="Optional JSON list of multi-policy portfolio candidate slots for receding-search")
+    ap.add_argument("--include-single-k6-baseline", action="store_true", help="Also run matched single-policy receding_fow_k6 alongside receding_portfolio_k6")
     args = ap.parse_args()
 
     if args.mode == "worker":
