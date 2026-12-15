@@ -4517,6 +4517,44 @@ def test_bug351_pbrs_snapshots_after_data_pop_bf16_host_and_d32(tmp_path):
     assert np.all(np.isfinite(wl)) and np.all(np.isfinite(cl20)) and np.all(np.isfinite(cl50))
 
 
+def test_v26_plan_macro_r6_profile_and_smdp_plan_cli():
+    """BM2 Island #5: v26_plan_macro_r6 uses discrete interval [PLAN] (EMA=0, INTERVAL=15),
+    preserves R6 1.0 tactical retention, and forwards SMDP plan PG args cleanly."""
+    import fc_online_actor_worker as worker
+    import fc_online_rl as online_rl
+
+    assert "v26_plan_macro_r6" in online_rl.VALID_ENGINE_PROFILES
+    assert "v26_plan_macro_r6" in worker.VALID_ENGINE_PROFILES
+    assert online_rl.resolve_keep_probs("v26_plan_macro_r6") == online_rl.resolve_keep_probs("v26_space_conv_r6") == (1.0, 0.25)
+    assert worker.resolve_keep_probs("v26_plan_macro_r6") == worker.resolve_keep_probs("v26_space_conv_r6") == (1.0, 0.25)
+    assert worker._is_reward_v6_event_enabled(engine_profile="v26_plan_macro_r6")
+    assert worker._is_siege_keep_all_enabled(engine_profile="v26_plan_macro_r6")
+
+    w_env = worker.build_engine_env("v26_plan_macro_r6", include_mimalloc=False)
+    assert w_env["CIV5_FC_V24_PLAN_PERSIST"] == "1"
+    assert w_env["CIV5_FC_V24_PLAN_EMA"] == "0"
+    assert w_env["CIV5_FC_V24_PLAN_INTERVAL"] == "15"
+    assert w_env["CIV5_FC_REWARD_V6_EVENT"] == "1"
+
+    cmd = online_rl.build_gpu_learner_command(
+        init_cvfc="/tmp/init.cvfc",
+        anchor_cvfc="/tmp/init.cvfc",
+        rl_batch="/tmp/batch.npz",
+        out_cvfc="/tmp/out.cvfc",
+        metrics_json="/tmp/m.json",
+        plan_pg_coef=0.20,
+        plan_pg_ent_coef=0.03,
+        plan_commit_interval=15,
+        plan_aux_coef=0.0,
+    )
+    assert "--plan-pg-smdp" in cmd
+    assert cmd[cmd.index("--plan-pg-coef") + 1] == "0.2"
+    assert cmd[cmd.index("--plan-pg-ent-coef") + 1] == "0.03"
+    assert cmd[cmd.index("--plan-commit-interval") + 1] == "15"
+    assert cmd[cmd.index("--plan-aux-coef") + 1] == "0"
+
+
+
 
 
 

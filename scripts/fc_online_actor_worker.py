@@ -63,6 +63,7 @@ VALID_ENGINE_PROFILES: Tuple[str, ...] = (
     "v26_space_conv_r5",
     "v26_space_conv_r6",
     "v26_space_conv_r6_v18",
+    "v26_plan_macro_r6",
 )
 SUBSYSTEM_NAMES: Dict[int, str] = {
     0: "SUB_RESEARCH",
@@ -242,6 +243,25 @@ ENGINE_PROFILES: Dict[str, Dict[str, Any]] = {
             "CIV5_FC_V26_SPACE_CONV": "1",
             "CIV5_FC_V18_CULTURE_OBS": "1",
             "CIV5_FC_V18_CS_GIFT_UNCAP": "1",
+            "CIV5_FC_REWARD_V5_SURV": "1",
+            "CIV5_FC_REWARD_V6_EVENT": "1",
+            "CIV5_FC_SIEGE_KEEP_ALL": "1",
+        },
+    },
+    "v26_plan_macro_r6": {
+        "binary_name": "civ5-headless-fc-pure-v26_varlen-avx2",
+        "remote_binary": f"{PERSISTENT_BIN_DIR}/civ5-headless-fc-pure-v26_varlen-avx2",
+        "local_binary": str(_BASE_ROOT / "runs" / "bin" / "civ5-headless-fc-pure-v26_varlen-avx2"),
+        "env": {
+            "CIV5_FC_V23_INTERFACE": "1",
+            "CIV5_FC_V24_PLAN_PERSIST": "1",
+            "CIV5_FC_V24_PLAN_EMA": "0",
+            "CIV5_FC_V24_PLAN_INTERVAL": "15",
+            "CIV5_FC_V24_RIVAL_OBS": "1",
+            "CIV5_FC_V25_NAVAL_ECON": "1",
+            "CIV5_FC_V25_SAFE_EMERG_SS": "0",
+            "CIV5_FC_VARLEN_WORLD": "1",
+            "CIV5_FC_V26_SPACE_CONV": "1",
             "CIV5_FC_REWARD_V5_SURV": "1",
             "CIV5_FC_REWARD_V6_EVENT": "1",
             "CIV5_FC_SIEGE_KEEP_ALL": "1",
@@ -444,7 +464,7 @@ def resolve_keep_probs(
 ) -> Tuple[float, float]:
     """Resolve effective `(unit_keep_prob, micro_keep_prob)` for `engine_profile`."""
     prof = str(engine_profile or "").strip().lower()
-    is_r6 = prof in ("v26_space_conv_r6", "v26_space_conv_r6_v18")
+    is_r6 = prof in ("v26_space_conv_r6", "v26_space_conv_r6_v18", "v26_plan_macro_r6")
     default_u = R6_DEFAULT_UNIT_KEEP_PROB if is_r6 else DEFAULT_LEGACY_UNIT_KEEP_PROB
     default_m = R6_DEFAULT_MICRO_KEEP_PROB if is_r6 else DEFAULT_LEGACY_MICRO_KEEP_PROB
     eff_u = default_u if unit_keep_prob is None else float(unit_keep_prob)
@@ -465,7 +485,7 @@ def _is_reward_v5_surv_enabled(
     if ev in ("0", "false", "no", "off"):
         return False
     prof = str(engine_profile or "").strip().lower()
-    return prof in ("v26_space_conv_r5", "v26_space_conv_r6", "v26_space_conv_r6_v18")
+    return prof in ("v26_space_conv_r5", "v26_space_conv_r6", "v26_space_conv_r6_v18", "v26_plan_macro_r6")
 
 
 def _is_reward_v6_event_enabled(
@@ -481,7 +501,7 @@ def _is_reward_v6_event_enabled(
     if ev in ("0", "false", "no", "off"):
         return False
     prof = str(engine_profile or "").strip().lower()
-    return prof in ("v26_space_conv_r6", "v26_space_conv_r6_v18")
+    return prof in ("v26_space_conv_r6", "v26_space_conv_r6_v18", "v26_plan_macro_r6")
 
 
 def _is_siege_keep_all_enabled(
@@ -497,7 +517,7 @@ def _is_siege_keep_all_enabled(
     if ev in ("0", "false", "no", "off"):
         return False
     prof = str(engine_profile or "").strip().lower()
-    return prof in ("v26_space_conv_r6", "v26_space_conv_r6_v18")
+    return prof in ("v26_space_conv_r6", "v26_space_conv_r6_v18", "v26_plan_macro_r6")
 
 
 def resolve_game_space_telemetry(
@@ -2000,22 +2020,25 @@ def build_engine_env(
         "MKL_NUM_THREADS": "1",
     }
     env.update(ENGINE_PROFILES[prof]["env"])
-    if prof in ("v25", "v25_2", "v25_3", "v26_varlen", "v26_space_conv", "v26_space_conv_r5", "v26_space_conv_r6", "v26_space_conv_r6_v18"):
+    if prof in ("v25", "v25_2", "v25_3", "v26_varlen", "v26_space_conv", "v26_space_conv_r5", "v26_space_conv_r6", "v26_space_conv_r6_v18", "v26_plan_macro_r6"):
         env["CIV5_FC_V25_NAVAL_ECON"] = "1"
-    if prof in ("v25_2", "v25_3", "v26_varlen", "v26_space_conv", "v26_space_conv_r5", "v26_space_conv_r6", "v26_space_conv_r6_v18"):
+    if prof in ("v25_2", "v25_3", "v26_varlen", "v26_space_conv", "v26_space_conv_r5", "v26_space_conv_r6", "v26_space_conv_r6_v18", "v26_plan_macro_r6"):
         env["CIV5_FC_V25_SAFE_EMERG_SS"] = "0"
-    if prof in ("v26_varlen", "v26_space_conv", "v26_space_conv_r5", "v26_space_conv_r6", "v26_space_conv_r6_v18"):
+    if prof in ("v26_varlen", "v26_space_conv", "v26_space_conv_r5", "v26_space_conv_r6", "v26_space_conv_r6_v18", "v26_plan_macro_r6"):
         env["CIV5_FC_VARLEN_WORLD"] = "1"
-    if prof in ("v26_space_conv", "v26_space_conv_r5", "v26_space_conv_r6", "v26_space_conv_r6_v18"):
+    if prof in ("v26_space_conv", "v26_space_conv_r5", "v26_space_conv_r6", "v26_space_conv_r6_v18", "v26_plan_macro_r6"):
         env["CIV5_FC_V26_SPACE_CONV"] = "1"
-    if prof in ("v26_space_conv_r5", "v26_space_conv_r6", "v26_space_conv_r6_v18"):
+    if prof in ("v26_space_conv_r5", "v26_space_conv_r6", "v26_space_conv_r6_v18", "v26_plan_macro_r6"):
         env["CIV5_FC_REWARD_V5_SURV"] = "1"
-    if prof in ("v26_space_conv_r6", "v26_space_conv_r6_v18"):
+    if prof in ("v26_space_conv_r6", "v26_space_conv_r6_v18", "v26_plan_macro_r6"):
         env["CIV5_FC_REWARD_V6_EVENT"] = "1"
         env["CIV5_FC_SIEGE_KEEP_ALL"] = "1"
     if prof == "v26_space_conv_r6_v18":
         env["CIV5_FC_V18_CULTURE_OBS"] = "1"
         env["CIV5_FC_V18_CS_GIFT_UNCAP"] = "1"
+    if prof == "v26_plan_macro_r6":
+        env["CIV5_FC_V24_PLAN_EMA"] = "0"
+        env["CIV5_FC_V24_PLAN_INTERVAL"] = "15"
     if include_mimalloc and os.path.exists(MIMALLOC_SO_PATH):
         env["LD_PRELOAD"] = MIMALLOC_SO_PATH
         env["MIMALLOC_ALLOW_LARGE_OS_PAGES"] = "1"

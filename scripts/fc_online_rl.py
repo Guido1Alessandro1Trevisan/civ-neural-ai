@@ -95,6 +95,7 @@ VALID_ENGINE_PROFILES: Tuple[str, ...] = (
     "v26_space_conv_r5",
     "v26_space_conv_r6",
     "v26_space_conv_r6_v18",
+    "v26_plan_macro_r6",
 )
 SUBSYSTEM_NAMES: Dict[int, str] = {
     0: "SUB_RESEARCH",
@@ -249,6 +250,25 @@ ENGINE_PROFILES: Dict[str, Dict[str, Any]] = {
             "CIV5_FC_V26_SPACE_CONV": "1",
             "CIV5_FC_V18_CULTURE_OBS": "1",
             "CIV5_FC_V18_CS_GIFT_UNCAP": "1",
+            "CIV5_FC_REWARD_V5_SURV": "1",
+            "CIV5_FC_REWARD_V6_EVENT": "1",
+            "CIV5_FC_SIEGE_KEEP_ALL": "1",
+        },
+    },
+    "v26_plan_macro_r6": {
+        "binary_name": "civ5-headless-fc-pure-v26_varlen-avx2",
+        "remote_binary": f"{PERSISTENT_BIN_DIR}/civ5-headless-fc-pure-v26_varlen-avx2",
+        "local_binary": str(REPO_ROOT / "runs" / "bin" / "civ5-headless-fc-pure-v26_varlen-avx2"),
+        "env": {
+            "CIV5_FC_V23_INTERFACE": "1",
+            "CIV5_FC_V24_PLAN_PERSIST": "1",
+            "CIV5_FC_V24_PLAN_EMA": "0",
+            "CIV5_FC_V24_PLAN_INTERVAL": "15",
+            "CIV5_FC_V24_RIVAL_OBS": "1",
+            "CIV5_FC_V25_NAVAL_ECON": "1",
+            "CIV5_FC_V25_SAFE_EMERG_SS": "0",
+            "CIV5_FC_VARLEN_WORLD": "1",
+            "CIV5_FC_V26_SPACE_CONV": "1",
             "CIV5_FC_REWARD_V5_SURV": "1",
             "CIV5_FC_REWARD_V6_EVENT": "1",
             "CIV5_FC_SIEGE_KEEP_ALL": "1",
@@ -1037,7 +1057,7 @@ def resolve_keep_probs(
 ) -> Tuple[float, float]:
     """Resolve effective `(unit_keep_prob, micro_keep_prob)` for `engine_profile`."""
     prof = str(engine_profile or "").strip().lower()
-    is_r6 = prof in ("v26_space_conv_r6", "v26_space_conv_r6_v18")
+    is_r6 = prof in ("v26_space_conv_r6", "v26_space_conv_r6_v18", "v26_plan_macro_r6")
     default_u = R6_DEFAULT_UNIT_KEEP_PROB if is_r6 else DEFAULT_LEGACY_UNIT_KEEP_PROB
     default_m = R6_DEFAULT_MICRO_KEEP_PROB if is_r6 else DEFAULT_LEGACY_MICRO_KEEP_PROB
     eff_u = default_u if unit_keep_prob is None else float(unit_keep_prob)
@@ -1261,7 +1281,7 @@ def resolve_local_binary_path(
     if (
         bin_tag is not None
         and bin_tag != prof
-        and not (bin_tag == "v26_varlen" and prof in ("v26_space_conv", "v26_space_conv_r5", "v26_space_conv_r6", "v26_space_conv_r6_v18"))
+        and not (bin_tag == "v26_varlen" and prof in ("v26_space_conv", "v26_space_conv_r5", "v26_space_conv_r6", "v26_space_conv_r6_v18", "v26_plan_macro_r6"))
     ):
         raise ValueError(
             f"Refusing mismatched binary {binary!r} (detected profile={bin_tag!r}) "
@@ -5247,6 +5267,8 @@ def build_gpu_learner_command(
     minibatch_size: int = 1024,
     mode: str = "curriculum_ladder",
     plan_pg_coef: Optional[float] = None,
+    plan_pg_ent_coef: float = 0.01,
+    plan_commit_interval: int = 10,
     plan_aux_coef: float = 0.08,
     cap_risk_aux_coef: float = DEFAULT_CAP_RISK_AUX_COEF,
     threat_kl_peace_mult: float = 1.0,
@@ -5312,6 +5334,8 @@ def build_gpu_learner_command(
         "--plan-pg-smdp",
         "--plan-pg-coef",
         f"{float(plan_pg_coef):.6g}",
+        *(["--plan-pg-ent-coef", f"{float(plan_pg_ent_coef):.6g}"] if abs(float(plan_pg_ent_coef) - 0.01) > 1e-9 else []),
+        *(["--plan-commit-interval", str(max(1, int(plan_commit_interval)))] if int(plan_commit_interval) != 10 else []),
         "--plan-aux-coef",
         f"{float(plan_aux_coef):.6g}",
         "--cap-risk-aux-coef",
@@ -5866,6 +5890,9 @@ class OnlineRLConfig:
     frozen_ref_cvfc: str = ""
     dual_anchor_sub12_coef: float = DEFAULT_DUAL_ANCHOR_SUB12_COEF
     dual_anchor_sub1_peace_coef: float = DEFAULT_DUAL_ANCHOR_SUB1_PEACE_COEF
+    plan_pg_coef: Optional[float] = None
+    plan_pg_ent_coef: float = 0.01
+    plan_commit_interval: int = 10
     plan_aux_coef: float = 0.08
     cap_risk_aux_coef: float = DEFAULT_CAP_RISK_AUX_COEF
     preserve_bank: str = ""
@@ -9582,6 +9609,9 @@ class OnlineRLLineage:
                 frozen_ref_cvfc=eff_frozen_ref_cvfc,
                 dual_anchor_sub12_coef=config.dual_anchor_sub12_coef,
                 dual_anchor_sub1_peace_coef=config.dual_anchor_sub1_peace_coef,
+                plan_pg_coef=config.plan_pg_coef,
+                plan_pg_ent_coef=config.plan_pg_ent_coef,
+                plan_commit_interval=config.plan_commit_interval,
                 plan_aux_coef=config.plan_aux_coef,
                 cap_risk_aux_coef=config.cap_risk_aux_coef,
                 target_kl=config.target_kl,
@@ -9630,6 +9660,10 @@ class OnlineRLLineage:
             lineage_id=config.lineage_id,
             iteration=iteration,
         )
+        prof_env = ENGINE_PROFILES.get(str(config.engine_profile or "").strip().lower(), {}).get("env", {})
+        for _pk in ("CIV5_FC_V24_PLAN_PERSIST", "CIV5_FC_V24_PLAN_EMA", "CIV5_FC_V24_PLAN_INTERVAL"):
+            if _pk in prof_env:
+                env_vars[_pk] = str(prof_env[_pk])
         rr = config.remote_repo_dir.rstrip("/")
         env_vars["PYTHONPATH"] = f"{rr}/src:{rr}/scripts"
         env_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in env_vars.items())
@@ -9909,7 +9943,7 @@ class OnlineRLLineage:
         )
         prof_l = str(self.config.engine_profile or "").strip().lower()
         is_r6 = (
-            prof_l in ("v26_space_conv_r6", "v26_space_conv_r6_v18")
+            prof_l in ("v26_space_conv_r6", "v26_space_conv_r6_v18", "v26_plan_macro_r6")
             or build_engine_actor_env(self.config.engine_profile).get("CIV5_FC_REWARD_V6_EVENT") == "1"
         )
         extra = dict(collected_tel.extra) if isinstance(collected_tel.extra, Mapping) else {}
@@ -10895,6 +10929,24 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         help="Per-subsystem masked-mean frozen ref_cvfc peace-gated symmetric-KL weight on SUB 1 under --anchor-mode dual_anchor (default 0.20)",
     )
     parser.add_argument(
+        "--plan-pg-coef",
+        type=float,
+        default=None,
+        help="Optional SMDP [PLAN] policy-gradient weight (default None -> 0.06 when critic active)",
+    )
+    parser.add_argument(
+        "--plan-pg-ent-coef",
+        type=float,
+        default=0.01,
+        help="Entropy bonus inside SMDP [PLAN] PG loss (default 0.01)",
+    )
+    parser.add_argument(
+        "--plan-commit-interval",
+        type=int,
+        default=10,
+        help="SMDP [PLAN] option commitment interval in turns (default 10; set 15 for v26_plan_macro_r6)",
+    )
+    parser.add_argument(
         "--plan-aux-coef",
         type=float,
         default=0.08,
@@ -11147,6 +11199,9 @@ def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
         frozen_ref_cvfc=str(getattr(args, "frozen_ref_cvfc", "") or ""),
         dual_anchor_sub12_coef=float(getattr(args, "dual_anchor_sub12_coef", DEFAULT_DUAL_ANCHOR_SUB12_COEF)),
         dual_anchor_sub1_peace_coef=float(getattr(args, "dual_anchor_sub1_peace_coef", DEFAULT_DUAL_ANCHOR_SUB1_PEACE_COEF)),
+        plan_pg_coef=(float(args.plan_pg_coef) if getattr(args, "plan_pg_coef", None) is not None else None),
+        plan_pg_ent_coef=float(getattr(args, "plan_pg_ent_coef", 0.01)),
+        plan_commit_interval=max(1, int(getattr(args, "plan_commit_interval", 10) or 10)),
         plan_aux_coef=float(getattr(args, "plan_aux_coef", 0.08)),
         cap_risk_aux_coef=float(getattr(args, "cap_risk_aux_coef", DEFAULT_CAP_RISK_AUX_COEF)),
         preserve_bank=str(getattr(args, "preserve_bank", "") or ""),
