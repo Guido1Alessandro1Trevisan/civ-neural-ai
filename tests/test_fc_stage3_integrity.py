@@ -933,6 +933,98 @@ def test_bug215_post_turn_incoming_world_diff_and_same_hex_enemy_swap_fail_close
         assert (got["verdict"] == "LEGIT_REVEAL") == ok, (case, x, y, got)
 
 
+@pytest.mark.parametrize(
+    ("case", "ok", "expected_kind"),
+    [
+        ("unit_plus_rival_contact", True, "enemy_unit_and_rival_contact"),
+        ("unit_plus_rival_contact_and_city_hp", True, "enemy_unit_rival_contact_and_city_hp"),
+        ("unit_plus_rival_contact_and_seen_city_hp", False, None),
+        ("unit_plus_rival_contact_and_city_non_hp", False, None),
+        ("unit_plus_rival_contact_plan_diff", False, None),
+        ("unit_plus_rival_contact_non_met_emp_col", False, None),
+        ("unit_plus_rival_contact_far_enemy", False, None),
+        ("unit_plus_rival_contact_seen_enemy", False, None),
+        ("unit_plus_hop", True, "enemy_unit_presence_and_hop"),
+        ("unit_plus_hop_2hex_reject", False, None),
+        ("unit_plus_hop_seen_reject", False, None),
+        ("unit_plus_hop_kept_feat_diff_reject", False, None),
+    ],
+)
+def test_bug334_unit_plus_rival_contact_and_unit_hop_fail_closed(monkeypatch, case, ok, expected_kind):
+    """Bug #334 regression: simultaneous newly-sighted enemy unit + BNW rival first contact
+    (with optional newly-visible major city HP diff, e.g. 960001@40 ep195) and simultaneous extra
+    newly-sighted enemy unit + 1-hex hopped newly-sighted enemy unit (e.g. 960030@89 ep503),
+    with strict fail-closed guards."""
+    def world(epoch, rows, *, turn=40, emp_c23=1.0, emp_c1=0.0, city_hp=1.0, city_c3=0.0):
+        n = len(rows)
+        w = SimpleNamespace(
+            seat=0, turn=turn, world_epoch_id=epoch, n_active=n,
+            mask=np.zeros(12, dtype=np.uint8), type_id=np.zeros(12, dtype=np.uint8),
+            hex_qr=np.full((12, 2), -1, dtype=np.int16), feat=np.zeros((12, 24), dtype=np.float32),
+            rel_id=np.zeros((12, 12), dtype=np.uint8), mem=np.zeros(4, dtype=np.float32),
+            plan_probs=np.full(10, 0.1, dtype=np.float32),
+        )
+        for i, (t, h, f0) in enumerate(rows):
+            w.mask[i], w.type_id[i], w.hex_qr[i] = 1, t, h
+            w.feat[i, 0] = f0
+            if t == 0:
+                w.feat[i, 23] = emp_c23
+                w.feat[i, 1] = emp_c1
+            elif t == 4:
+                w.feat[i, 2] = city_hp
+                w.feat[i, 3] = city_c3
+                w.feat[i, 8] = 1.0  # visible now
+                w.feat[i, 9] = 0.0  # major civ
+        return w
+
+    d = SimpleNamespace(seat=0, turn=40, world_epoch_id=1, sub_id=11, chosen_idx=0)
+    if case.startswith("unit_plus_rival_contact"):
+        base_pre = [(0, (-1, -1), 0.1), (5, (-1, -1), 1.0), (7, (34, 21), 0.2)]
+        if case == "unit_plus_rival_contact_seen_enemy":
+            base_pre = base_pre + [(8, (33, 20), 0.5)]
+        if case == "unit_plus_rival_contact_and_seen_city_hp":
+            base_pre = base_pre + [(4, (35, 19), 0.3)]
+        w_pre = world(1, base_pre)
+        enemy_hx = (45, 45) if case == "unit_plus_rival_contact_far_enemy" else (33, 20)
+        with_city = "city_" in case
+        rows_a = [(0, (-1, -1), 0.1), (5, (-1, -1), 1.0)] + ([(4, (35, 19), 0.3)] if with_city else []) + [(7, (34, 21), 0.2)]
+        rows_b = (
+            [(0, (-1, -1), 0.1), (5, (-1, -1), 2.0), (5, (-1, -1), 1.0)]
+            + ([(4, (35, 19), 0.3)] if with_city else [])
+            + [(7, (34, 21), 0.2), (8, enemy_hx, 0.5)]
+        )
+        w_a = world(2, rows_a, emp_c23=1.0, emp_c1=0.0, city_hp=1.0, city_c3=0.0)
+        w_b = world(
+            2, rows_b, emp_c23=0.8,
+            emp_c1=0.9 if case == "unit_plus_rival_contact_non_met_emp_col" else 0.0,
+            city_hp=0.5 if with_city else 1.0,
+            city_c3=0.7 if case == "unit_plus_rival_contact_and_city_non_hp" else 0.0,
+        )
+        if case == "unit_plus_rival_contact_plan_diff":
+            w_b.plan_probs[0] = 0.25
+    else:
+        base_pre = [(0, (-1, -1), 0.1), (7, (28, 30), 0.2)]
+        if case == "unit_plus_hop_seen_reject":
+            base_pre = base_pre + [(8, (28, 29), 0.5)]
+        w_pre = world(1, base_pre)
+        rows_a = [(0, (-1, -1), 0.1), (7, (28, 30), 0.2), (8, (28, 29), 0.5)]
+        hop_hx = (30, 29) if case == "unit_plus_hop_2hex_reject" else (29, 29)
+        rows_b = [(0, (-1, -1), 0.1), (7, (28, 30), 0.2), (8, hop_hx, 0.5), (8, (30, 29), 0.7)]
+        w_a = world(2, rows_a)
+        w_b = world(2, rows_b)
+        if case == "unit_plus_hop_kept_feat_diff_reject":
+            w_b.feat[1, 3] = 0.42
+
+    a = SimpleNamespace(worlds=[copy.deepcopy(w_pre), w_a], decisions=[copy.deepcopy(d)])
+    b = SimpleNamespace(worlds=[copy.deepcopy(w_pre), w_b], decisions=[copy.deepcopy(d)])
+    monkeypatch.setattr(cert, "read_cpp_fct1_stream", lambda p, **kw: {"a": a, "b": b}[p])
+    for x, y in (("a", "b"), ("b", "a")):
+        got = cert._classify_mid_turn_reveal(x, y, 40)
+        assert (got["verdict"] == "LEGIT_REVEAL") == ok, (case, x, y, got)
+        if ok:
+            assert got["kind"] == expected_kind
+
+
 @pytest.mark.parametrize("mode", ["pass_at_t44", "still_exhausted", "unexplained_fails_closed", "non_deal_does_not_extend"])
 def test_bug219_post_turn_incoming_deal_extends_retry_ladder_and_still_fails_closed(tmp_path, monkeypatch, mode):
     """Bug #219: prolonged-war post_turn_incoming_deal extends retry window (t-25, t-35, t-45)

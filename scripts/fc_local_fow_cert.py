@@ -576,6 +576,151 @@ def _classify_token_presence(a: Any, b: Any, prefix: Sequence[Any], seen: set) -
                 "diff_types": [_TOK_ENEMY_UNIT],
             }
 
+    # Path 1b (Bug #334b): 1..4 newly-visible nearby enemy units in `big` plus 1..2 newly-visible
+    # nearby enemy units in `small` where every unmatched enemy unit in `small` is a 1-hex hop
+    # partner of an unmatched enemy unit in `big` (simultaneous extra unit reveal + 1-hex hop).
+    from collections import Counter
+    from itertools import combinations, product
+
+    big_keys = [(int(big.type_id[r]), tuple(int(v) for v in big.hex_qr[r])) for r in range(na)]
+    small_keys = [(int(small.type_id[r]), tuple(int(v) for v in small.hex_qr[r])) for r in range(nb)]
+    c_big, c_small = Counter(big_keys), Counter(small_keys)
+    only_big_c = c_big - c_small
+    only_small_c = c_small - c_big
+    n_only_big = sum(only_big_c.values())
+    n_only_small = sum(only_small_c.values())
+    if (
+        1 <= n_only_small <= 2
+        and 1 <= n_only_big <= 4
+        and (n_only_big - n_only_small) == delta
+        and all(
+            tok == _TOK_ENEMY_UNIT
+            and hx not in seen
+            and any(_hex_distance(big, hx, o) <= 3 for o in own)
+            for (tok, hx) in only_big_c
+        )
+        and all(
+            tok == _TOK_ENEMY_UNIT
+            and hx not in seen
+            and any(_hex_distance(small, hx, o) <= 3 for o in own)
+            for (tok, hx) in only_small_c
+        )
+    ):
+        big_hexes = [hx for (_, hx), cnt in only_big_c.items() for _ in range(cnt)]
+        small_hexes = [hx for (_, hx), cnt in only_small_c.items() for _ in range(cnt)]
+        # Every unmatched newly-sighted enemy unit in `small` must have a 1-hex hop partner in `big`.
+        if all(any(_hex_distance(big, sh, bh) == 1 for bh in big_hexes) for sh in small_hexes):
+            big_choices = [
+                list(combinations([r for r, key in enumerate(big_keys) if key == k], cnt))
+                for k, cnt in only_big_c.items()
+            ]
+            small_choices = [
+                list(combinations([r for r, key in enumerate(small_keys) if key == k], cnt))
+                for k, cnt in only_small_c.items()
+            ]
+            for bg in product(*big_choices):
+                drop_b = sorted(r for grp in bg for r in grp)
+                keep_b = [r for r in range(na) if r not in set(drop_b)]
+                for sg in product(*small_choices):
+                    drop_s = sorted(r for grp in sg for r in grp)
+                    keep_s = [r for r in range(nb) if r not in set(drop_s)]
+                    if not (
+                        np.array_equal(big.type_id[keep_b], small.type_id[keep_s])
+                        and np.array_equal(big.hex_qr[keep_b], small.hex_qr[keep_s])
+                    ):
+                        continue
+                    if hasattr(big, "rel_id") and np.ndim(big.rel_id) == 2:
+                        if not np.array_equal(
+                            big.rel_id[np.ix_(keep_b, keep_b)],
+                            small.rel_id[np.ix_(keep_s, keep_s)],
+                        ):
+                            continue
+                    if np.array_equal(big.feat[keep_b], small.feat[keep_s]):
+                        return {
+                            "kind": "enemy_unit_presence_and_hop",
+                            "extra_in": extra,
+                            "extra_count": delta,
+                            "hopped_count": n_only_small,
+                            "plan_emergency": plan_only_meta_diff,
+                            "diff_types": [_TOK_ENEMY_UNIT],
+                        }
+
+    # Path 1c (Bug #334a): 1..4 newly-visible nearby enemy units PLUS 1 newly met rival-civ
+    # token (BNW first-contact triggered simultaneously by sighting the mutated enemy unit).
+    # Strictly requires bit-identical plan_probs/mem, stable prefix met count, and kept feat
+    # diffs confined exclusively to `_MET_DERIVED_EMP_COLS` on `_TOK_EMP`.
+    if (
+        not plan_only_meta_diff
+        and not only_small_c
+        and only_big_c.get((_TOK_OPP_CIV, (-1, -1)), 0) == 1
+        and delta >= 2
+    ):
+        non_civ_extra = {k: cnt for k, cnt in only_big_c.items() if k != (_TOK_OPP_CIV, (-1, -1))}
+        n_enemy_extra = sum(non_civ_extra.values())
+        if (
+            1 <= n_enemy_extra <= 4
+            and n_enemy_extra + 1 == delta
+            and all(
+                tok == _TOK_ENEMY_UNIT
+                and hx not in seen
+                and any(_hex_distance(big, hx, o) <= 3 for o in own)
+                for (tok, hx) in non_civ_extra
+            )
+        ):
+            n_met = int(np.sum(small.type_id[:nb] == _TOK_OPP_CIV))
+            stable = all(int(np.sum((w.type_id == _TOK_OPP_CIV) & (w.mask > 0))) == n_met for w in prefix)
+            if stable:
+                opp_rows = [r for r in range(na) if int(big.type_id[r]) == _TOK_OPP_CIV]
+                enemy_choices = [
+                    list(combinations([r for r, key in enumerate(big_keys) if key == k], cnt))
+                    for k, cnt in non_civ_extra.items()
+                ]
+                for opp_r in opp_rows:
+                    for eg in product(*enemy_choices):
+                        drop_all = sorted([opp_r] + [r for grp in eg for r in grp])
+                        drop_set = set(drop_all)
+                        keep = [r for r in range(na) if r not in drop_set]
+                        if not (
+                            np.array_equal(big.type_id[keep], small.type_id[:nb])
+                            and np.array_equal(big.hex_qr[keep], small.hex_qr[:nb])
+                        ):
+                            continue
+                        if hasattr(big, "rel_id") and np.ndim(big.rel_id) == 2:
+                            if not np.array_equal(
+                                big.rel_id[np.ix_(keep, keep)],
+                                small.rel_id[:nb, :nb],
+                            ):
+                                continue
+                        diff = big.feat[keep] != small.feat[:nb]
+                        kept_types = big.type_id[keep]
+                        ok_1c = True
+                        has_city_hp_1c = False
+                        for r_i in np.flatnonzero(diff.any(axis=1)):
+                            r_idx = int(r_i)
+                            t_i = int(kept_types[r_idx])
+                            cols = set(np.flatnonzero(diff[r_idx]).tolist())
+                            if t_i == _TOK_EMP and cols <= _MET_DERIVED_EMP_COLS:
+                                continue
+                            hx = tuple(int(v) for v in small.hex_qr[r_idx])
+                            if (
+                                t_i == 4
+                                and cols == {2}
+                                and small.feat[r_idx, 8] == 1
+                                and small.feat[r_idx, 9] == 0
+                                and hx not in seen
+                            ):
+                                has_city_hp_1c = True
+                                continue
+                            ok_1c = False
+                            break
+                        if ok_1c:
+                            return {
+                                "kind": "enemy_unit_rival_contact_and_city_hp" if has_city_hp_1c else "enemy_unit_and_rival_contact",
+                                "extra_in": extra,
+                                "extra_count": n_enemy_extra,
+                                "diff_types": ([4, _TOK_OPP_CIV, _TOK_ENEMY_UNIT] if has_city_hp_1c else [_TOK_OPP_CIV, _TOK_ENEMY_UNIT]),
+                            }
+
     # Path 2: Single newly met rival-civ token (strictly requires bit-identical plan_probs).
     if delta != 1 or plan_only_meta_diff:
         return None
