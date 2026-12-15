@@ -691,3 +691,41 @@ def test_council_finding1_v26_production_switch_refreshes_empire_summary() -> No
         snippet = txt[idx : idx + 220]
         assert "summary = empire_detail::CollectEmpireSummary(kPlayer);" in snippet, rel
         assert "} else if (entered && !choseCurrent && eOrder == ORDER_TRAIN) {" in snippet, rel
+
+
+def test_bug343_no_leaking_engine_combat_preview_calls() -> None:
+    """Bug #343 (P0 FoW leak): candidate builders must NEVER call engine combat-preview helpers that read hidden hexes/empire stats."""
+    banned_re = re.compile(
+        r"\b(?:GetRangeCombatDamage|GetAirCombatDamage|rangeCombatDamage|"
+        r"GetMaxDefenseStrength|GetMaxAttackStrength|GetBestAttackStrength|"
+        r"getMeleeCombatDamage|getMeleeCombatDamageCity)\s*\("
+    )
+    checked_dirs = (
+        REPO_ROOT / "cpp" / "policy",
+        REPO_ROOT / "cpp" / "path2_staged" / "wave18-multi-victory",
+    )
+    for d in checked_dirs:
+        for hdr in sorted(d.glob("CivFullControl*.h")):
+            clean = _read_clean(hdr)
+            m = banned_re.search(clean)
+            assert m is None, (
+                f"Bug #343 regression: leaking engine combat-preview call {m.group(0)!r} found in {hdr.relative_to(REPO_ROOT)}"
+            )
+        core_clean = _read_clean(d / "CivFullControlCore.h")
+        for sym in (
+            "namespace fow_combat",
+            "DoExpectedDamageMath",
+            "UnitBestAttackStr1xFoW",
+            "VisibleEnemyDefense100FoW",
+            "OwnUnitDefense100FoW",
+            "OwnUnitAttack100FoW",
+            "EstimateRangeCombatDamageFoW",
+            "EstimateCityRangeCombatDamageFoW",
+            "EstimateMeleeCombatFoW",
+        ):
+            assert sym in core_clean, f"Missing {sym} in {(d / 'CivFullControlCore.h').relative_to(REPO_ROOT)}"
+        # Ensure VisibleEnemyDefense100FoW never queries enemy empire unhappiness / Golden Age / hidden adjacent plots
+        enemy_fn = _extract_cpp_function(core_clean, r"\binline\s+int\s+VisibleEnemyDefense100FoW\s*\(")
+        for forbidden in ("IsEmpireUnhappy", "isGoldenAge", "GetAreaEffectModifier", "IsFriendlyUnitAdjacent", "GetEffectiveFlankingBonus", "getOwningCity"):
+            assert forbidden not in enemy_fn, f"VisibleEnemyDefense100FoW must not read {forbidden}"
+

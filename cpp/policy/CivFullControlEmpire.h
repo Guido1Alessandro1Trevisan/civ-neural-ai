@@ -3906,7 +3906,7 @@ inline void RunCityManagementAndCombat(CvPlayer& kPlayer,
                     }
                     if (pBestUnit == NULL) continue;
 
-                    const int estDmg = pCity->rangeCombatDamage(pBestUnit, false, pPlot, false);
+                    const int estDmg = CivFC::fow_combat::EstimateCityRangeCombatDamageFoW(pCity, pBestUnit, pPlot, eTeam);
                     const int curHP  = std::max(1, pBestUnit->GetCurrHitPoints());
                     const int maxHP  = std::max(1, pBestUnit->GetMaxHitPoints());
                     const bool isKill = (estDmg >= curHP);

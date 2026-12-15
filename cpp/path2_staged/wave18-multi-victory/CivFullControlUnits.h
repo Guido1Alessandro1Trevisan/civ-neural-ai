@@ -382,7 +382,7 @@ inline int GetUnitFeatSchemaVersion() {
 }
 
 inline int UnitBestAttackStr1x(const CvUnit* pU) {
-    return (pU != NULL) ? std::max(5, pU->GetBestAttackStrength() / 100) : 5;
+    return CivFC::fow_combat::UnitBestAttackStr1xFoW(pU);
 }
 
 inline int CityStrength1x(const CvCity* pC) {
@@ -2880,13 +2880,12 @@ inline void BuildTacticalSearchPlan(const CvPlayer& kPlayer,
             if (pEnPlot == NULL) continue;
             if (s.isCity) {
                 if (s.city->canRangeStrikeAt(e.x, e.y)) {
-                    dmgMat[si * nE + ei] = std::max(1, s.city->rangeCombatDamage(e.unit, false, pEnPlot, false));
+                    dmgMat[si * nE + ei] = std::max(1, CivFC::fow_combat::EstimateCityRangeCombatDamageFoW(s.city, e.unit, pEnPlot, s.city->getTeam()));
                 }
             } else if (s.isRanged) {
                 const int d = plotDistance(s.x, s.y, e.x, e.y);
                 if (d <= std::max(2, s.unit->GetRange()) && s.unit->canRangeStrikeAt(e.x, e.y, true, true)) {
-                    int iGar = 0;
-                    dmgMat[si * nE + ei] = std::max(1, s.unit->GetRangeCombatDamage(e.unit, NULL, 0, iGar, false));
+                    dmgMat[si * nE + ei] = std::max(1, CivFC::fow_combat::EstimateRangeCombatDamageFoW(s.unit, e.unit, NULL, s.unit->getTeam()));
                 }
             } else {
                 const int d = plotDistance(s.x, s.y, e.x, e.y);
@@ -5844,7 +5843,7 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
             const float eraEmbarkedDef = static_cast<float>(std::max(6, 3 + static_cast<int>(kPlayer.GetCurrentEra()) * 3));
             const float myBaseLandDef = static_cast<float>(std::max(1, pUnit->GetBaseCombatStrength()));
             const float myCurDefRaw = v26SpaceConv
-                ? (static_cast<float>(pUnit->GetMaxDefenseStrength(pCurPlot, NULL, NULL)) / 100.0f)
+                ? (static_cast<float>(CivFC::fow_combat::OwnUnitDefense100FoW(pUnit, pCurPlot, eTeam)) / 100.0f)
                 : 50.0f;
             const float myCurDefStr = v26SpaceConv
                 ? std::max(8.0f, bCurEmbarked
@@ -6010,12 +6009,7 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                         bool bIsCity = (pCity != NULL);
 
                         if (bIsCity) {
-                            const CvUnit* pGar = pCity->GetGarrisonedUnit();
-                            const int iGarMaxHp = (pGar != NULL) ? pGar->GetMaxHitPoints() : 0;
-                            int iGarDmg = 0;
-                            estDmg = bAir
-                                ? pUnit->GetAirCombatDamage(NULL, pCity, iGarMaxHp, iGarDmg, false)
-                                : pUnit->GetRangeCombatDamage(NULL, pCity, iGarMaxHp, iGarDmg, false);
+                            estDmg = CivFC::fow_combat::EstimateRangeCombatDamageFoW(pUnit, NULL, pCity, eTeam);
                             if (bAir && !pUnit->getUnitInfo().IsSuicide()) {
                                 selfAaRisk = pCity->GetAirStrikeDefenseDamage(pUnit, false);
                             }
@@ -6023,10 +6017,7 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                             targetCurrHp = std::max(1, targetMaxHp - pCity->getDamage());
                             targetStr = UnitsDetail::CityStrength1x(pCity);
                         } else {
-                            int iUnused = 0;
-                            estDmg = bAir
-                                ? pUnit->GetAirCombatDamage(pDef, NULL, 0, iUnused, false)
-                                : pUnit->GetRangeCombatDamage(pDef, NULL, 0, iUnused, false);
+                            estDmg = CivFC::fow_combat::EstimateRangeCombatDamageFoW(pUnit, pDef, NULL, eTeam);
                             if (bAir && !pUnit->getUnitInfo().IsSuicide()) {
                                 selfAaRisk = pDef->GetAirStrikeDefenseDamage(pUnit, false);
                             }
@@ -6179,22 +6170,23 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                     }
 
 
-                    // Wave 7 Fix 3 (V26): When attacking an enemy city, pass NULL (not garrison pDef)
-                    // to GetMaxAttackStrength so city attack strength isn't miscomputed against the garrison!
+                    // Bug #343 Fix: Strictly FoW-visible analytic melee combat estimation (zero hidden empire/plot reads).
                     const CvUnit* pAtkTarget = (v26SpaceConv && pEnemyCity != NULL) || (pDef && !pDef->IsCombatUnit()) ? NULL : pDef;
-                    const int atkStr100 = pUnit->GetMaxAttackStrength(pCurPlot, pAdj, pAtkTarget);
+                    int atkStr100 = 100;
+                    int defStr100 = 100;
+                    int estDmgDealt = 0;
+                    int estDmgTaken = 0;
+                    CivFC::fow_combat::EstimateMeleeCombatFoW(
+                        pUnit, pCurPlot, pAdj, pAtkTarget, pEnemyCity, eTeam,
+                        atkStr100, defStr100, estDmgDealt, estDmgTaken);
                     const int atkStr = std::max(1, atkStr100 / 100);
                     int defStr = 1;
                     float defHpFrac = 1.0f;
                     bool bCivilianCapture = false;
                     bool bCanCaptureCity = false;
 
-                    // Wave 8 P1 #1 (V26): Exact deterministic Civ 5 UI melee combat preview
-                    // (uses CP-DLL getMeleeCombatDamageCity / getMeleeCombatDamage with bIncludeRand=false).
                     const int myCurrHp = std::max(1, pUnit->GetCurrHitPoints());
                     const int myMaxHp  = std::max(1, pUnit->GetMaxHitPoints());
-                    int estDmgDealt = 0;
-                    int estDmgTaken = 0;
                     int defMaxHp    = 100;
                     bool bWillKill  = false;
                     bool bWillDie   = false;
@@ -6206,11 +6198,6 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                         defMaxHp = cMaxHp;
                         defHpFrac = static_cast<float>(cCurrHp) / static_cast<float>(cMaxHp);
                         if (v26SpaceConv) {
-                            const CvUnit* pGar = pEnemyCity->GetGarrisonedUnit();
-                            const int iGarMaxHp = (pGar != NULL && !pGar->IsDead()) ? pGar->GetMaxHitPoints() : 0;
-                            int iGarDmg = 0;
-                            estDmgDealt = pUnit->getMeleeCombatDamageCity(
-                                atkStr100, pEnemyCity, estDmgTaken, iGarMaxHp, iGarDmg, /*bIncludeRand=*/false);
                             bCanCaptureCity = !pUnit->isNoCapture() && (estDmgDealt >= cCurrHp);
                             bWillKill = (estDmgDealt >= cCurrHp);
                             bWillDie  = (estDmgTaken >= myCurrHp);
@@ -6232,14 +6219,11 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                                 bWillDie  = false;
                             }
                         } else {
-                            const int defStr100 = pDef->GetMaxDefenseStrength(pAdj, pUnit, pCurPlot);
                             defStr = std::max(1, defStr100 / 100);
                             defHpFrac = UnitsDetail::UnitHpFraction(pDef);
                             if (v26SpaceConv) {
                                 defMaxHp = std::max(1, pDef->GetMaxHitPoints());
                                 const int defCurrHp = std::max(1, pDef->GetCurrHitPoints());
-                                estDmgDealt = pUnit->getMeleeCombatDamage(
-                                    atkStr100, defStr100, estDmgTaken, /*bIncludeRand=*/false, pDef);
                                 bWillKill = (estDmgDealt >= defCurrHp);
                                 bWillDie  = (estDmgTaken >= myCurrHp);
                             }
@@ -6292,7 +6276,7 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                     // FEAT_SCHEMA_V2: 100% pure raw factual observations + direct target stats!
                     float myPostDefStr = 50.0f;
                     if (v26SpaceConv) {
-                        const float postDefRaw = static_cast<float>(pUnit->GetMaxDefenseStrength(pAdj, NULL, NULL)) / 100.0f;
+                        const float postDefRaw = static_cast<float>(CivFC::fow_combat::OwnUnitDefense100FoW(pUnit, pAdj, eTeam)) / 100.0f;
                         myPostDefStr = std::max(8.0f, (postDefRaw > 0.5f) ? postDefRaw : myBaseLandDef);
                     }
                     const float postThreatNorm = v26SpaceConv
@@ -6502,7 +6486,7 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                     // FEAT_SCHEMA_V2: clean factual [0, 1] scale matching attack/move candidates
                     float myAdjDefStr = 50.0f;
                     if (v26SpaceConv) {
-                        const float adjDefRaw = static_cast<float>(pUnit->GetMaxDefenseStrength(pAdj, NULL, NULL)) / 100.0f;
+                        const float adjDefRaw = static_cast<float>(CivFC::fow_combat::OwnUnitDefense100FoW(pUnit, pAdj, eTeam)) / 100.0f;
                         myAdjDefStr = std::max(8.0f, (adjDefRaw > 0.5f) ? adjDefRaw : myBaseLandDef);
                     }
                     const float adjThreatNorm = v26SpaceConv
@@ -6889,7 +6873,7 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                             const float landTerrainMult = std::max(0.5f, 1.0f + static_cast<float>(defMod) / 100.0f);
                             myHexDefStr = std::max(8.0f, myBaseLandDef * landTerrainMult);
                         } else {
-                            const float hexDefRaw = static_cast<float>(pUnit->GetMaxDefenseStrength(pHex, NULL, NULL)) / 100.0f;
+                            const float hexDefRaw = static_cast<float>(CivFC::fow_combat::OwnUnitDefense100FoW(pUnit, pHex, eTeam)) / 100.0f;
                             myHexDefStr = std::max(8.0f, (hexDefRaw > 0.5f) ? hexDefRaw : myBaseLandDef);
                         }
                     }

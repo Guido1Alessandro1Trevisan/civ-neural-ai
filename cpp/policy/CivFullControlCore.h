@@ -3408,4 +3408,301 @@ inline IPlayerBrain& GetActiveBrain() {
     return GetDefaultBrain();
 }
 
+// ============================================================================
+// Bug #343 Fix: Strictly FoW-Visible Analytic Combat Strength & Damage Math
+// ============================================================================
+// Engine helpers CvUnit::GetRangeCombatDamage, GetAirCombatDamage,
+// GetMaxDefenseStrength, GetMaxAttackStrength, GetBestAttackStrength, and
+// CvCity::rangeCombatDamage read hidden empire/plot state (enemy empire
+// unhappiness, Golden Age, hidden adjacent units/Great Generals, hidden city
+// pop/religion/capital distance). All Full-Control candidate feature builders
+// MUST use these strictly FoW-visible analytic estimators instead.
+namespace fow_combat {
+
+inline int DoExpectedDamageMath(int atkStr100,
+                                int defStr100,
+                                int minDmg100 = 2400,
+                                int extraDmg100 = 1200) {
+    const int a = std::max(1, atkStr100);
+    const int d = std::max(1, defStr100);
+    const double baseDmg = static_cast<double>(minDmg100 + extraDmg100 / 2);
+    double r = (d > a) ? (static_cast<double>(d) / static_cast<double>(a))
+                       : (static_cast<double>(a) / static_cast<double>(d));
+    r = (r + 3.0) * 0.25;
+    r = r * r;
+    r = r * r; // ^4 exact match to CvUnitCombat::DoDamageMath
+    r = (r + 1.0) * 0.5;
+    if (r > 1000.0) r = 1000.0;
+    if (d > a) r = 1.0 / r;
+    const int dmg100 = static_cast<int>(baseDmg * r);
+    return std::max(0, dmg100 / 100);
+}
+
+#if defined(CVGAMECOREDLLPCH_H) || defined(CIV5_CORE_AVAILABLE)
+
+inline int UnitBestAttackStr1xFoW(const CvUnit* pU) {
+    if (pU == NULL) return 5;
+    const int base = std::max(pU->GetBaseCombatStrength(), pU->GetBaseRangedCombatStrength());
+    if (base <= 0) return 5;
+    const int maxHp = std::max(1, pU->GetMaxHitPoints());
+    const int dmg = std::max(0, pU->getDamage());
+    const int hpPct = std::max(50, 100 - (dmg * 33) / maxHp);
+    return std::max(5, (base * hpPct) / 100);
+}
+
+inline int VisibleEnemyDefense100FoW(const CvUnit* pDef,
+                                     const CvPlot* pDefPlot,
+                                     bool bFromRanged,
+                                     TeamTypes eViewerTeam) {
+    if (pDef == NULL) return 100;
+    if (!pDef->IsCanDefend()) return 100;
+    if (pDef->isEmbarked()) {
+        return std::max(100, pDef->GetEmbarkedUnitDefense());
+    }
+    const int base = (bFromRanged && pDef->IsCanAttackRanged() && !pDef->isRangedSupportFire())
+        ? pDef->GetBaseRangedCombatStrength()
+        : pDef->GetBaseCombatStrength();
+    if (base <= 0) return 100;
+
+    int iMod = 0;
+    const int maxHp = std::max(1, pDef->GetMaxHitPoints());
+    const int dmg = std::max(0, pDef->getDamage());
+    iMod -= (dmg * 33) / maxHp;
+    iMod += pDef->fortifyModifier();
+    if (pDefPlot != NULL && pDefPlot->isVisible(eViewerTeam)) {
+        int plotDef = pDefPlot->defenseModifier(pDef->getTeam(), false, false);
+        if (plotDef > 0 && (pDef->noDefensiveBonus() || pDef->getDomainType() != pDefPlot->getDomain())) {
+            plotDef -= pDefPlot->defenseModifier(pDef->getTeam(), true, false);
+        }
+        iMod += plotDef;
+    }
+    if (iMod < -90) iMod = -90;
+    return std::max(1, base * (100 + iMod));
+}
+
+inline int OwnUnitDefense100FoW(const CvUnit* pUnit,
+                                const CvPlot* pInPlot,
+                                TeamTypes eViewerTeam) {
+    if (pUnit == NULL) return 100;
+    if (pUnit->isEmbarked()) {
+        return std::max(100, pUnit->GetEmbarkedUnitDefense());
+    }
+    const int base = pUnit->GetBaseCombatStrength();
+    if (base <= 0) return 0;
+
+    const CvPlayer& kOwn = GET_PLAYER(pUnit->getOwner());
+    int iMod = pUnit->getExtraCombatPercent() + pUnit->GetStrategicResourceCombatPenalty();
+    if (kOwn.IsEmpireUnhappy()) {
+        iMod += pUnit->GetUnhappinessCombatPenalty();
+    }
+    iMod += pUnit->getDefenseModifier(true);
+    iMod += pUnit->fortifyModifier();
+    iMod += pUnit->GetDamageCombatModifier(false, pUnit->getDamage());
+
+    if (pInPlot != NULL && pInPlot->isVisible(eViewerTeam)) {
+        int plotDef = pInPlot->defenseModifier(pUnit->getTeam(), false, false);
+        if (plotDef > 0 && (pUnit->noDefensiveBonus() || pUnit->getDomainType() != pInPlot->getDomain())) {
+            plotDef -= pInPlot->defenseModifier(pUnit->getTeam(), true, false);
+        }
+        iMod += plotDef;
+        if (pInPlot->isCity())        iMod += pUnit->cityDefenseModifier();
+        if (pInPlot->isHills())       iMod += pUnit->hillsDefenseModifier();
+        if (pInPlot->isOpenGround())  iMod += pUnit->openDefenseModifier() + pUnit->getExtraOpenFromPercent();
+        else if (pInPlot->isRoughGround()) iMod += pUnit->roughDefenseModifier() + pUnit->getExtraRoughFromPercent();
+        if (pInPlot->IsFriendlyTerritory(pUnit->getOwner())) iMod += pUnit->getFriendlyLandsModifier();
+        else iMod += pUnit->getOutsideFriendlyLandsModifier();
+    }
+    if (iMod < -90) iMod = -90;
+    return std::max(1, base * (100 + iMod));
+}
+
+inline int OwnUnitAttack100FoW(const CvUnit* pUnit,
+                               const CvPlot* pFromPlot,
+                               const CvPlot* pToPlot,
+                               bool bRanged,
+                               const CvUnit* pVisibleEnemy,
+                               const CvCity* pVisibleCity,
+                               TeamTypes eViewerTeam) {
+    if (pUnit == NULL) return 100;
+    const int base = bRanged
+        ? (pUnit->isRangedSupportFire() ? (pUnit->GetBaseCombatStrength() / 2) : pUnit->GetBaseRangedCombatStrength())
+        : pUnit->GetBaseCombatStrength();
+    if (base <= 0) return 0;
+
+    const CvPlayer& kOwn = GET_PLAYER(pUnit->getOwner());
+    int iMod = pUnit->getExtraCombatPercent() + pUnit->GetStrategicResourceCombatPenalty();
+    if (kOwn.IsEmpireUnhappy()) {
+        iMod += pUnit->GetUnhappinessCombatPenalty();
+    }
+    if (!bRanged) {
+        iMod += pUnit->getAttackModifier();
+    }
+    iMod += pUnit->GetDamageCombatModifier(bRanged, pUnit->getDamage());
+
+    // Own visible Great General / Admiral aura within 2 hexes (strictly visible plots only).
+    if (!pUnit->IsIgnoreGreatGeneralBenefit() && pFromPlot != NULL) {
+        bool hasGG = pUnit->IsStackedGreatGeneral();
+        if (!hasGG) {
+            const int fx = pFromPlot->getX();
+            const int fy = pFromPlot->getY();
+            for (int dx = -2; dx <= 2 && !hasGG; ++dx) {
+                for (int dy = -2; dy <= 2 && !hasGG; ++dy) {
+                    CvPlot* pScan = plotXYWithRangeCheck(fx, fy, dx, dy, 2);
+                    if (pScan == NULL || !pScan->isVisible(eViewerTeam)) continue;
+                    const int nu = pScan->getNumUnits();
+                    for (int ui = 0; ui < nu; ++ui) {
+                        const CvUnit* pG = pScan->getUnitByIndex(ui);
+                        if (pG == NULL || pG->IsDead() || pG->isDelayedDeath()) continue;
+                        if (pG->getOwner() != pUnit->getOwner()) continue;
+                        if (pG->GetGreatGeneralCount() > 0 && pG->getDomainType() == pUnit->getDomainType()) {
+                            hasGG = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (hasGG) {
+            iMod += 15;
+            if (pUnit->IsStackedGreatGeneral()) {
+                iMod += pUnit->GetGreatGeneralCombatModifier();
+            }
+        }
+    }
+
+    if (pToPlot != NULL && pToPlot->isVisible(eViewerTeam)) {
+        if (pVisibleCity != NULL || pToPlot->isCity()) {
+            iMod += pUnit->cityAttackModifier();
+        } else {
+            if (pToPlot->isHills()) iMod += pUnit->hillsAttackModifier();
+            if (bRanged) {
+                if (pToPlot->isOpenGround())       iMod += pUnit->openRangedAttackModifier();
+                else if (pToPlot->isRoughGround()) iMod += pUnit->roughRangedAttackModifier();
+            } else {
+                if (pToPlot->isOpenGround())       iMod += pUnit->openAttackModifier() + pUnit->getExtraOpenFromPercent();
+                else if (pToPlot->isRoughGround()) iMod += pUnit->roughAttackModifier() + pUnit->getExtraRoughFromPercent();
+            }
+        }
+        if (pToPlot->IsFriendlyTerritory(pUnit->getOwner())) iMod += pUnit->getFriendlyLandsModifier();
+        else iMod += pUnit->getOutsideFriendlyLandsModifier();
+
+        if (!bRanged && pFromPlot != NULL && pFromPlot->isVisible(eViewerTeam)) {
+            if (!pUnit->isRiverCrossingNoPenalty() && pFromPlot->isAdjacent(pToPlot) &&
+                pFromPlot->isRiverCrossing(directionXY(pFromPlot, pToPlot))) {
+                iMod -= 20;
+            }
+            if (!pUnit->isAmphibious() && !pUnit->isNativeDomain(pFromPlot) && pFromPlot->isWater()) {
+                iMod -= 50;
+            }
+            if (pFromPlot->IsFriendlyTerritory(pUnit->getOwner())) {
+                iMod += pUnit->getFriendlyLandsAttackModifier();
+            }
+            // Visible friendly flanking around target plot (strictly visible plots only).
+            int flankCount = 0;
+            for (int d = 0; d < static_cast<int>(NUM_DIRECTION_TYPES); ++d) {
+                CvPlot* pN = plotDirection(pToPlot->getX(), pToPlot->getY(), static_cast<DirectionTypes>(d));
+                if (pN == NULL || pN == pFromPlot || !pN->isVisible(eViewerTeam)) continue;
+                const int nu = pN->getNumUnits();
+                for (int ui = 0; ui < nu; ++ui) {
+                    const CvUnit* pAlly = pN->getUnitByIndex(ui);
+                    if (pAlly != NULL && !pAlly->IsDead() && !pAlly->isDelayedDeath() &&
+                        pAlly->getTeam() == eViewerTeam && pAlly->IsCombatUnit() && !pAlly->isEmbarked()) {
+                        ++flankCount;
+                        break;
+                    }
+                }
+            }
+            iMod += flankCount * 10;
+        }
+    }
+
+    if (pVisibleEnemy != NULL && pVisibleCity == NULL) {
+        iMod += pUnit->unitClassModifier(pVisibleEnemy->getUnitClassType());
+        if (!bRanged) {
+            iMod += pUnit->unitClassAttackModifier(pVisibleEnemy->getUnitClassType());
+        }
+        const UnitCombatTypes eCombat = pVisibleEnemy->getUnitCombatType();
+        if (eCombat != NO_UNITCOMBAT) {
+            iMod += pUnit->unitCombatModifier(eCombat);
+            if (!bRanged) {
+                iMod += pUnit->getExtraUnitCombatModifierAttack(eCombat);
+            }
+        }
+        iMod += pUnit->domainModifier(pVisibleEnemy->getDomainType());
+        if (!bRanged) {
+            iMod += pUnit->getExtraDomainAttack(pVisibleEnemy->getDomainType());
+            if (pVisibleEnemy->IsFortified()) iMod += pUnit->attackFortifiedModifier();
+            if (pVisibleEnemy->getDamage() > 0) iMod += pUnit->attackWoundedModifier();
+            else iMod += pUnit->attackFullyHealedModifier();
+        }
+    }
+
+    if (iMod < -90) iMod = -90;
+    return std::max(1, base * (100 + iMod));
+}
+
+inline int EstimateRangeCombatDamageFoW(const CvUnit* pAttacker,
+                                        const CvUnit* pDef,
+                                        const CvCity* pCity,
+                                        TeamTypes eViewerTeam) {
+    if (pAttacker == NULL) return 0;
+    const CvPlot* pFromPlot = pAttacker->plot();
+    const CvPlot* pTargetPlot = (pCity != NULL) ? pCity->plot() : ((pDef != NULL) ? pDef->plot() : NULL);
+    const int atkStr100 = OwnUnitAttack100FoW(pAttacker, pFromPlot, pTargetPlot, true, pDef, pCity, eViewerTeam);
+    if (atkStr100 <= 0) return 0;
+
+    int defStr100 = 100;
+    if (pCity != NULL) {
+        defStr100 = std::max(100, pCity->getStrengthValue(false, pAttacker->ignoreBuildingDefense()));
+    } else if (pDef != NULL) {
+        if (!pDef->IsCanDefend()) return 40;
+        defStr100 = VisibleEnemyDefense100FoW(pDef, pTargetPlot, true, eViewerTeam);
+    } else {
+        defStr100 = std::max(100, pAttacker->GetBaseCombatStrength() * 100);
+    }
+    return DoExpectedDamageMath(atkStr100, defStr100, 2400, 1200);
+}
+
+inline int EstimateCityRangeCombatDamageFoW(const CvCity* pOwnCity,
+                                            const CvUnit* pDef,
+                                            const CvPlot* pDefPlot,
+                                            TeamTypes eViewerTeam) {
+    if (pOwnCity == NULL || pDef == NULL) return 0;
+    if (!pDef->IsCanDefend()) return 40;
+    const int atkStr100 = std::max(100, pOwnCity->getStrengthValue(true));
+    const int defStr100 = VisibleEnemyDefense100FoW(pDef, pDefPlot, true, eViewerTeam);
+    return DoExpectedDamageMath(atkStr100, defStr100, 2400, 1200);
+}
+
+inline void EstimateMeleeCombatFoW(const CvUnit* pAttacker,
+                                   const CvPlot* pFromPlot,
+                                   const CvPlot* pToPlot,
+                                   const CvUnit* pDef,
+                                   const CvCity* pEnemyCity,
+                                   TeamTypes eViewerTeam,
+                                   int& outAtkStr100,
+                                   int& outDefStr100,
+                                   int& outDmgDealt,
+                                   int& outDmgTaken) {
+    const CvUnit* pTargetUnit = (pEnemyCity != NULL) ? NULL : pDef;
+    outAtkStr100 = OwnUnitAttack100FoW(pAttacker, pFromPlot, pToPlot, false, pTargetUnit, pEnemyCity, eViewerTeam);
+    if (pEnemyCity != NULL) {
+        outDefStr100 = std::max(100, pEnemyCity->getStrengthValue(false, false));
+        outDmgDealt = DoExpectedDamageMath(outAtkStr100, outDefStr100, 2400, 1200);
+        outDmgTaken = DoExpectedDamageMath(outDefStr100, outAtkStr100, 2400, 1200);
+    } else if (pDef != NULL && pDef->IsCombatUnit()) {
+        outDefStr100 = VisibleEnemyDefense100FoW(pDef, pToPlot, false, eViewerTeam);
+        outDmgDealt = DoExpectedDamageMath(outAtkStr100, outDefStr100, 2400, 1200);
+        outDmgTaken = pDef->isEmbarked() ? 0 : DoExpectedDamageMath(outDefStr100, outAtkStr100, 2400, 1200);
+    } else {
+        outDefStr100 = 100;
+        outDmgDealt = 100;
+        outDmgTaken = 0;
+    }
+}
+
+#endif // CVGAMECOREDLLPCH_H || CIV5_CORE_AVAILABLE
+
+} // namespace fow_combat
+
 } // namespace CivFC

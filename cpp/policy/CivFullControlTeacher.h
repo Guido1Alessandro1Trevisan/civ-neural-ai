@@ -2265,7 +2265,7 @@ inline void RecordTeacherCityRangeStrike(CvCity& kCity, int iTargetX, int iTarge
             }
             if (pBestUnit == NULL) continue;
 
-            const int estDmg = kCity.rangeCombatDamage(pBestUnit, false, pPlot, false);
+            const int estDmg = CivFC::fow_combat::EstimateCityRangeCombatDamageFoW(&kCity, pBestUnit, pPlot, eTeam);
             const int curHP  = std::max(1, pBestUnit->GetCurrHitPoints());
             const int maxHP  = std::max(1, pBestUnit->GetMaxHitPoints());
             const bool isKill     = (estDmg >= curHP);
@@ -2738,22 +2738,15 @@ inline void RecordTeacherPushMission(CvUnit& kUnit,
                     int estDmg = 0;
                     int targCurrHp = 100, targMaxHp = 100, targStr = 10;
                     if (bIsCity) {
-                        const CvUnit* pGar = pCity->GetGarrisonedUnit();
-                        int iGarDmg = 0;
-                        estDmg = bAir
-                            ? kUnit.GetAirCombatDamage(NULL, pCity, pGar != NULL ? pGar->GetMaxHitPoints() : 0, iGarDmg, false)
-                            : kUnit.GetRangeCombatDamage(NULL, pCity, pGar != NULL ? pGar->GetMaxHitPoints() : 0, iGarDmg, false);
+                        estDmg = CivFC::fow_combat::EstimateRangeCombatDamageFoW(&kUnit, NULL, pCity, eTeam);
                         targMaxHp  = std::max(1, pCity->GetMaxHitPoints());
                         targCurrHp = std::max(1, targMaxHp - pCity->getDamage());
                         targStr    = std::max(5, pCity->getStrengthValue());
                     } else {
-                        int iUnused = 0;
-                        estDmg = bAir
-                            ? kUnit.GetAirCombatDamage(pDef, NULL, 0, iUnused, false)
-                            : kUnit.GetRangeCombatDamage(pDef, NULL, 0, iUnused, false);
+                        estDmg = CivFC::fow_combat::EstimateRangeCombatDamageFoW(&kUnit, pDef, NULL, eTeam);
                         targMaxHp  = std::max(1, pDef->GetMaxHitPoints());
                         targCurrHp = std::max(1, pDef->GetCurrHitPoints());
-                        targStr    = std::max(5, pDef->GetBestAttackStrength());
+                        targStr    = CivFC::fow_combat::UnitBestAttackStr1xFoW(pDef) * 100;
                     }
 
                     const float dmgFrac    = static_cast<float>(estDmg) / static_cast<float>(targMaxHp);
@@ -2803,15 +2796,21 @@ inline void RecordTeacherPushMission(CvUnit& kUnit,
                     kUnit.canMoveOrAttackInto(*pAdj, CvUnit::MOVEFLAG_ATTACK)) {
                     const CvCity* pEnemyCity = isEnemyCity ? pAdj->getPlotCity() : NULL;
                     const CvUnit* pDef = pAdj->getVisibleEnemyDefender(ePlayer);
-                    const int atkStr = std::max(1, kUnit.GetMaxAttackStrength(pCurPlot, pAdj, pDef));
-                    int defStr = 1;
+                    int atkStr = 100;
+                    int defStr = 100;
+                    int iDmgDealtTmp = 0;
+                    int iDmgTakenTmp = 0;
+                    CivFC::fow_combat::EstimateMeleeCombatFoW(
+                        &kUnit, pCurPlot, pAdj, pDef, pEnemyCity, eTeam,
+                        atkStr, defStr, iDmgDealtTmp, iDmgTakenTmp);
+                    atkStr = std::max(1, atkStr);
+                    defStr = std::max(1, defStr);
                     float defHpFrac = 1.0f;
                     if (pEnemyCity != NULL) {
                         defStr = std::max(5, pEnemyCity->getStrengthValue());
                         const int cm = std::max(1, pEnemyCity->GetMaxHitPoints());
                         defHpFrac = static_cast<float>(std::max(1, cm - pEnemyCity->getDamage())) / static_cast<float>(cm);
                     } else if (pDef != NULL) {
-                        defStr = std::max(1, pDef->GetMaxDefenseStrength(pAdj, &kUnit, pCurPlot));
                         defHpFrac = static_cast<float>(std::max(1, pDef->GetCurrHitPoints())) /
                                     static_cast<float>(std::max(1, pDef->GetMaxHitPoints()));
                     }
