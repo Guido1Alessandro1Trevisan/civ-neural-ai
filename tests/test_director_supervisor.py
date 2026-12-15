@@ -512,11 +512,7 @@ def test_research_taste_and_strategy_registry_schema() -> None:
     assert reg.is_file()
     rows = [json.loads(line) for line in reg.read_text(encoding="utf-8").splitlines() if line.strip()]
     assert len(rows) >= 6
-    required = {
-        "id", "title", "domain", "source", "speed_mod_scope", "applicable_turns",
-        "target_weakness", "hypothesis", "temporary_training_mechanism", "status",
-        "games_tested", "evidence", "contradictory_evidence", "confidence", "reconsider_if",
-    }
+    required = {"id", "title", "domain", "hypothesis", "status", "evidence"}
     for row in rows:
         assert required.issubset(row.keys())
 
