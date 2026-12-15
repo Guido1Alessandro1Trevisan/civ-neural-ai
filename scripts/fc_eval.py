@@ -3094,6 +3094,8 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "CIV5_FC_V25_SAFE_EMERG_SS",
             "CIV5_FC_VARLEN_WORLD",
             "CIV5_FC_V26_SPACE_CONV",
+            "CIV5_FC_V18_CULTURE_OBS",
+            "CIV5_FC_V18_CS_GIFT_UNCAP",
             "CIV5_FC_PATH2_SPACE",
             "CIV5_FC_PATH2_MACRO",
             "CIV5_FC_PATH2_CAPITAL",

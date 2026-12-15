@@ -94,6 +94,7 @@ VALID_ENGINE_PROFILES: Tuple[str, ...] = (
     "v26_space_conv",
     "v26_space_conv_r5",
     "v26_space_conv_r6",
+    "v26_space_conv_r6_v18",
 )
 SUBSYSTEM_NAMES: Dict[int, str] = {
     0: "SUB_RESEARCH",
@@ -228,6 +229,26 @@ ENGINE_PROFILES: Dict[str, Dict[str, Any]] = {
             "CIV5_FC_V25_SAFE_EMERG_SS": "0",
             "CIV5_FC_VARLEN_WORLD": "1",
             "CIV5_FC_V26_SPACE_CONV": "1",
+            "CIV5_FC_REWARD_V5_SURV": "1",
+            "CIV5_FC_REWARD_V6_EVENT": "1",
+            "CIV5_FC_SIEGE_KEEP_ALL": "1",
+        },
+    },
+    "v26_space_conv_r6_v18": {
+        "binary_name": "v18b-fowfix-avx2",
+        "remote_binary": f"{PERSISTENT_BIN_DIR}/v18b-fowfix-avx2",
+        "local_binary": str(REPO_ROOT / "runs" / "bin" / "v18b-fowfix-avx2"),
+        "env": {
+            "CIV5_FC_V23_INTERFACE": "1",
+            "CIV5_FC_V24_PLAN_PERSIST": "1",
+            "CIV5_FC_V24_PLAN_EMA": "0.15",
+            "CIV5_FC_V24_RIVAL_OBS": "1",
+            "CIV5_FC_V25_NAVAL_ECON": "1",
+            "CIV5_FC_V25_SAFE_EMERG_SS": "0",
+            "CIV5_FC_VARLEN_WORLD": "1",
+            "CIV5_FC_V26_SPACE_CONV": "1",
+            "CIV5_FC_V18_CULTURE_OBS": "1",
+            "CIV5_FC_V18_CS_GIFT_UNCAP": "1",
             "CIV5_FC_REWARD_V5_SURV": "1",
             "CIV5_FC_REWARD_V6_EVENT": "1",
             "CIV5_FC_SIEGE_KEEP_ALL": "1",
@@ -953,8 +974,9 @@ def resolve_keep_probs(
 ) -> Tuple[float, float]:
     """Resolve effective `(unit_keep_prob, micro_keep_prob)` for `engine_profile`."""
     prof = str(engine_profile or "").strip().lower()
-    default_u = R6_DEFAULT_UNIT_KEEP_PROB if prof == "v26_space_conv_r6" else DEFAULT_LEGACY_UNIT_KEEP_PROB
-    default_m = R6_DEFAULT_MICRO_KEEP_PROB if prof == "v26_space_conv_r6" else DEFAULT_LEGACY_MICRO_KEEP_PROB
+    is_r6 = prof in ("v26_space_conv_r6", "v26_space_conv_r6_v18")
+    default_u = R6_DEFAULT_UNIT_KEEP_PROB if is_r6 else DEFAULT_LEGACY_UNIT_KEEP_PROB
+    default_m = R6_DEFAULT_MICRO_KEEP_PROB if is_r6 else DEFAULT_LEGACY_MICRO_KEEP_PROB
     eff_u = default_u if unit_keep_prob is None else float(unit_keep_prob)
     eff_m = default_m if micro_keep_prob is None else float(micro_keep_prob)
     return max(0.0, min(1.0, eff_u)), max(0.0, min(1.0, eff_m))
@@ -1176,7 +1198,7 @@ def resolve_local_binary_path(
     if (
         bin_tag is not None
         and bin_tag != prof
-        and not (bin_tag == "v26_varlen" and prof in ("v26_space_conv", "v26_space_conv_r5", "v26_space_conv_r6"))
+        and not (bin_tag == "v26_varlen" and prof in ("v26_space_conv", "v26_space_conv_r5", "v26_space_conv_r6", "v26_space_conv_r6_v18"))
     ):
         raise ValueError(
             f"Refusing mismatched binary {binary!r} (detected profile={bin_tag!r}) "
@@ -9777,7 +9799,7 @@ class OnlineRLLineage:
         )
         prof_l = str(self.config.engine_profile or "").strip().lower()
         is_r6 = (
-            prof_l == "v26_space_conv_r6"
+            prof_l in ("v26_space_conv_r6", "v26_space_conv_r6_v18")
             or build_engine_actor_env(self.config.engine_profile).get("CIV5_FC_REWARD_V6_EVENT") == "1"
         )
         extra = dict(collected_tel.extra) if isinstance(collected_tel.extra, Mapping) else {}

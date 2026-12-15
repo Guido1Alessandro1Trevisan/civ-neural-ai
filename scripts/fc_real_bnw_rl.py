@@ -2241,8 +2241,10 @@ def parse_fct1_with_returns(
     if n_bytes < bm._HDR.size:
         return []
     magic, ver, dw, dc, fdtype, flags = bm._HDR.unpack_from(mv, 0)
-    if magic != bm.FCT1_MAGIC or ver != bm.FCT1_VERSION or dw != bm.D_WORLD_IN or dc != bm.D_CAND_IN:
+    supported_dw = getattr(bm, "SUPPORTED_D_WORLD_IN", (bm.D_WORLD_IN, 32))
+    if magic != bm.FCT1_MAGIC or ver != bm.FCT1_VERSION or int(dw) not in supported_dw or dc != bm.D_CAND_IN:
         return []
+    file_d_w = int(dw)
     is_varlen = (int(flags) & FCT1_FLAG_VARLEN_WORLD) != 0
     ptr_sz = 2 if is_varlen else 1
     is_fp16 = fdtype == bm.FCT1_DTYPE_FP16
@@ -2273,7 +2275,7 @@ def parse_fct1_with_returns(
                 return []  # Reject the whole episode on an incomplete or unknown frame.
             mask_u8 = np.frombuffer(mv, dtype=np.uint8, count=l_w, offset=pos + l_w)
             n_active = int(np.count_nonzero(mask_u8))
-            feat_bytes = n_active * bm.D_WORLD_IN * f_sz
+            feat_bytes = n_active * file_d_w * f_sz
             extra = mem_plan_bytes if has_mp != 0 else 0
             if pos + world_fixed_tail + feat_bytes + extra > n_bytes:
                 return []  # Reject the whole episode on an incomplete or unknown frame.
@@ -2289,10 +2291,10 @@ def parse_fct1_with_returns(
             pos += hex_qr_bytes
             rel_packed = np.frombuffer(mv, dtype=np.uint8, count=rel_packed_bytes, offset=pos).copy()
             pos += rel_packed_bytes
-            feat = np.zeros((l_w, bm.D_WORLD_IN), dtype=np.float16)
+            feat = np.zeros((l_w, file_d_w), dtype=np.float16)
             if n_active > 0:
-                av = np.frombuffer(mv, dtype=f_dt, count=n_active * bm.D_WORLD_IN, offset=pos)
-                feat[mask] = av.astype(np.float16, copy=False).reshape(n_active, bm.D_WORLD_IN)
+                av = np.frombuffer(mv, dtype=f_dt, count=n_active * file_d_w, offset=pos)
+                feat[mask] = av.astype(np.float16, copy=False).reshape(n_active, file_d_w)
                 pos += feat_bytes
             mem_prev = np.zeros((bm.D_MEM,), dtype=np.float16)
             plan_probs: Optional[np.ndarray] = None
@@ -2406,14 +2408,18 @@ def pack_rl_batch_npz(samples: List[Dict[str, Any]], out_path: Path, max_cands: 
     N = len(samples)
     K = max(2, min(max_cands, max((s["k"] for s in samples), default=2)))
     l_max = bm.L_WORLD
+    d_w_max = bm.D_WORLD_IN
     for s in samples:
         w_s = s["w"]
-        l_s = int(w_s.get("world_len", int(np.asarray(w_s["world_feat"]).shape[0])))
+        wf_s = np.asarray(w_s["world_feat"])
+        l_s = int(w_s.get("world_len", int(wf_s.shape[0])))
         if l_s > l_max:
             l_max = l_s
+        if wf_s.ndim >= 2 and int(wf_s.shape[1]) > d_w_max:
+            d_w_max = int(wf_s.shape[1])
     rel_packed_max_bytes = (l_max * l_max + 3) // 4
 
-    wf = np.zeros((N, l_max, bm.D_WORLD_IN), dtype=np.float16)
+    wf = np.zeros((N, l_max, d_w_max), dtype=np.float16)
     wt = np.zeros((N, l_max), dtype=np.uint8)
     wm = np.zeros((N, l_max), dtype=np.bool_)
     wqr = np.full((N, l_max, 2), -1, dtype=np.int16)
@@ -2452,8 +2458,9 @@ def pack_rl_batch_npz(samples: List[Dict[str, Any]], out_path: Path, max_cands: 
     for i, s in enumerate(samples):
         w = s["w"]
         l_i = int(w.get("world_len", int(np.asarray(w["world_feat"]).shape[0])))
+        d_i = int(np.asarray(w["world_feat"]).shape[1])
         world_len[i] = l_i
-        wf[i, :l_i] = w["world_feat"]
+        wf[i, :l_i, :d_i] = w["world_feat"]
         wt[i, :l_i] = w["world_type"]
         wm[i, :l_i] = w["world_mask"]
         wqr[i, :l_i] = w["world_hex_qr"]
@@ -5882,6 +5889,9 @@ def cmd_train(args: argparse.Namespace) -> int:
             "map_w",
         )
         snaps_pbrs = {k: data[k][fidx] for k in snap_keys if k in data}
+        pbrs_dw = int(getattr(getattr(pbrs_critic, "encoder", pbrs_critic), "d_world_in", 24))
+        if "world_feat" in snaps_pbrs and int(snaps_pbrs["world_feat"].shape[-1]) > pbrs_dw:
+            snaps_pbrs["world_feat"] = snaps_pbrs["world_feat"][..., :pbrs_dw]
         wl_p, cl20_p, cl50_p = _vc._predict_all(
             pbrs_critic, snaps_pbrs, device=dev, batch_size=512, use_bf16=use_bf16, return_cap50=True
         )
