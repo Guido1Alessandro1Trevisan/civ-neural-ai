@@ -509,7 +509,7 @@ VALID_CIV5_FC_PLAN_BIAS_MODES: Tuple[str, ...] = (
     "reposition_units",
     "buy_and_reposition",
 )
-VALID_CIV5_FC_ENSEMBLE_MODES: Tuple[str, ...] = ("prob", "logit")
+VALID_CIV5_FC_ENSEMBLE_MODES: Tuple[str, ...] = ("prob", "logit", "war_switch", "war_switch_tact")
 _ALLOWED_DISABLED_WAR_PORTFOLIO_VALUES: FrozenSet[str] = frozenset({"", "off", "0", "false"})
 
 

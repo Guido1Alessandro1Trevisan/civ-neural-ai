@@ -4617,16 +4617,56 @@ public:
             cache.mem_committed_turn = ctx.turn;
         }
 
-        // Optional FoW-safe multi-policy probability/logit ensemble (inert when CIV5_FC_ENSEMBLE_WEIGHTS is unset).
+        // Optional FoW-safe multi-policy probability/logit/war_switch ensemble (inert when CIV5_FC_ENSEMBLE_WEIGHTS is unset).
         const bool useEnsemble = !self->m_ensModels.empty() && !(ctx.seat != 0 && self->m_oppModel.IsLoaded());
-        if (useEnsemble) {
+        if (useEnsemble && (self->m_ensMode == ENS_WAR_SWITCH || self->m_ensMode == ENS_WAR_SWITCH_TACT)) {
+            // Strictly human-FoW-invariant dynamic war/peace specialist routing (BM1):
+            //   - Reads ONLY public EF_AT_WAR_COUNT (numMajorWars > 0; zero hidden state).
+            //   - Always keeps specialist[0] recurrent [MEM] synchronized across turn boundaries.
+            const PureCivFormerInference& eModel = *self->m_ensModels[0];
+            WorldEncodeCache& eCache = self->m_ensCaches[0][seatIdx];
+            if (!eCache.has_encoded || eCache.last_epoch_id != cache.last_epoch_id) {
+                const bool isNewTurn = (cache.snapshot.turn != eCache.last_turn);
+                eModel.EncodeWorld(cache.snapshot, eCache, isNewTurn);
+            }
+            if (eCache.mem_commit_pending && ctx.turn > 0) {
+                const int dm = static_cast<int>(eModel.Header().d_mem);
+                const int nCopy = (dm > 0 && dm <= MAX_D_MEM) ? dm : MAX_D_MEM;
+                std::memcpy(eCache.mem, eCache.mem_pending, static_cast<size_t>(nCopy) * sizeof(float));
+                eCache.mem_commit_pending = false;
+                eCache.mem_committed_turn = ctx.turn;
+            }
+            const bool atMajorWar = (cache.snapshot.feat[SLOT_EMP][CivFC::EF_AT_WAR_COUNT] > 0.0f);
+            const bool routeToSpecialist =
+                atMajorWar && (self->m_ensMode == ENS_WAR_SWITCH || IsWarTactSubsystem(ctx.sub));
+            if (routeToSpecialist) {
+                if (num_cands <= MAX_CANDS) {
+                    const ActionInputs& act = self->m_lastActionInputs[seatIdx];
+                    if (!eModel.ScoreActions(eCache, act, out_logits)) {
+                        return false;
+                    }
+                } else {
+                    int offset = 0;
+                    while (offset < num_cands) {
+                        const int chunk = (num_cands - offset > MAX_CANDS) ? MAX_CANDS : (num_cands - offset);
+                        ActionInputs act;
+                        BuildActionInputsForCache(eCache, ctx, cands + offset, chunk, act);
+                        if (!eModel.ScoreActions(eCache, act, out_logits + offset)) {
+                            return false;
+                        }
+                        offset += chunk;
+                    }
+                }
+                ++eCache.total_action_scores;
+            }
+        } else if (useEnsemble) {
             const size_t nExtra = self->m_ensModels.size();
             const float invK = 1.0f / static_cast<float>(1 + nExtra);
             std::vector<float> accum(static_cast<size_t>(num_cands), 0.0f);
             std::vector<float> tmpLogits(static_cast<size_t>(num_cands), 0.0f);
 
             auto accumulateMember = [&](const float* logits) {
-                if (self->m_ensLogitMode) {
+                if (self->m_ensMode == ENS_LOGIT) {
                     double meanV = 0.0;
                     for (int i = 0; i < num_cands; ++i) meanV += static_cast<double>(logits[i]);
                     meanV /= static_cast<double>(num_cands);
@@ -4687,7 +4727,7 @@ public:
                 accumulateMember(&tmpLogits[0]);
             }
 
-            if (self->m_ensLogitMode) {
+            if (self->m_ensMode == ENS_LOGIT) {
                 for (int i = 0; i < num_cands; ++i) {
                     out_logits[i] = accum[static_cast<size_t>(i)];
                 }
@@ -4940,10 +4980,40 @@ private:
               cands_ptr(NULL) {}
     };
 
+    enum EnsembleMode {
+        ENS_PROB = 0,
+        ENS_LOGIT = 1,
+        ENS_WAR_SWITCH = 2,
+        ENS_WAR_SWITCH_TACT = 3
+    };
+
+    static bool IsWarTactSubsystem(CivFC::Subsystem sub) {
+        switch (sub) {
+        case CivFC::SUB_UNIT_ORDER:
+        case CivFC::SUB_CITY_COMBAT:
+        case CivFC::SUB_CITY_PRODUCTION:
+        case CivFC::SUB_CITY_PURCHASE:
+        case CivFC::SUB_MILITARY_OP:
+        case CivFC::SUB_CITY_CONQUEST:
+        case CivFC::SUB_DIPLOMACY_PROACTIVE:
+            return true;
+        default:
+            return false;
+        }
+    }
+
     bool LoadEnsemblePathsLocked(const std::string& colonPaths,
                                  const std::string& modeStr,
                                  bool forceReload) {
-        m_ensLogitMode = (modeStr == "logit" || modeStr == "LOGIT");
+        if (modeStr == "logit" || modeStr == "LOGIT") {
+            m_ensMode = ENS_LOGIT;
+        } else if (modeStr == "war_switch" || modeStr == "WAR_SWITCH") {
+            m_ensMode = ENS_WAR_SWITCH;
+        } else if (modeStr == "war_switch_tact" || modeStr == "WAR_SWITCH_TACT") {
+            m_ensMode = ENS_WAR_SWITCH_TACT;
+        } else {
+            m_ensMode = ENS_PROB;
+        }
         if (!forceReload && colonPaths == m_loadedEnsWeightsSpec) {
             return true;
         }
@@ -4989,7 +5059,7 @@ private:
         return true;
     }
 
-    FullControlNetRuntime() : m_recordSeat0Only(false), m_ensLogitMode(false) {}
+    FullControlNetRuntime() : m_recordSeat0Only(false), m_ensMode(ENS_PROB) {}
     FullControlNetRuntime(const FullControlNetRuntime&);
     FullControlNetRuntime& operator=(const FullControlNetRuntime&);
 
@@ -5000,7 +5070,7 @@ private:
     std::string            m_loadedOppWeightsPath;
     std::string            m_loadedEnsWeightsSpec;
     bool                   m_recordSeat0Only;
-    bool                   m_ensLogitMode;
+    EnsembleMode           m_ensMode;
     std::vector<std::unique_ptr<PureCivFormerInference> > m_ensModels;
     std::vector<std::unique_ptr<WorldEncodeCache[]> >     m_ensCaches;
     WorldEncodeCache       m_caches[CivFC::MAX_SEATS];
