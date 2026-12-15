@@ -172,6 +172,8 @@ L_WORLD: int = 64
 L_WORLD_MAX: int = 192
 WORLD_BUCKETS: Tuple[int, ...] = (64, 96, 128, 192)
 D_WORLD_IN: int = 24
+D_WORLD_IN_V18: int = 32
+SUPPORTED_D_WORLD_IN: Tuple[int, ...] = (D_WORLD_IN, D_WORLD_IN_V18)
 NUM_WORLD_TYPES: int = 16  # 0..10 canonical slots + 5 reserved aligned slots
 
 D_MODEL: int = 128
@@ -356,13 +358,18 @@ def collate_dynamic_world_bucket(
     has_rel = all(_get_rec_field(r, "world_rel") is not None for r in records)
     has_ent_aux = all(_get_rec_field(r, "target_ent_aux") is not None for r in records)
 
+    inferred_dw: Optional[int] = None
     for r in records:
         wf_raw = _get_rec_field(r, "world_feat")
         if wf_raw is None:
             raise ValueError("Record missing required 'world_feat'")
         wf = torch.as_tensor(wf_raw, dtype=torch.float32)
-        if wf.ndim != 2 or wf.shape[1] != D_WORLD_IN:
-            raise ValueError(f"Expected world_feat [L, {D_WORLD_IN}], got {tuple(wf.shape)}")
+        if wf.ndim != 2 or int(wf.shape[1]) not in SUPPORTED_D_WORLD_IN:
+            raise ValueError(f"Expected world_feat [L, {SUPPORTED_D_WORLD_IN}], got {tuple(wf.shape)}")
+        if inferred_dw is None:
+            inferred_dw = int(wf.shape[1])
+        elif int(wf.shape[1]) != inferred_dw:
+            raise ValueError(f"Inconsistent world_feat dim in batch: {int(wf.shape[1])} != {inferred_dw}")
         Li = int(wf.shape[0])
 
         wm_raw = _get_rec_field(r, "world_mask")
@@ -406,7 +413,8 @@ def collate_dynamic_world_bucket(
     if max(req_lens) > max_bucket:
         L_bucket = max_bucket
 
-    world_feat = torch.zeros((B, L_bucket, D_WORLD_IN), dtype=torch.float32)
+    d_w_batch = int(inferred_dw if inferred_dw is not None else D_WORLD_IN)
+    world_feat = torch.zeros((B, L_bucket, d_w_batch), dtype=torch.float32)
     world_mask = torch.zeros((B, L_bucket), dtype=torch.bool)
     world_type = torch.zeros((B, L_bucket), dtype=torch.long)
     world_hex_qr = torch.full((B, L_bucket, 2), -1, dtype=torch.long)
@@ -2604,6 +2612,77 @@ def load_cvfc_binary(
     if device is not None:
         model = model.to(device=device)
     return model
+
+
+def upgrade_cvfc_d_world_in(
+    model: _CivFormerBase,
+    new_d_world_in: int = D_WORLD_IN_V18,
+) -> _CivFormerBase:
+    """Zero-regression v17 -> v18 observation width upgrade (`d_world_in: 24 -> 32`).
+
+    Creates an identical `PureCivFormer` / `DeepSetsPoolNet` with `d_world_in = new_d_world_in`,
+    copies every existing weight bit-for-bit, copies `world_in_fc1.weight[:, :old_dw]`, and
+    zero-initializes `world_in_fc1.weight[:, old_dw:new_dw] = 0.0` (plus training-only
+    `training_heads.mask_recon_fc2` extra rows).
+
+    Guarantees exact 0.0 logit shift at step 0 for ANY finite values in the new observation
+    columns `[old_dw..new_dw-1]`, while leaving those columns immediately trainable via
+    RL / ExIt / ES gradients on step 1.
+    """
+    old_dw = int(model.d_world_in)
+    target_dw = int(new_d_world_in)
+    if target_dw < old_dw:
+        raise ValueError(f"Cannot shrink d_world_in from {old_dw} to {target_dw}")
+    if target_dw not in SUPPORTED_D_WORLD_IN:
+        raise ValueError(f"Unsupported new_d_world_in={target_dw}; expected one of {SUPPORTED_D_WORLD_IN}")
+
+    kwargs = dict(
+        d_model=int(model.d_model),
+        n_heads=int(model.n_heads),
+        world_layers=int(model.world_layers),
+        action_layers=int(model.action_layers),
+        d_ffn_world=int(model.d_ffn_world),
+        d_ffn_action=int(model.d_ffn_action),
+        l_world=int(model.l_world),
+        d_world_in=target_dw,
+        d_mem=int(model.d_mem),
+        n_plans=int(model.n_plans),
+        n_subsystems=int(model.n_subsystems),
+        n_verbs=int(model.n_verbs),
+    )
+    if int(model.arch_type) == ARCH_PURE_CIVFORMER:
+        upgraded: _CivFormerBase = PureCivFormer(**kwargs)
+    elif int(model.arch_type) == ARCH_DEEPSETS_POOL:
+        upgraded = DeepSetsPoolNet(**kwargs)
+    else:
+        raise ValueError(f"Unknown arch_type: {model.arch_type}")
+
+    src_sd = model.state_dict()
+    dst_sd = upgraded.state_dict()
+    with torch.no_grad():
+        for k, v in dst_sd.items():
+            if k not in src_sd:
+                continue
+            sv = src_sd[k]
+            if sv.shape == v.shape:
+                v.copy_(sv)
+            elif k == "world_in_fc1.weight":
+                v.zero_()
+                v[:, :old_dw].copy_(sv)
+            elif k == "training_heads.mask_recon_fc2.weight":
+                v.zero_()
+                v[:old_dw, :].copy_(sv)
+            elif k == "training_heads.mask_recon_fc2.bias":
+                v.zero_()
+                v[:old_dw].copy_(sv)
+            else:
+                raise ValueError(f"Unexpected shape mismatch during d_world_in upgrade for '{k}': {sv.shape} vs {v.shape}")
+        upgraded.load_state_dict(dst_sd)
+
+    ref_param = next(model.parameters())
+    upgraded = upgraded.to(device=ref_param.device, dtype=ref_param.dtype)
+    upgraded.train(model.training)
+    return upgraded
 
 
 # ============================================================================

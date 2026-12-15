@@ -1,0 +1,634 @@
+diff -ru --ex cpp/path2_staged/wave17-tactsearch/CivFullControlDiplo.h cpp/path2_staged/wave18-multi-victory/CivFullControlDiplo.h
+--- cpp/path2_staged/wave17-tactsearch/CivFullControlDiplo.h	2026-12-14 19:59:50
++++ cpp/path2_staged/wave18-multi-victory/CivFullControlDiplo.h	2026-12-14 20:10:26
+@@ -95,8 +95,14 @@
+     return s_v26;
+ }
+ 
++inline int& V18CsGiftUncapCacheSlot() {
++    static int s_v18CsUncap = -1;
++    return s_v18CsUncap;
++}
++
+ inline void ResetEnvCachesForFork() {
+-    V26SpaceConvCacheSlot() = -1;
++    V26SpaceConvCacheSlot()   = -1;
++    V18CsGiftUncapCacheSlot() = -1;
+ }
+ 
+ inline bool IsV26SpaceConvEnabled() {
+@@ -111,6 +117,56 @@
+     return s_v26 != 0;
+ }
+ 
++inline bool IsV18CsGiftUncapEnabled() {
++    int& s_v18 = V18CsGiftUncapCacheSlot();
++    if (s_v18 < 0) {
++        const char* ev = std::getenv("CIV5_FC_V18_CS_GIFT_UNCAP");
++        s_v18 = (ev != NULL && ev[0] != '\0' &&
++                 std::strcmp(ev, "0") != 0 &&
++                 std::strcmp(ev, "false") != 0 &&
++                 std::strcmp(ev, "FALSE") != 0) ? 1 : 0;
++    }
++    return s_v18 != 0;
++}
++
++// Pure deterministic CS gold-gift eligibility helper (100% vanilla BNW legal, strictly FoW-clean).
++// When v18Uncap == false: preserves exact v17 gate (bReachesAlly || bReachesFriend || bKeepsAlly || iGapToAlly <= iGain*iGapMult).
++// When v18Uncap == true: removes the rival-lead gap lockout for Large gifts (and Medium when Large is unaffordable),
++// unlocking Diplomatic Victory buyouts against heavily rival-led City-States without small-gift spam.
++inline bool ShouldOfferCSGoldGift(bool v18Uncap,
++                                  int giftTierIdx,
++                                  int iGold,
++                                  int iCost,
++                                  int iGoldReserve,
++                                  int iLargeGiftCost,
++                                  int iGain,
++                                  int iInfluence,
++                                  int iFriendThresh,
++                                  int iTargetAlly,
++                                  int iGapToAlly,
++                                  int iGapMult,
++                                  bool bIsAlly,
++                                  bool bIsFriend,
++                                  bool bAllySlipping) {
++    if (iCost <= 0 || iGain <= 0) return false;
++    if (iGold < iCost + iGoldReserve) return false;
++    const bool bReachesAlly   = !bIsAlly && (iInfluence + iGain >= iTargetAlly);
++    const bool bReachesFriend = !bIsFriend && (iInfluence + iGain >= iFriendThresh);
++    const bool bKeepsAlly     = bAllySlipping;
++    const bool bNearAlly      = !bIsAlly && (iGapToAlly <= iGain * iGapMult);
++    if (bReachesAlly || bReachesFriend || bKeepsAlly || bNearAlly) {
++        return true;
++    }
++    if (!v18Uncap || bIsAlly) {
++        return false;
++    }
++    // Always offer Large gift (tier 2) when affordable, or Medium (tier 1) if Large isn't affordable,
++    // so multi-turn / multi-gift buyouts against runaway rival CS allies are never hard-masked!
++    if (giftTierIdx == 2) return true;
++    if (giftTierIdx == 1 && (iLargeGiftCost <= 0 || iGold < iLargeGiftCost + iGoldReserve)) return true;
++    return false;
++}
++
+ inline ResourceTypes GetAluminumResourceType() {
+     static int s_alumResIdx = -2;
+     if (s_alumResIdx == -2) {
+@@ -2306,8 +2362,12 @@
+             continue;
+         }
+ 
+-        // Multi-gift buyout loop (up to 3 gifts/turn when UN WL threat is active, 1 otherwise) (#13)!
+-        for (int csPass = 0; csPass < 3; ++csPass) {
++        // Multi-gift buyout loop: v17 = up to 3 gifts/turn when UN WL threat is active, 1 otherwise;
++        // v18 (CIV5_FC_V18_CS_GIFT_UNCAP=1) = up to 6 gifts/turn during active UN (offensive or defensive WL)
++        // so Diplomatic Victory CS flipping is never capped when treasury can afford it!
++        const bool bV18CsUncap = diplo_detail::IsV18CsGiftUncapEnabled();
++        const int iMaxCsPasses = (bV18CsUncap && bDiploVicOn && bIsUN) ? 6 : 3;
++        for (int csPass = 0; csPass < iMaxCsPasses; ++csPass) {
+         const int iGold = pTreasury->GetGold();
+         const int iInfluence    = pMinorAI->GetEffectiveFriendshipWithMajor(eMyPlayer);
+         const int iFriendThresh = pMinorAI->GetFriendsThreshold(eMyPlayer);
+@@ -2325,7 +2385,8 @@
+         const bool bBlocksWLThreat = bDiploVicOn && bIsUN &&
+                                      ((bHasMetRivalAlly && fAllyRivalWc >= 0.65f) ||
+                                       (bIsAlly && fMaxAnyMetRivalWc >= 0.65f));
+-        if (csPass > 0 && (!bBlocksWLThreat || bIsAlly)) {
++        const bool bAllowMultiPass = bBlocksWLThreat || (bV18CsUncap && bDiploVicOn && bIsUN);
++        if (csPass > 0 && (!bAllowMultiPass || bIsAlly)) {
+             break;
+         }
+         const int iTargetAlly   = std::max(iAllyThresh, iRivalAllyInf + 1);
+@@ -2363,7 +2424,7 @@
+         const bool bCanTribute = (csPass == 0) && !bIsAlly && !bProtected && pMinorAI->CanMajorBullyGold(eMyPlayer);
+ 
+         // Determine whether gold gifting is meaningful (strictly human-visible influence vs ally threshold)
+-        const bool bAllySlipping = bIsAlly && (iInfluence < iAllyThresh + (bBlocksWLThreat ? 40 : 25));
++        const bool bAllySlipping = bIsAlly && (iInfluence < iAllyThresh + ((bBlocksWLThreat || (bV18CsUncap && bIsUN)) ? 40 : 25));
+         const bool bAllowGift =
+             !pMinorAI->IsNoAlly() &&
+             (!bIsAlly || bAllySlipping);
+@@ -2438,26 +2499,23 @@
+         // or when flipping/defending a CS blocks a rival Diplomatic Victory during active UN!)
+         if (bAllowGift) {
+             // Keep solvency floor when net GPT is negative so we never bankrupt science!
+-            const int iGoldReserve = (bBlocksWLThreat && iMyNetGPT >= 0) ? 0 : FC_DIPLO_CS_GOLD_RESERVE;
++            const int iGoldReserve = ((bBlocksWLThreat || (bV18CsUncap && bDiploVicOn && bIsUN)) && iMyNetGPT >= 0)
++                                         ? 0
++                                         : FC_DIPLO_CS_GOLD_RESERVE;
+             const int iGapMult     = bBlocksWLThreat ? 3 : 2;
+             for (int g = 0; g < 3; ++g) {
+                 const int iCost = kGifts[g].gold_cost;
+                 const int iGain = kGifts[g].inf_gain;
+-                if (iCost <= 0 || iGain <= 0) {
++                if (!diplo_detail::ShouldOfferCSGoldGift(
++                        bV18CsUncap, g, iGold, iCost, iGoldReserve, iLargeGift, iGain,
++                        iInfluence, iFriendThresh, iTargetAlly, iGapToAlly, iGapMult,
++                        bIsAlly, bIsFriend, bAllySlipping)) {
+                     continue;
+                 }
+-                if (iGold < iCost + iGoldReserve) {
+-                    continue;
+-                }
+                 const bool bReachesAlly   = !bIsAlly && (iInfluence + iGain >= iTargetAlly);
+                 const bool bReachesFriend = !bIsFriend && (iInfluence + iGain >= iFriendThresh);
+                 const bool bKeepsAlly     = bAllySlipping;
+-                const bool bNearAlly      = !bIsAlly && (iGapToAlly <= iGain * iGapMult);
+ 
+-                if (!bReachesAlly && !bReachesFriend && !bKeepsAlly && !bNearAlly) {
+-                    continue;
+-                }
+-
+                 // Only apply WL swing urgency to gifts that actually flip or protect Ally status (never partial drain loops!)
+                 const bool bImmediateWLSwing = bBlocksWLThreat && (bReachesAlly || bKeepsAlly);
+                 const float fWlSwingBonus = bImmediateWLSwing ? (0.90f + 0.60f * fWlUrgency) : 0.0f;
+@@ -2575,7 +2633,7 @@
+             } else {
+                 break;
+             }
+-            if (!bBlocksWLThreat) break;
++            if (!bAllowMultiPass) break;
+         }
+         } // end multi-gift csPass loop
+     }
+diff -ru --ex cpp/path2_staged/wave17-tactsearch/CivFullControlNet.h cpp/path2_staged/wave18-multi-victory/CivFullControlNet.h
+--- cpp/path2_staged/wave17-tactsearch/CivFullControlNet.h	2026-12-14 19:59:50
++++ cpp/path2_staged/wave18-multi-victory/CivFullControlNet.h	2026-12-14 20:10:26
+@@ -70,8 +70,15 @@
+ static const int L_WORLD_MAX              = 192; // v26_varlen max dynamic entity bucket
+ static const int L_WORLD_MAX_PLUS_ACT     = 193; // 192 max world tokens + 1 live [ACT] token
+ static const int WORLD_BUCKET_COUNT       = 4;   // {64, 96, 128, 192}
+-static const int D_W                      = 24;  // raw world token feature dim
++static const int D_W                      = 24;  // legacy v17 world token feature dim
++static const int D_W_LEGACY               = 24;
++static const int D_W_V18                  = 32;  // v18 multi-victory world token feature dim (+8 Culture/Tourism cols)
++static const int D_W_MAX                  = 32;
+ 
++inline bool IsValidWorldFeatDim(int dw) {
++    return (dw == D_W_LEGACY || dw == D_W_V18);
++}
++
+ inline int SelectWorldBucket(int nTokens) {
+     if (nTokens <= 64)  return 64;
+     if (nTokens <= 96)  return 96;
+@@ -438,12 +445,12 @@
+ }
+ 
+ // ============================================================================
+-// WorldTokenSnapshot64 (Dynamic L in {64, 96, 128, 192}, D_W = 24, Strict FoW)
++// WorldTokenSnapshot64 (Dynamic L in {64, 96, 128, 192}, D_W in {24, 32}, Strict FoW)
+ // Legacy L=64 default (CIV5_FC_VARLEN_WORLD=0) stays 100% bit-exact with v25_3.
+ // ============================================================================
+ 
+ struct WorldTokenSnapshot64 {
+-    float    feat[L_WORLD_MAX][D_W];
++    float    feat[L_WORLD_MAX][D_W_MAX];
+     uint8_t  type_id[L_WORLD_MAX];
+     uint8_t  mask[L_WORLD_MAX];
+     int16_t  hex_qr[L_WORLD_MAX][2];
+@@ -623,8 +630,9 @@
+     int   plan_interval;  // >= 1 (default 10)
+     float plan_ema;       // <= 0.0f = interval mode (default), (0, 1] = continuous EMA/gate mode
+     int   rival_obs;      // -1 = uninitialized, 0 = OFF (default), 1 = ON
+-    int   varlen_world;   // -1 = uninitialized, 0 = OFF (legacy L=64), 1 = ON (dynamic 64/96/128/192)
+-    int   v26_space_conv; // -1 = uninitialized, 0 = OFF (default), 1 = ON
++    int   varlen_world;     // -1 = uninitialized, 0 = OFF (legacy L=64), 1 = ON (dynamic 64/96/128/192)
++    int   v26_space_conv;   // -1 = uninitialized, 0 = OFF (default), 1 = ON
++    int   v18_culture_obs;  // -1 = uninitialized, 0 = OFF (default = 100% bit-exact v17), 1 = ON (+8 Culture cols [24..31])
+ 
+     CachedFlags()
+         : plan_persist(-1),
+@@ -632,7 +640,8 @@
+           plan_ema(0.0f),
+           rival_obs(-1),
+           varlen_world(-1),
+-          v26_space_conv(-1) {}
++          v26_space_conv(-1),
++          v18_culture_obs(-1) {}
+ };
+ 
+ inline CachedFlags& FlagsSingleton() {
+@@ -666,6 +675,9 @@
+     if (f.v26_space_conv < 0) {
+         f.v26_space_conv = ParseBoolEnvDefaultFalse("CIV5_FC_V26_SPACE_CONV") ? 1 : 0;
+     }
++    if (f.v18_culture_obs < 0) {
++        f.v18_culture_obs = ParseBoolEnvDefaultFalse("CIV5_FC_V18_CULTURE_OBS") ? 1 : 0;
++    }
+ }
+ 
+ inline bool IsPlanPersistEnabled() {
+@@ -698,18 +710,28 @@
+     return FlagsSingleton().v26_space_conv != 0;
+ }
+ 
++inline bool IsV18CultureObsEnabled() {
++    EnsureLoaded();
++    return FlagsSingleton().v18_culture_obs != 0;
++}
++
+ inline void SetVarlenWorldForTest(int mode) {
+     FlagsSingleton().varlen_world = (mode < 0) ? -1 : ((mode != 0) ? 1 : 0);
+ }
+ 
++inline void SetV18CultureObsForTest(int mode) {
++    FlagsSingleton().v18_culture_obs = (mode < 0) ? -1 : ((mode != 0) ? 1 : 0);
++}
++
+ inline void ResetForFork() {
+     CachedFlags& f = FlagsSingleton();
+-    f.plan_persist   = -1;
+-    f.plan_interval  = 10;
+-    f.plan_ema       = 0.0f;
+-    f.rival_obs      = -1;
+-    f.varlen_world   = -1;
+-    f.v26_space_conv = -1;
++    f.plan_persist    = -1;
++    f.plan_interval   = 10;
++    f.plan_ema        = 0.0f;
++    f.rival_obs       = -1;
++    f.varlen_world    = -1;
++    f.v26_space_conv  = -1;
++    f.v18_culture_obs = -1;
+ }
+ 
+ // Pure deterministic encoder for the 4 zero-padded Capital dims SLOT_OWN_CITY_START[20..23]
+@@ -730,6 +752,75 @@
+     out4[3] = detail::ClampF(maxRivalInfFrac, 0.0f, 1.0f);
+ }
+ 
++// V18 Multi-Victory Pure Deterministic Culture Encoders (dims [24..31], strictly human-FoW met civs only).
++// Zero-initialized in world_in_fc1.weight[:, 24:32] when upgrading v17 -> v18 checkpoints -> exact 0.0 step-0 diff!
++inline void ComputeV18EmpireCultureFeatures(int ownTourism,
++                                            int ownCivsInfluential,
++                                            int aliveMetOtherMajors,
++                                            float maxOurInfRatioOnMet,
++                                            float minOurInfRatioOnMet,
++                                            int ownFilledGW,
++                                            int ownEmptyGWSlots,
++                                            int ownGuildCount,
++                                            int maxRivalInfLevelOnUs,
++                                            float out8[8]) {
++    const int denomMajors = (aliveMetOtherMajors > 0) ? aliveMetOtherMajors : 1;
++    out8[0] = detail::Log1pNorm(static_cast<float>(ownTourism > 0 ? ownTourism : 0), 6.0f);
++    out8[1] = detail::ClampF(static_cast<float>(ownCivsInfluential > 0 ? ownCivsInfluential : 0) /
++                                 static_cast<float>(denomMajors),
++                             0.0f, 1.0f);
++    out8[2] = detail::ClampF(maxOurInfRatioOnMet, 0.0f, 2.0f);
++    out8[3] = detail::ClampF(minOurInfRatioOnMet, 0.0f, 2.0f);
++    out8[4] = detail::Log1pNorm(static_cast<float>(ownFilledGW > 0 ? ownFilledGW : 0), 3.5f);
++    out8[5] = detail::Log1pNorm(static_cast<float>(ownEmptyGWSlots > 0 ? ownEmptyGWSlots : 0), 3.5f);
++    out8[6] = detail::ClampF(static_cast<float>(ownGuildCount > 0 ? ownGuildCount : 0) / 3.0f, 0.0f, 1.5f);
++    out8[7] = detail::ClampF(static_cast<float>(maxRivalInfLevelOnUs > 0 ? maxRivalInfLevelOnUs : 0) / 4.0f, 0.0f, 1.25f);
++}
++
++inline void ComputeV18RivalCultureFeatures(int ourTourismAccumOnRival,
++                                           int rivalLifetimeCulture,
++                                           int ourInfLevelOnRival,
++                                           int ourBaseTourism,
++                                           int ourEffTourismPerTurnOnRival,
++                                           bool hasTradeRouteWithRival,
++                                           bool hasSharedReligionWithRival,
++                                           bool hasDiplomatInRivalCap,
++                                           int rivalInfLevelOnUs,
++                                           int rivalTourism,
++                                           float out8[8]) {
++    const float accum = static_cast<float>(ourTourismAccumOnRival > 0 ? ourTourismAccumOnRival : 0);
++    const float cult  = static_cast<float>(rivalLifetimeCulture > 1 ? rivalLifetimeCulture : 1);
++    const float infRatio = accum / cult;
++    const float modNet = (ourBaseTourism > 0)
++                             ? (static_cast<float>(ourEffTourismPerTurnOnRival) /
++                                    static_cast<float>(ourBaseTourism) -
++                                1.0f)
++                             : 0.0f;
++    out8[0] = detail::ClampF(infRatio, 0.0f, 2.0f);
++    out8[1] = detail::ClampF(static_cast<float>(ourInfLevelOnRival > 0 ? ourInfLevelOnRival : 0) / 4.0f, 0.0f, 1.25f);
++    out8[2] = detail::ClampF(modNet, -1.0f, 2.5f);
++    out8[3] = hasTradeRouteWithRival ? 1.0f : 0.0f;
++    out8[4] = hasSharedReligionWithRival ? 1.0f : 0.0f;
++    out8[5] = hasDiplomatInRivalCap ? 1.0f : 0.0f;
++    out8[6] = detail::ClampF(static_cast<float>(rivalInfLevelOnUs > 0 ? rivalInfLevelOnUs : 0) / 4.0f, 0.0f, 1.25f);
++    out8[7] = detail::Log1pNorm(static_cast<float>(rivalTourism > 0 ? rivalTourism : 0), 6.0f);
++}
++
++inline void ComputeV18OwnCityCultureFeatures(int cityFilledGW,
++                                             int cityEmptyGWSlots,
++                                             bool cityHasGuild,
++                                             bool cityHasTourismMultBldg,
++                                             float out8[8]) {
++    out8[0] = detail::Log1pNorm(static_cast<float>(cityFilledGW > 0 ? cityFilledGW : 0), 2.5f);
++    out8[1] = detail::Log1pNorm(static_cast<float>(cityEmptyGWSlots > 0 ? cityEmptyGWSlots : 0), 2.5f);
++    out8[2] = cityHasGuild ? 1.0f : 0.0f;
++    out8[3] = cityHasTourismMultBldg ? 1.0f : 0.0f;
++    out8[4] = 0.0f;
++    out8[5] = 0.0f;
++    out8[6] = 0.0f;
++    out8[7] = 0.0f;
++}
++
+ } // namespace v24_config
+ 
+ struct WorldEncodeCache {
+@@ -1048,7 +1139,7 @@
+         if (d_ffn_world == 0u || d_ffn_world > static_cast<uint32_t>(MAX_D_FFN)) return false;
+         if (d_ffn_action == 0u || d_ffn_action > static_cast<uint32_t>(MAX_D_FFN)) return false;
+         if (!IsValidWorldBucket(static_cast<int>(l_world))) return false;
+-        if (d_world_in != static_cast<uint32_t>(D_W)) return false;
++        if (!IsValidWorldFeatDim(static_cast<int>(d_world_in))) return false;
+         if (d_mem == 0u || d_mem > static_cast<uint32_t>(MAX_D_MEM)) return false;
+         if (n_plans != static_cast<uint32_t>(NUM_PLAN_CATS)) return false;
+         if (n_subsystems != static_cast<uint32_t>(NUM_SUBSYSTEMS)) return false;
+@@ -2175,19 +2266,20 @@
+         }
+ 
+         // 1. Build initial world input tokens (_build_world_input_tokens) via batched SgemmRowMajor
++        const int dw = static_cast<int>(m_hdr.d_world_in); // 24 (v17) or 32 (v18)
+         float tmp_h[MAX_D_MODEL];
+         float h_emp_raw[MAX_D_MODEL];
+         int activeIdx[L_WORLD_MAX];
+         int nActive = 0;
+         int featIdx[L_WORLD_MAX];
+         int nFeat = 0;
+-        float feat_packed[L_WORLD_MAX][D_W];
++        float feat_packed[L_WORLD_MAX][D_W_MAX];
+         for (int i = 0; i < L; ++i) {
+             if (snap.mask[i] != 0u) {
+                 activeIdx[nActive++] = i;
+             }
+             if (i == SLOT_EMP || (i >= SLOT_OWN_CITY_START && snap.mask[i] != 0u)) {
+-                std::memcpy(feat_packed[nFeat], snap.feat[i], static_cast<size_t>(D_W) * sizeof(float));
++                std::memcpy(feat_packed[nFeat], snap.feat[i], static_cast<size_t>(dw) * sizeof(float));
+                 featIdx[nFeat++] = i;
+             } else {
+                 std::memset(sc.x_buf[i], 0, static_cast<size_t>(d) * sizeof(float));
+@@ -2195,7 +2287,7 @@
+         }
+         if (nFeat > 0) {
+             kernels::SgemmRowMajor(feat_packed[0], m_ptrs.world_in_fc1_w, m_ptrs.world_in_fc1_b,
+-                                   sc.xn_buf[0], nFeat, d, D_W, D_W, D_W, MAX_D_MODEL, false);
++                                   sc.xn_buf[0], nFeat, d, dw, D_W_MAX, dw, MAX_D_MODEL, false);
+             for (int a = 0; a < nFeat; ++a) {
+                 for (int j = 0; j < d; ++j) sc.xn_buf[a][j] = detail::SiLUF(sc.xn_buf[a][j]);
+             }
+@@ -3518,6 +3610,7 @@
+             m_stageBuf.reserve(FCT1_STAGE_CAPACITY);
+         }
+         m_hdr = FCT1Header();
++        m_hdr.d_w = static_cast<uint32_t>(v24_config::IsV18CultureObsEnabled() ? D_W_V18 : D_W_LEGACY);
+         if (CivFC::detail::ParseIntEnv("CIV5_FC_FCT1_FP32", 0) == 1) {
+             m_hdr.feat_dtype = FCT1_DTYPE_FP32;
+         }
+@@ -3596,9 +3689,10 @@
+             return false;
+         }
+ 
++        const int recDw = IsValidWorldFeatDim(static_cast<int>(m_hdr.d_w)) ? static_cast<int>(m_hdr.d_w) : D_W_LEGACY;
+         for (int i = 0; i < L; ++i) {
+             if (snap.mask[i] != 0u) {
+-                if (!WriteFloatVecLocked(snap.feat[i], D_W)) return false;
++                if (!WriteFloatVecLocked(snap.feat[i], recDw)) return false;
+             }
+         }
+         if (meta.has_mem_plan != 0u) {
+@@ -3713,7 +3807,7 @@
+         if (std::fread(&out.header, sizeof(out.header), 1, fp) != 1 ||
+             out.header.magic != FCT1_MAGIC ||
+             out.header.version != FCT1_VERSION ||
+-            out.header.d_w != static_cast<uint32_t>(D_W) ||
++            !IsValidWorldFeatDim(static_cast<int>(out.header.d_w)) ||
+             out.header.d_cand != static_cast<uint32_t>(D_CAND)) {
+             std::fclose(fp);
+             return false;
+@@ -3765,9 +3859,10 @@
+                         snap.rel_id[i][j] = static_cast<uint8_t>((rel_packed[flat >> 2] >> ((flat & 3) * 2)) & 0x3u);
+                     }
+                 }
++                const int fileDw = static_cast<int>(out.header.d_w);
+                 for (int i = 0; i < L; ++i) {
+                     if (snap.mask[i] != 0u) {
+-                        if (!ReadFloatVec(fp, out.header.feat_dtype, snap.feat[i], D_W)) {
++                        if (!ReadFloatVec(fp, out.header.feat_dtype, snap.feat[i], fileDw)) {
+                             std::fclose(fp);
+                             return false;
+                         }
+@@ -5436,7 +5531,8 @@
+     }
+     std::sort(ownUnits.begin(), ownUnits.end(),
+               [](const engine_detail::ScoredUnitSlot& a, const engine_detail::ScoredUnitSlot& b) {
+-                  return a.priority > b.priority;
++                  if (a.priority != b.priority) return a.priority > b.priority;
++                  return a.unit->GetID() < b.unit->GetID();
+               });
+ 
+     // Visible Enemy & Barbarian Units (STRICT FoW)
+@@ -5490,7 +5586,9 @@
+     }
+     std::sort(enemyUnits.begin(), enemyUnits.end(),
+               [](const VisEnemyUnit& a, const VisEnemyUnit& b) {
+-                  return a.priority > b.priority;
++                  if (a.priority != b.priority) return a.priority > b.priority;
++                  if (a.unit->getOwner() != b.unit->getOwner()) return a.unit->getOwner() < b.unit->getOwner();
++                  return a.unit->GetID() < b.unit->GetID();
+               });
+ 
+     WorldEncodeCache& seatCache = FullControlNetRuntime::Instance().SeatCache(static_cast<int>(ePlayer));
+@@ -5615,7 +5713,8 @@
+                 }
+                 std::sort(sites.begin(), sites.end(),
+                           [](const engine_detail::ScoredSiteSlot& a, const engine_detail::ScoredSiteSlot& b) {
+-                              return a.score > b.score;
++                              if (a.score != b.score) return a.score > b.score;
++                              return a.plot->GetPlotIndex() < b.plot->GetPlotIndex();
+                           });
+                 const CvPlot* picked[COUNT_SETTLE];
+                 for (size_t i = 0; i < sites.size() && chosen < COUNT_SETTLE; ++i) {
+@@ -5891,6 +5990,137 @@
+         f[19] = (oppOrigCaps[pid] > 1)
+                     ? detail::ClampF(static_cast<float>(oppOrigCaps[pid] - 1) / static_cast<float>(std::max(1, totalOrigMajors)), 0.0f, 1.0f)
+                     : 0.0f;
++    }
++
++    // V18 Multi-Victory Strict-FoW Culture/Tourism Observations in zero-init dims [24..31]
++    // (100% OFF when CIV5_FC_V18_CULTURE_OBS=0; strictly self + met majors only matching in-game Culture Overview UI!).
++    if (v24_config::IsV18CultureObsEnabled()) {
++        int ownFilledGWTotal = 0;
++        int ownEmptyGWTotal  = 0;
++        int ownGuildTotal    = 0;
++        const int nBldgsCult = GC.getNumBuildingInfos();
++
++        // 1. Own Cities: Great Works / Artifacts, empty GW slots, Guilds, Hotel/Airport/NVC Tourism multipliers
++        for (int i = 0; i < layout.n_own_city; ++i) {
++            const CvCity* pCity = ownCities[static_cast<size_t>(i)];
++            const CvCityBuildings* pCB = (pCity != NULL) ? pCity->GetCityBuildings() : NULL;
++            int cityTotalSlots = 0;
++            int cityFilledGW   = (pCB != NULL) ? std::max(0, pCB->GetNumGreatWorks()) : 0;
++            bool cityHasGuild  = false;
++            bool cityHasTMult  = false;
++            if (pCB != NULL) {
++                for (int b = 0; b < nBldgsCult; ++b) {
++                    const BuildingTypes eB = static_cast<BuildingTypes>(b);
++                    if (pCB->GetNumBuilding(eB) <= 0) continue;
++                    const CvBuildingEntry* pkB = GC.getBuildingInfo(eB);
++                    if (pkB == NULL) continue;
++                    const int gwCap = std::max(0, pkB->GetGreatWorkCount());
++                    if (gwCap > 0) cityTotalSlots += gwCap;
++                    if (pkB->GetLandmarksTourismPercent() > 0 || pkB->GetGreatWorksTourismModifier() > 0) {
++                        cityHasTMult = true;
++                    }
++                    const SpecialistTypes eSp = static_cast<SpecialistTypes>(pkB->GetSpecialistType());
++                    if (eSp != NO_SPECIALIST && pkB->GetSpecialistCount() > 0) {
++                        const CvSpecialistInfo* pkSp = GC.getSpecialistInfo(eSp);
++                        if (pkSp != NULL && pkSp->getYieldChange(YIELD_CULTURE) > 0) {
++                            cityHasGuild = true;
++                            ++ownGuildTotal;
++                        }
++                    }
++                }
++            }
++            const int cityEmptySlots = std::max(0, cityTotalSlots - cityFilledGW);
++            ownFilledGWTotal += cityFilledGW;
++            ownEmptyGWTotal  += cityEmptySlots;
++            float cityCult8[8];
++            v24_config::ComputeV18OwnCityCultureFeatures(
++                cityFilledGW, cityEmptySlots, cityHasGuild, cityHasTMult, cityCult8);
++            const int slot = layout.slot_own_city + i;
++            std::memcpy(out.feat[slot] + D_W_LEGACY, cityCult8, 8u * sizeof(float));
++        }
++
++        // 2. Active Trade Route & Diplomat lookup tables (own-state only, 100% FoW-clean)
++        bool hasTrWithPlayer[MAX_MAJOR_CIVS];
++        bool hasDipInPlayer[MAX_MAJOR_CIVS];
++        std::memset(hasTrWithPlayer, 0, sizeof(hasTrWithPlayer));
++        std::memset(hasDipInPlayer, 0, sizeof(hasDipInPlayer));
++        if (GC.getGame().GetGameTrade() != NULL) {
++            const std::vector<uint> trIndices = GC.getGame().GetGameTrade()->GetTradeConnectionsForPlayer(ePlayer);
++            for (size_t ti = 0; ti < trIndices.size(); ++ti) {
++                const int trIdx = static_cast<int>(trIndices[ti]);
++                const PlayerTypes eFrom = GC.getGame().GetGameTrade()->GetFromPlayer(trIdx);
++                const PlayerTypes eTo   = GC.getGame().GetGameTrade()->GetToPlayer(trIdx);
++                const PlayerTypes ePeer = (eFrom == ePlayer) ? eTo : ((eTo == ePlayer) ? eFrom : NO_PLAYER);
++                if (ePeer >= 0 && static_cast<int>(ePeer) < MAX_MAJOR_CIVS && ePeer != ePlayer) {
++                    hasTrWithPlayer[static_cast<int>(ePeer)] = true;
++                }
++            }
++        }
++        CvPlayerEspionage* pOwnEsp = kPlayer.GetEspionage();
++        if (pOwnEsp != NULL) {
++            const uint nSpies = static_cast<uint>(pOwnEsp->m_aSpyList.size());
++            for (uint si = 0; si < nSpies; ++si) {
++                const CvEspionageSpy* pSpy = pOwnEsp->GetSpyByID(si);
++                if (pSpy == NULL || pSpy->GetSpyState() != SPY_STATE_SCHMOOZE) continue;
++                const CvCity* pDipCity = pOwnEsp->GetCityWithSpy(si);
++                if (pDipCity != NULL) {
++                    const int dOwn = static_cast<int>(pDipCity->getOwner());
++                    if (dOwn >= 0 && dOwn < MAX_MAJOR_CIVS && dOwn != static_cast<int>(ePlayer)) {
++                        hasDipInPlayer[dOwn] = true;
++                    }
++                }
++            }
++        }
++        const ReligionTypes myMajRel = (kPlayer.GetReligions() != NULL)
++                                           ? kPlayer.GetReligions()->GetReligionInMostCities()
++                                           : NO_RELIGION;
++        CvPlayerCulture* pOwnCult = kPlayer.GetCulture();
++        const int ownTourism = (pOwnCult != NULL) ? std::max(0, pOwnCult->GetTourism()) : 0;
++        const int ownCivsInf = (pOwnCult != NULL) ? std::max(0, pOwnCult->GetNumCivsInfluentialOn()) : 0;
++
++        // 3. Per-Met-Rival Cultural Influence ratio, modifiers, and threat (strictly met majors!)
++        float maxOurInfRatioOnMet = 0.0f;
++        float minOurInfRatioOnMet = (metOppPids.empty() ? 0.0f : 2.0f);
++        int maxRivalInfLevelOnUs  = 0;
++        for (int i = 0; i < layout.n_opp; ++i) {
++            const int pid = metOppPids[static_cast<size_t>(i)];
++            const PlayerTypes eOther = static_cast<PlayerTypes>(pid);
++            const CvPlayer& kOther   = GET_PLAYER(eOther);
++            const int ourAccum  = (pOwnCult != NULL) ? std::max(0, pOwnCult->GetInfluenceOn(eOther)) : 0;
++            const int theirCult = std::max(1, kOther.GetJONSCultureEverGenerated());
++            const int ourLvl    = (pOwnCult != NULL) ? std::max(0, static_cast<int>(pOwnCult->GetInfluenceLevel(eOther))) : 0;
++            const int ourEffPT  = (pOwnCult != NULL) ? std::max(0, pOwnCult->GetInfluencePerTurn(eOther)) : 0;
++            const ReligionTypes otherMajRel = (kOther.GetReligions() != NULL)
++                                                  ? kOther.GetReligions()->GetReligionInMostCities()
++                                                  : NO_RELIGION;
++            const bool sharedRel = (myMajRel != NO_RELIGION && myMajRel == otherMajRel);
++            const int rivalLvlOnUs = (kOther.GetCulture() != NULL)
++                                         ? std::max(0, static_cast<int>(kOther.GetCulture()->GetInfluenceLevel(ePlayer)))
++                                         : 0;
++            const int rivalTourism = (kOther.GetCulture() != NULL)
++                                         ? std::max(0, kOther.GetCulture()->GetTourism())
++                                         : 0;
++            float oppCult8[8];
++            v24_config::ComputeV18RivalCultureFeatures(
++                ourAccum, theirCult, ourLvl, ownTourism, ourEffPT,
++                hasTrWithPlayer[pid], sharedRel, hasDipInPlayer[pid],
++                rivalLvlOnUs, rivalTourism, oppCult8);
++            const int slot = layout.slot_opp + i;
++            std::memcpy(out.feat[slot] + D_W_LEGACY, oppCult8, 8u * sizeof(float));
++
++            if (oppCult8[0] > maxOurInfRatioOnMet) maxOurInfRatioOnMet = oppCult8[0];
++            if (oppCult8[0] < minOurInfRatioOnMet) minOurInfRatioOnMet = oppCult8[0];
++            if (rivalLvlOnUs > maxRivalInfLevelOnUs) maxRivalInfLevelOnUs = rivalLvlOnUs;
++        }
++
++        // 4. [EMP] Global Culture/Tourism progress summary in ef[24..31]
++        float empCult8[8];
++        v24_config::ComputeV18EmpireCultureFeatures(
++            ownTourism, ownCivsInf, static_cast<int>(metOppPids.size()),
++            maxOurInfRatioOnMet, minOurInfRatioOnMet,
++            ownFilledGWTotal, ownEmptyGWTotal, ownGuildTotal,
++            maxRivalInfLevelOnUs, empCult8);
++        std::memcpy(out.feat[SLOT_EMP] + D_W_LEGACY, empCult8, 8u * sizeof(float));
+     }
+ 
+     // Write Met City-States (STRICT FoW)
+diff -ru --ex cpp/path2_staged/wave17-tactsearch/CivFullControlUnits.h cpp/path2_staged/wave18-multi-victory/CivFullControlUnits.h
+--- cpp/path2_staged/wave17-tactsearch/CivFullControlUnits.h	2026-12-14 19:59:50
++++ cpp/path2_staged/wave18-multi-victory/CivFullControlUnits.h	2026-12-14 20:10:26
+@@ -308,10 +308,16 @@
+     return s_v26;
+ }
+ 
++inline int& V18CultureObsCacheSlot() {
++    static int s_v18Cult = -1;
++    return s_v18Cult;
++}
++
+ inline void ResetEnvCachesForFork() {
+     UnitFeatSchemaCacheSlot() = -1;
+     V25NavalEconCacheSlot()   = -1;
+     V26SpaceConvCacheSlot()   = -1;
++    V18CultureObsCacheSlot()  = -1;
+ }
+ 
+ inline bool IsV25NavalEconEnabled() {
+@@ -338,6 +344,18 @@
+     return s_v26 != 0;
+ }
+ 
++inline bool IsV18CultureObsEnabled() {
++    int& s_v18 = V18CultureObsCacheSlot();
++    if (s_v18 < 0) {
++        const char* ev = std::getenv("CIV5_FC_V18_CULTURE_OBS");
++        s_v18 = (ev != NULL && ev[0] != '\0' &&
++                 std::strcmp(ev, "0") != 0 &&
++                 std::strcmp(ev, "false") != 0 &&
++                 std::strcmp(ev, "FALSE") != 0) ? 1 : 0;
++    }
++    return s_v18 != 0;
++}
++
+ inline ResourceTypes GetAluminumResourceType() {
+     static int s_alumResIdx = -2;
+     if (s_alumResIdx == -2) {
+@@ -5359,7 +5377,11 @@
+                                           GET_TEAM(eTeam).isAtWar(kOther.getTeam());
+                     if (!canEnter) continue;
+                     const CvCity* pOCap = kOther.getCapitalCity();
+-                    if (pOCap == NULL || !UnitsDetail::IsPlotVisible(pOCap->plot(), eTeam)) continue;
++                    const bool capKnown = (pOCap != NULL && pOCap->plot() != NULL) &&
++                        (UnitsDetail::IsV18CultureObsEnabled()
++                             ? pOCap->plot()->isRevealed(eTeam)
++                             : UnitsDetail::IsPlotVisible(pOCap->plot(), eTeam));
++                    if (!capKnown) continue;
+                     const int d = plotDistance(curX, curY, pOCap->getX(), pOCap->getY());
+                     if (d < bestDist) {
+                         bestDist = d;

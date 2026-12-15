@@ -42,6 +42,7 @@ from civ_ai.civ5.models.pure_civformer import (
     N_SUBSYSTEMS,
     N_VERBS,
     NON_SPATIAL_REL_SENTINEL,
+    SUPPORTED_D_WORLD_IN,
     WORLD_SLOT_EMP,
     _CivFormerBase,
 )
@@ -309,10 +310,11 @@ def read_cpp_fct1_stream(
         raise ValueError(f"Invalid C++ FCT1 magic 0x{magic:08x} in {src_label}")
     if version != CPP_FCT1_VERSION:
         raise ValueError(f"Unsupported C++ FCT1 version {version} in {src_label}")
-    if d_w != D_WORLD_IN or d_cand != D_CAND_IN:
+    if int(d_w) not in SUPPORTED_D_WORLD_IN or d_cand != D_CAND_IN:
         raise ValueError(
-            f"C++ FCT1 dims (d_w={d_w}, d_cand={d_cand}) != expected ({D_WORLD_IN}, {D_CAND_IN}) in {src_label}"
+            f"C++ FCT1 dims (d_w={d_w}, d_cand={d_cand}) != expected ({SUPPORTED_D_WORLD_IN}, {D_CAND_IN}) in {src_label}"
         )
+    file_d_w = int(d_w)
     if feat_dtype not in (CPP_FCT1_DTYPE_FP32, CPP_FCT1_DTYPE_FP16):
         raise ValueError(f"Unsupported C++ FCT1 feat_dtype={feat_dtype} in {src_label}")
 
@@ -393,7 +395,7 @@ def read_cpp_fct1_stream(
                 n_active_mask = int(np.count_nonzero(mask_u8))
                 skip_bytes = (
                     world_fixed_tail
-                    + n_active_mask * D_WORLD_IN * f_elem_bytes
+                    + n_active_mask * file_d_w * f_elem_bytes
                     + (mem_plan_bytes if has_mem_plan != 0 else 0)
                 )
                 if pos + skip_bytes > n_bytes:
@@ -421,19 +423,19 @@ def read_cpp_fct1_stream(
 
             # Active-only features in ascending slot order (matches C++ `for i in 0..L-1: if mask[i]`)
             n_active_mask = int(np.count_nonzero(mask))
-            feat_bytes = n_active_mask * D_WORLD_IN * f_elem_bytes
+            feat_bytes = n_active_mask * file_d_w * f_elem_bytes
             extra_mp_bytes = mem_plan_bytes if has_mem_plan != 0 else 0
             if pos + feat_bytes + extra_mp_bytes > n_bytes:
                 if allow_truncated:
                     break
                 raise ValueError(f"Truncated WORLD payload at offset {pos}/{n_bytes} in {src_label}")
 
-            feat = np.zeros((l_w, D_WORLD_IN), dtype=np.float32)
+            feat = np.zeros((l_w, file_d_w), dtype=np.float32)
             if n_active_mask > 0:
                 active_vals = np.frombuffer(
-                    mv, dtype=f_dtype, count=n_active_mask * D_WORLD_IN, offset=pos
+                    mv, dtype=f_dtype, count=n_active_mask * file_d_w, offset=pos
                 )
-                feat[mask] = active_vals.astype(np.float32, copy=False).reshape(n_active_mask, D_WORLD_IN)
+                feat[mask] = active_vals.astype(np.float32, copy=False).reshape(n_active_mask, file_d_w)
                 pos += feat_bytes
 
             mem_vec: Optional[np.ndarray] = None
@@ -1721,7 +1723,8 @@ def cpp_fct1_to_rl_trajectory(
             world_epoch_arr[out_i] = int(dec.world_epoch_id)
 
         u_cnt = len(unique_worlds)
-        wt_feat = np.zeros((u_cnt, width, D_WORLD_IN), dtype=np.float16)
+        batch_d_w = int(unique_worlds[0].feat.shape[1]) if u_cnt > 0 else D_WORLD_IN
+        wt_feat = np.zeros((u_cnt, width, batch_d_w), dtype=np.float16)
         wt_type = np.zeros((u_cnt, width), dtype=np.uint8)
         wt_mask = np.zeros((u_cnt, width), dtype=np.uint8)
         wt_qr = np.full((u_cnt, width, 2), -1, dtype=np.int16)
@@ -1789,7 +1792,8 @@ def cpp_fct1_to_rl_trajectory(
         return out_dict
 
     # Legacy dense Pass 2: Materialize dense per-step tensors ONLY for kept rows (unpacking each kept world rel ONCE!)
-    world_feat = np.zeros((n_keep, width, D_WORLD_IN), dtype=np.float32)
+    dense_d_w = int(ordered_pairs[int(keep_indices[0])][2].feat.shape[1]) if n_keep > 0 else D_WORLD_IN
+    world_feat = np.zeros((n_keep, width, dense_d_w), dtype=np.float32)
     world_type = np.zeros((n_keep, width), dtype=np.int64)
     world_mask = np.zeros((n_keep, width), dtype=bool)
     world_hex_qr = np.full((n_keep, width, 2), -1, dtype=np.int64)
