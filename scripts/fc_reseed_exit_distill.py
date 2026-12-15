@@ -166,6 +166,7 @@ def compute_group_balanced_contrastive_weights(
     is_pos: np.ndarray,
     *,
     shuffle_seed: Optional[int] = None,
+    subsystem_weights: Optional[np.ndarray] = None,
     score_scale: float = 25.0,
     min_mag: float = 0.25,
     max_mag: float = 2.0,
@@ -180,7 +181,7 @@ def compute_group_balanced_contrastive_weights(
       - If `outcome_gate=True` and `official_outcome` is provided, groups from losing games
         (`official_outcome <= 0`) have their magnitude scaled by `loss_weight_scale` while
         preserving exact per-group zero-mean balance (`sum_{i in g} w_i == 0.0`).
-      - Every `pos` row gets `+m_g / n_pos_g * n_avg`, every `neg` row gets `-m_g / n_neg_g * n_avg`
+      - Each side distributes its signed mass `±m_g * n_avg` in proportion to its subsystem weights
         so `sum_{i in g} w_i == 0.0` EXACTLY (zero unconditional positive drift!).
       - If `shuffle_seed is not None`, independently flips each group's sign with probability 0.5
         (exact causal null check).
@@ -197,7 +198,13 @@ def compute_group_balanced_contrastive_weights(
             raise ValueError(
                 f"official_outcome length ({len(outcomes)}) must match cf_group_ids ({len(gids)})"
             )
-    weights = np.zeros(len(gids), dtype=np.float32)
+    # Redistribute each side's mass among its decisions. Applying the factors
+    # after balancing would favor whichever branch contained rarer subsystems.
+    factors = (np.ones(len(gids)) if subsystem_weights is None
+               else np.asarray(subsystem_weights, dtype=np.float64))
+    if factors.shape != gids.shape or not np.all(np.isfinite(factors) & (factors > 0)):
+        raise ValueError("Expected one finite positive subsystem weight per decision")
+    weights = np.zeros(len(gids), dtype=np.float64)
 
     uniq_g = np.unique(gids)
     rng = np.random.default_rng(int(shuffle_seed)) if shuffle_seed is not None else None
@@ -227,8 +234,8 @@ def compute_group_balanced_contrastive_weights(
             sign = -1.0
             n_flipped += 1
         n_half = 0.5 * float(len(p_idx) + len(n_idx))
-        weights[p_idx] = float(sign * mag * (n_half / float(len(p_idx))))
-        weights[n_idx] = float(-sign * mag * (n_half / float(len(n_idx))))
+        for idx, direction in ((p_idx, sign), (n_idx, -sign)):
+            weights[idx] = direction * mag * n_half * factors[idx] / factors[idx].sum()
 
     # Normalize non-zero mean absolute weight to 1.0 while preserving exact zero sum
     nz = np.abs(weights) > 0.0
@@ -237,7 +244,12 @@ def compute_group_balanced_contrastive_weights(
         if mean_abs > 1e-8:
             weights[nz] = weights[nz] / mean_abs
 
+    weights = weights.astype(np.float32)
+    _, inverse = np.unique(gids, return_inverse=True)
+    mass = np.bincount(inverse, np.abs(weights))
+    imbalance = np.abs(np.bincount(inverse, weights)) / np.maximum(mass, 1e-12)
     stats = {
+        "max_relative_group_imbalance": float(imbalance.max(initial=0)),
         "n_groups_total": int(len(uniq_g)),
         "n_paired_groups": int(n_paired_groups),
         "n_flipped_groups": int(n_flipped),
@@ -472,10 +484,12 @@ def train_reseed_exit(
             [np.ones(len(tr_pos["sub_id"]), dtype=bool), np.zeros(len(tr_neg["sub_id"]), dtype=bool)],
             axis=0,
         )
+        sub_table = de.compute_subsystem_weights(tr_main["sub_id"], power=float(sub_weight_power))
         adv_w, weight_stats = compute_group_balanced_contrastive_weights(
             tr_main["cf_group_id"],
             tr_main["cf_score"],
             is_pos,
+            subsystem_weights=sub_table[tr_main["sub_id"]],
             shuffle_seed=(int(shuffle_seed) if mode == "contrastive_shuffled" else None),
             official_outcome=tr_main.get("official_outcome"),
             outcome_gate=bool(outcome_gate),
@@ -510,7 +524,8 @@ def train_reseed_exit(
         adv_w = np.ones(len(tr_main["sub_id"]), dtype=np.float32)
         weight_stats = {"n_rows": int(len(adv_w)), "weight_mean": 1.0}
 
-    sub_table = de.compute_subsystem_weights(tr_main["sub_id"], power=float(sub_weight_power))
+    if not mode.startswith("contrastive_"):
+        sub_table = de.compute_subsystem_weights(tr_main["sub_id"], power=float(sub_weight_power))
     sub_table_t = torch.from_numpy(sub_table).to(device=device, dtype=torch.float32)
 
     init_model = load_cvfc_binary(str(init_checkpoint)).to(device)
@@ -579,7 +594,9 @@ def train_reseed_exit(
             s_logits, i_logits, chosen_t, cm, adv_t, clip_eps=float(clip_eps)
         )
         row_kl = de.compute_forward_kl_per_row(s_logits, i_probs, cm)
-        loss_pg = (row_pg * sw_t).mean()
+        # Contrastive advantages already include the subsystem factors.
+        # Keep KL weighting independent of the signed objective.
+        loss_pg = row_pg.mean() if mode.startswith("contrastive_") else (row_pg * sw_t).mean()
         loss_kl_main = (row_kl * sw_t).mean()
 
         # Selection-free k1 init-KL anchor batch (keeps peaceful/global policy tight to init)

@@ -2327,6 +2327,25 @@ def check_surgical_holdout() -> Dict[str, Any]:
     return {"ok": not reasons, "reasons": reasons, "skipped": False, "warnings": [], "metrics": {}}
 
 
+def check_exit_balance() -> Dict[str, Any]:
+    """Uneven branch lengths and rare actions must not tilt signed credit."""
+    import fc_reseed_exit_distill as ex
+
+    groups = np.array([1, 1, 1, 2, 2, 2])
+    positive = np.array([True, True, False, True, False, False])
+    factors = ex.de.compute_subsystem_weights(np.array([1, 2, 1, 1, 1, 3]))[[1, 2, 1, 1, 1, 3]]
+    reasons = []
+    for seed in (None, 42):
+        w, _ = ex.compute_group_balanced_contrastive_weights(
+            groups, np.ones(6), positive, subsystem_weights=factors, shuffle_seed=seed,
+        )
+        if not np.allclose(np.bincount(groups, w), 0, atol=1e-6):
+            reasons.append("unbalanced effective ExIt group weights")
+        if not (abs(w[1]) > abs(w[0]) > 0):
+            reasons.append("rare subsystem weighting missing")
+    return {"ok": not reasons, "reasons": reasons, "skipped": False, "warnings": [], "metrics": {}}
+
+
 def run_gate(
     *,
     engine_profile: str = "v26_space_conv_r6",
@@ -2336,6 +2355,7 @@ def run_gate(
     """Execute all Learning Integrity & Mutation Gate checks and return structured report."""
     t0 = time.monotonic()
     checks: Dict[str, Dict[str, Any]] = {
+        "exit_balance": check_exit_balance(),
         "surgical_holdout": check_surgical_holdout(),
         "shard_metadata_pairing": check_shard_metadata_pairing(),
         "es_receipts": check_es_receipts(),

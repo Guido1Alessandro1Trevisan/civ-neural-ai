@@ -2348,3 +2348,16 @@ def test_mutation_ignoring_stale_metadata(monkeypatch):
     monkeypatch.setattr(distill, "verify_disjoint_shard_splits",
                         lambda train, val: original([p.resolve() for p in train], val))
     assert not gate.check_shard_metadata_pairing()["ok"]
+
+
+def test_exit_subsystem_weighting_after_balance_is_rejected(monkeypatch):
+    import fc_reseed_exit_distill as ex
+
+    original = ex.compute_group_balanced_contrastive_weights
+
+    def late_weighting(*args, subsystem_weights, **kwargs):
+        weights, stats = original(*args, **kwargs)
+        return weights * subsystem_weights, stats
+
+    monkeypatch.setattr(ex, "compute_group_balanced_contrastive_weights", late_weighting)
+    assert "exit_balance" in gate.run_gate()["failed_checks"]

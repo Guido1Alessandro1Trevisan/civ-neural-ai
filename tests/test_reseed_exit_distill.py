@@ -127,7 +127,7 @@ def _make_synthetic_exit_npz(path: Path, seeds: list[int], groups_per_seed: int,
     )
 
 
-def test_end_to_end_reseed_exit_smoke_and_export(tmp_path: Path) -> None:
+def test_end_to_end_reseed_exit_smoke_and_export(tmp_path: Path, monkeypatch) -> None:
     init_ckpt = ROOT / "runs/arb1074_tight_critic_awr_2xa100/tight_critic_awr_perm/student_critic_awr_bridge_head.cvfc"
     if not init_ckpt.is_file():
         pytest.skip("champion cvfc not present locally")
@@ -139,6 +139,16 @@ def test_end_to_end_reseed_exit_smoke_and_export(tmp_path: Path) -> None:
     _make_synthetic_exit_npz(neg_p, seeds, groups_per_seed=2, score_sign=-1.0)
     _make_synthetic_exit_npz(k1_p, seeds, groups_per_seed=2, score_sign=0.0)
 
+    # Catch a second multiplication by subsystem weights in the actual loss.
+    gradients = []
+    original = red.compute_clipped_contrastive_loss_per_row
+
+    def observe_loss(*args, **kwargs):
+        rows = original(*args, **kwargs)
+        rows.register_hook(lambda grad: gradients.append(grad.detach().clone()))
+        return rows
+
+    monkeypatch.setattr(red, "compute_clipped_contrastive_loss_per_row", observe_loss)
     rep_real = red.train_reseed_exit(
         init_checkpoint=init_ckpt,
         pos_npz=pos_p,
@@ -155,6 +165,9 @@ def test_end_to_end_reseed_exit_smoke_and_export(tmp_path: Path) -> None:
         anchor_kl_coef=0.5,
         device_str="cpu",
     )
+    assert len(gradients) == 10
+    for grad in gradients:
+        torch.testing.assert_close(grad, torch.full_like(grad, 1 / grad.numel()))
     assert rep_real["step1_train_kl_sum"] < 1e-5
     assert rep_real["memory_telemetry"] == {
         "bptt_len": 1, "state_source": "stored_mem_prev", "mem_gru_trainable": False,
@@ -235,3 +248,24 @@ def test_reseed_exit_cli_outcome_gate_args() -> None:
     args_on = ap.parse_args([*base_argv, "--outcome-gate", "--loss-weight-scale", "0.15"])
     assert args_on.outcome_gate is True
     assert args_on.loss_weight_scale == pytest.approx(0.15)
+
+
+@pytest.mark.parametrize("shuffle_seed", [None, 42])
+def test_subsystem_balance_survives_unequal_branches(shuffle_seed):
+    gids = np.array([1, 1, 1, 2, 2, 2, 3])
+    pos = np.array([True, True, False, False, True, False, True])
+    factors = np.array([1., 4., 2., 1., 8., 3., 1.])
+    weights, stats = red.compute_group_balanced_contrastive_weights(
+        gids, np.ones(7), pos, shuffle_seed=shuffle_seed, subsystem_weights=factors,
+        official_outcome=np.array([1, 1, 1, -1, -1, -1, 1]), outcome_gate=True,
+    )
+    np.testing.assert_allclose(np.bincount(gids, weights), 0, atol=1e-6)
+    assert stats["max_relative_group_imbalance"] < 1e-6
+    assert weights[1] == pytest.approx(4 * weights[0])
+    assert weights[5] == pytest.approx(3 * weights[3])
+    assert abs(weights[4]) == pytest.approx(0.25 * abs(weights[2]))
+    assert weights[6] == 0
+    with pytest.raises(ValueError):
+        red.compute_group_balanced_contrastive_weights(
+            gids, np.ones(7), pos, subsystem_weights=factors * np.nan,
+        )
