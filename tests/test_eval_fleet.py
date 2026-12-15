@@ -440,3 +440,153 @@ def test_bug256_macro_eps_forwarding_and_requires_positive_temp(
             "--n-seeds", "6",
             "--dry-run",
         ])
+
+
+def _mp_record_spot_worker(path_str: str, vm_name: str, count: int) -> None:
+    for i in range(count):
+        fleet.record_spot_event(Path(path_str), vm_name, bool(i % 2 == 0), window=200)
+
+
+def test_bug336_sibling_recovery_unique_vms_and_seed_validation(tmp_path: Path, monkeypatch) -> None:
+    """Bug #336: sibling recovery must not duplicate VMs across stages, remote_out must be shard-isolated, and seed ranges validated."""
+    import subprocess
+
+    v = [
+        {"name": "vm-a", "zone": "z1", "vcpus": 96, "remote_root": "/tmp/rr_a"},
+        {"name": "vm-b", "zone": "z1", "vcpus": 96, "remote_root": "/tmp/rr_b"},
+    ]
+    ready_vms = list(v)
+
+    def _on_acquired(dispatch_vms):
+        def _cb(shard_idx, replacement, reused_sibling):
+            retired_name = str(dispatch_vms[shard_idx].get("name") or "")
+            if reused_sibling:
+                ready_vms[:] = [m for m in ready_vms if str(m.get("name") or "") != retired_name]
+            else:
+                for idx, m in enumerate(ready_vms):
+                    if str(m.get("name") or "") == retired_name:
+                        ready_vms[idx] = replacement
+                        break
+        return _cb
+
+    def _run_stage1(vm, shard_idx, s0, cnt):
+        if vm["name"] == "vm-a":
+            raise subprocess.CalledProcessError(255, "ssh")
+        return tmp_path / f"s1_{shard_idx}.jsonl"
+
+    dispatch1 = fleet._dedupe_healthy_vms(ready_vms)
+    fleet._dispatch_shards_with_preempt_retry(
+        [(100, 3), (103, 3)],
+        dispatch1,
+        run_shard_fn=_run_stage1,
+        retire_vm_fn=lambda m: None,
+        acquire_backfill_fn=lambda: None,
+        on_backfill_acquired=_on_acquired(dispatch1),
+    )
+    assert [m["name"] for m in ready_vms] == ["vm-b"]
+
+    stage2_vms = fleet._dedupe_healthy_vms(ready_vms)
+    assert len(stage2_vms) == 1 and stage2_vms[0]["name"] == "vm-b"
+    stage2_chunks = fleet.partition_seeds_weighted(100, 6, [m["vcpus"] for m in stage2_vms], align=3)
+    assert stage2_chunks == [(100, 6)]
+
+    # Verify shard-isolated remote_out in _run_shard
+    seen_scp_srcs: list[str] = []
+
+    def _fake_subproc(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    def _fake_scp(ip, remote_src, local_dst, timeout=0.0):
+        seen_scp_srcs.append(remote_src)
+        Path(local_dst).write_text('{"seed": 100}\n{"seed": 101}\n{"seed": 102}\n', encoding="utf-8")
+
+    monkeypatch.setattr(fleet.subprocess, "run", _fake_subproc)
+    monkeypatch.setattr(fleet, "_scp_from", _fake_scp)
+    args = argparse.Namespace(
+        mode="eval",
+        binary="bin",
+        db_path="/tmp/db",
+        lua_root="/tmp/lua",
+        tag="t",
+        difficulties="emperor",
+        maps="Pangaea,Continents,Archipelago",
+        seed_start=100,
+        n_seeds=6,
+        turns=330,
+        temp=0.0,
+        feat_schema=2,
+        workers_per_vm=48,
+        physical_cores=True,
+        game_timeout=0,
+        mirror_seats=False,
+        fast=True,
+        no_record_fct1=True,
+        sealed=False,
+        dev_ladder=False,
+    )
+    vm = {"name": "vm-b", "zone": "z1", "ip": "1.2.3.4", "vcpus": 96, "remote_root": "/tmp/rr"}
+    fleet._run_shard(
+        vm, shard_idx=0, seed_start=100, n_seeds=3, args=args,
+        checkpoint_name="c.cvfc", champion_name=None, out_dir=tmp_path, stage_label="stage2",
+    )
+    fleet._run_shard(
+        vm, shard_idx=1, seed_start=100, n_seeds=3, args=args,
+        checkpoint_name="c.cvfc", champion_name=None, out_dir=tmp_path, stage_label="stage2",
+    )
+    assert "/tmp/rr/out_stage2_s0/eval_games.jsonl" in seen_scp_srcs
+    assert "/tmp/rr/out_stage2_s1/eval_games.jsonl" in seen_scp_srcs
+    assert len(set(seen_scp_srcs)) == 2
+
+    # Verify out-of-range seed validation rejects contaminated shard downloads
+    bad_jsonl = tmp_path / "bad.jsonl"
+    bad_jsonl.write_text('{"seed": 100}\n{"seed": 999}\n', encoding="utf-8")
+    with pytest.raises(fleet.ShardExecutionError):
+        fleet._validate_shard_jsonl_seeds(bad_jsonl, seed_start=100, n_seeds=3, shard_idx=0, vm_name="vm-b")
+
+
+def test_bug337_record_spot_event_multiprocess_no_lost_updates(tmp_path: Path) -> None:
+    """Bug #337: concurrent processes calling record_spot_event must retain 100% of events via flock."""
+    import multiprocessing as mp
+
+    spot_path = tmp_path / "spot_health.json"
+    ctx = mp.get_context("fork")
+    procs = [
+        ctx.Process(target=_mp_record_spot_worker, args=(str(spot_path), f"vm_{i}", 30))
+        for i in range(4)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=30)
+        assert p.exitcode == 0
+    data = fleet.load_spot_health(spot_path)
+    for i in range(4):
+        assert data[f"vm_{i}"]["total"] == 30
+        assert data[f"vm_{i}"]["ok"] == 15
+        assert data[f"vm_{i}"]["fail"] == 15
+
+
+def test_bug338_renew_vm_claims_fallback_uses_claims_lock(tmp_path: Path, monkeypatch) -> None:
+    """Bug #338: renew_vm_claims fallback path acquires .claims.lock and never overwrites another live owner."""
+    import os
+
+    claims_dir = tmp_path / "claims"
+    claims_dir.mkdir()
+    assert fleet.fc_lab_coord.claim_resource(claims_dir, "vm-x", owner="owner_b", ttl_sec=600, pid=os.getpid())
+
+    lock_calls: list[Path] = []
+    orig_flock = fleet.fc_lab_coord._flock_path
+
+    def _wrapped_flock(p):
+        lock_calls.append(Path(p))
+        return orig_flock(p)
+
+    monkeypatch.delattr(fleet.fc_lab_coord, "renew_claim", raising=False)
+    monkeypatch.setattr(fleet.fc_lab_coord, "_flock_path", _wrapped_flock)
+
+    renewed = fleet.renew_vm_claims([("vm-x", "z")], claims_dir=claims_dir, owner="owner_a", ttl_sec=600)
+    assert renewed == []
+    assert any(p.name == ".claims.lock" for p in lock_calls)
+    claim_data = json.loads((claims_dir / "vm-x.json").read_text(encoding="utf-8"))
+    assert claim_data["owner"] == "owner_b"
+

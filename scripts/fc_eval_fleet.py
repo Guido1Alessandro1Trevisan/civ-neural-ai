@@ -975,6 +975,64 @@ def _vm_spot_fail_rate(entry: Any) -> Optional[float]:
     return None
 
 
+def _dedupe_healthy_vms(vms: Sequence[Optional[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    """Return unique healthy VM dicts preserving order (keyed by VM name)."""
+    out: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for vm in vms:
+        if not isinstance(vm, dict):
+            continue
+        name = str(vm.get("name") or "")
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        out.append(vm)
+    return out
+
+
+def _validate_shard_jsonl_seeds(
+    local_jsonl: Path,
+    *,
+    seed_start: int,
+    n_seeds: int,
+    shard_idx: int,
+    vm_name: str,
+) -> None:
+    """Fail-closed check that downloaded shard rows belong exclusively to this shard's seed range."""
+    if n_seeds <= 0 or not local_jsonl.is_file():
+        return
+    lo = int(seed_start)
+    hi = int(seed_start) + int(n_seeds) - 1
+    bad_seeds: List[int] = []
+    with open(local_jsonl, "r", encoding="utf-8") as fp:
+        for line in fp:
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                row = json.loads(s)
+            except Exception:
+                continue
+            if "seed" not in row or row["seed"] is None:
+                continue
+            try:
+                seed_val = int(row["seed"])
+            except Exception:
+                continue
+            if seed_val < lo or seed_val > hi:
+                bad_seeds.append(seed_val)
+                if len(bad_seeds) >= 5:
+                    break
+    if bad_seeds:
+        raise ShardExecutionError(
+            f"Shard {shard_idx} on {vm_name} returned out-of-range seeds {bad_seeds} "
+            f"(expected {lo}..{hi})",
+            returncode=1,
+            shard_idx=shard_idx,
+            vm_name=vm_name,
+        )
+
+
 def record_spot_event(
     path: Optional[Path],
     vm_name: str,
@@ -987,38 +1045,40 @@ def record_spot_event(
     target = Path(path) if path is not None else DEFAULT_SPOT_HEALTH_PATH
     win = max(1, int(window))
     eff_now = time.time() if now_ts is None else float(now_ts)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = target.parent / f".{target.name}.lock"
     with _SPOT_HEALTH_LOCK:
-        data = load_spot_health(target)
-        prev = data.get(vm_name, {})
-        events_raw = prev.get("events")
-        if isinstance(events_raw, list):
-            events = [1 if bool(e) else 0 for e in events_raw]
-        else:
-            prev_ok = max(0, int(prev.get("ok", 0) or 0))
-            prev_fail = max(0, int(prev.get("fail", 0) or 0))
-            events = ([1] * prev_ok + [0] * prev_fail)[-win:]
-        events.append(1 if bool(ok) else 0)
-        events = events[-win:]
-        n_ok = sum(events)
-        n_fail = len(events) - n_ok
-        fail_rate = round(float(n_fail) / float(len(events)), 4) if events else 0.0
-        entry: Dict[str, Any] = {
-            "ok": n_ok,
-            "fail": n_fail,
-            "total": len(events),
-            "fail_rate": fail_rate,
-            "events": events,
-            "updated_ts": round(eff_now, 3),
-        }
-        data[vm_name] = entry
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-            tmp_path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-            os.replace(str(tmp_path), str(target))
-        except Exception as exc:
-            print(f"[fleet] WARN: failed to write spot health {target}: {exc}", flush=True)
-        return entry
+        with fc_lab_coord._flock_path(lock_path):
+            data = load_spot_health(target)
+            prev = data.get(vm_name, {})
+            events_raw = prev.get("events")
+            if isinstance(events_raw, list):
+                events = [1 if bool(e) else 0 for e in events_raw]
+            else:
+                prev_ok = max(0, int(prev.get("ok", 0) or 0))
+                prev_fail = max(0, int(prev.get("fail", 0) or 0))
+                events = ([1] * prev_ok + [0] * prev_fail)[-win:]
+            events.append(1 if bool(ok) else 0)
+            events = events[-win:]
+            n_ok = sum(events)
+            n_fail = len(events) - n_ok
+            fail_rate = round(float(n_fail) / float(len(events)), 4) if events else 0.0
+            entry: Dict[str, Any] = {
+                "ok": n_ok,
+                "fail": n_fail,
+                "total": len(events),
+                "fail_rate": fail_rate,
+                "events": events,
+                "updated_ts": round(eff_now, 3),
+            }
+            data[vm_name] = entry
+            try:
+                tmp_path = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                tmp_path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                os.replace(str(tmp_path), str(target))
+            except Exception as exc:
+                print(f"[fleet] WARN: failed to write spot health {target}: {exc}", flush=True)
+            return entry
 
 
 def load_warm_vms(
@@ -2019,22 +2079,25 @@ def renew_vm_claims(
                 ok = False
         else:
             safe = fc_lab_coord._safe_resource_name(name)
-            claim_path = Path(claims_dir) / f"{safe}.json"
+            claims_root = Path(claims_dir)
+            claims_root.mkdir(parents=True, exist_ok=True)
+            claim_path = claims_root / f"{safe}.json"
             eff_now = time.time() if now_ts is None else float(now_ts)
-            if claim_path.exists():
-                try:
-                    data = json.loads(claim_path.read_text(encoding="utf-8"))
-                    if data.get("owner") == owner:
-                        data["pid"] = eff_pid
-                        data["expires_ts"] = eff_now + max(60.0, float(ttl_sec))
-                        if note:
-                            data["note"] = note
-                        tmp_path = Path(claims_dir) / f".{safe}.{os.getpid()}.{threading.get_ident()}.tmp"
-                        tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-                        os.replace(str(tmp_path), str(claim_path))
-                        ok = True
-                except Exception:
-                    ok = False
+            with fc_lab_coord._flock_path(claims_root / ".claims.lock"):
+                if claim_path.exists():
+                    try:
+                        data = json.loads(claim_path.read_text(encoding="utf-8"))
+                        if data.get("owner") == owner:
+                            data["pid"] = eff_pid
+                            data["expires_ts"] = eff_now + max(60.0, float(ttl_sec))
+                            if note:
+                                data["note"] = note
+                            tmp_path = claims_root / f".{safe}.{os.getpid()}.{threading.get_ident()}.tmp"
+                            tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                            os.replace(str(tmp_path), str(claim_path))
+                            ok = True
+                    except Exception:
+                        ok = False
             if not ok:
                 try:
                     ok = bool(
@@ -2480,7 +2543,7 @@ def _run_shard(
         )
     )
     suffix = f"_{stage_label}" if stage_label else ""
-    remote_out = f"{rr}/out{suffix}"
+    remote_out = f"{rr}/out{suffix}_s{shard_idx}"
     remote_work_fallback = f"/tmp/fc_fleet_work_{shard_idx}{suffix}"
     remote_work_shm = f"/dev/shm/fc_fleet_work_{shard_idx}{suffix}_$$"
     raw_temp = getattr(args, "temp", None)
@@ -2569,6 +2632,13 @@ def _run_shard(
                 vm_name=str(vm["name"]),
             ) from exc
         raise
+    _validate_shard_jsonl_seeds(
+        local_jsonl,
+        seed_start=seed_start,
+        n_seeds=n_seeds,
+        shard_idx=shard_idx,
+        vm_name=str(vm["name"]),
+    )
     print(
         f"[fleet] shard {shard_idx}{suffix} ({vm['name']}, workers={eff_workers}, seeds {seed_start}..{seed_start + n_seeds - 1}) "
         f"done in {time.monotonic() - t0:.1f}s",
@@ -3355,10 +3425,28 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     stage_label: str = "",
                     skip_h2h: bool = False,
                     chunks_override: Optional[Sequence[Tuple[int, int]]] = None,
+                    seed_range: Optional[Tuple[int, int]] = None,
                 ) -> List[Path]:
                     nonlocal preempt_retries
                     diffs_csv = ",".join(diffs_list)
-                    eff_chunks = list(chunks_override) if chunks_override is not None else list(chunks)
+                    with preempt_lock:
+                        stage_vms = _dedupe_healthy_vms(ready_vms)
+                    if not stage_vms:
+                        raise RuntimeError("No healthy VMs available for stage dispatch.")
+                    stage_weights = [max(1, int(vm.get("vcpus") or 1)) for vm in stage_vms]
+                    if seed_range is not None:
+                        eff_chunks = partition_seeds_weighted(seed_range[0], seed_range[1], stage_weights, align=3)
+                    elif chunks_override is not None:
+                        eff_chunks = list(chunks_override)
+                        if len(eff_chunks) > len(stage_vms):
+                            s0_all = min(c[0] for c in eff_chunks)
+                            cnt_all = sum(c[1] for c in eff_chunks)
+                            eff_chunks = partition_seeds_weighted(s0_all, cnt_all, stage_weights, align=3)
+                    elif len(stage_vms) != len(chunks):
+                        eff_chunks = partition_seeds_weighted(args.seed_start, args.n_seeds, stage_weights, align=3)
+                    else:
+                        eff_chunks = list(chunks)
+                    dispatch_vms = list(stage_vms[: len(eff_chunks)])
 
                     def _run_one(vm: Dict[str, Any], shard_idx: int, s0: int, cnt: int) -> Path:
                         return _run_shard(
@@ -3377,8 +3465,26 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
                     def _on_acquired(shard_idx: int, replacement: Dict[str, Any], reused_sibling: bool) -> None:
                         with preempt_lock:
-                            ready_vms[shard_idx] = replacement
-                            if not reused_sibling:
+                            retired_name = (
+                                str(dispatch_vms[shard_idx].get("name") or "")
+                                if shard_idx < len(dispatch_vms)
+                                else ""
+                            )
+                            if reused_sibling:
+                                if retired_name:
+                                    ready_vms[:] = [
+                                        vm for vm in ready_vms if str(vm.get("name") or "") != retired_name
+                                    ]
+                            else:
+                                replaced = False
+                                if retired_name:
+                                    for idx, vm in enumerate(ready_vms):
+                                        if str(vm.get("name") or "") == retired_name:
+                                            ready_vms[idx] = replacement
+                                            replaced = True
+                                            break
+                                if not replaced:
+                                    ready_vms.append(replacement)
                                 prepared_vms.append(replacement)
 
                     def _on_done(_p: Path, dur_s: float) -> None:
@@ -3394,7 +3500,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
                     out_paths, _durs, stage_retries = _dispatch_shards_with_preempt_retry(
                         eff_chunks,
-                        ready_vms,
+                        dispatch_vms,
                         run_shard_fn=_run_one,
                         retire_vm_fn=_retire_preempted_vm,
                         acquire_backfill_fn=_acquire_preempt_backfill_vm,
@@ -3480,12 +3586,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                         shard_jsonls = []
                         cum_rows: List[Dict[str, Any]] = []
                         for w_idx, (w_s0, w_cnt) in enumerate(seed_waves):
-                            w_chunks = partition_seeds_weighted(w_s0, w_cnt, vm_weights, align=3)
                             w_jsonls = _dispatch_stage(
                                 diffs_list=stage1_diffs,
                                 stage_label=f"wave{w_idx + 1}",
                                 skip_h2h=False,
-                                chunks_override=w_chunks,
+                                seed_range=(w_s0, w_cnt),
                             )
                             shard_jsonls.extend(w_jsonls)
                             cum_rows.extend(_load_jsonl_files(w_jsonls))
