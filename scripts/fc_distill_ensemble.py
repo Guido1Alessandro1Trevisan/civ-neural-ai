@@ -74,6 +74,46 @@ DISTILL_KEYS: Tuple[str, ...] = (
 
 SUBSYSTEM_NAMES = dict(enumerate(MODEL_SUBSYSTEM_NAMES))
 
+STUDENT_ARCH_PRESETS: Dict[str, Dict[str, int]] = {
+    "v18_wide": {
+        "d_model": 192,
+        "n_heads": 6,
+        "world_layers": 4,
+        "action_layers": 2,
+        "d_ffn_world": 576,
+        "d_ffn_action": 576,
+        "d_world_in": 32,
+    },
+    "v18_deep": {
+        "d_model": 128,
+        "n_heads": 4,
+        "world_layers": 5,
+        "action_layers": 2,
+        "d_ffn_world": 384,
+        "d_ffn_action": 384,
+        "d_world_in": 32,
+    },
+    "v18_base": {
+        "d_model": 128,
+        "n_heads": 4,
+        "world_layers": 4,
+        "action_layers": 2,
+        "d_ffn_world": 384,
+        "d_ffn_action": 384,
+        "d_world_in": 32,
+    },
+}
+
+
+def build_fresh_student_model(student_arch: str, *, seed: int = 42) -> PureCivFormer:
+    """Instantiate a fresh-init PureCivFormer for Island #2 capacity scaling (`v18_wide` / `v18_deep` / `v18_base`)."""
+    key = str(student_arch or "").strip().lower()
+    if key not in STUDENT_ARCH_PRESETS:
+        raise ValueError(f"Unknown student_arch={student_arch!r}; expected one of {sorted(STUDENT_ARCH_PRESETS)}")
+    cfg = STUDENT_ARCH_PRESETS[key]
+    torch.manual_seed(int(seed))
+    return PureCivFormer(**cfg)
+
 
 def _autocast_ctx(device: str | torch.device, enabled: bool):
     dev = device if isinstance(device, torch.device) else torch.device(device)
@@ -257,7 +297,19 @@ def configure_student_trainable_params(
     return bridge_params, trunk_params, n_train, n_total
 
 
-def _forward_logits_and_mem_batch(
+def _adapt_world_feat_width(wf: torch.Tensor, model: PureCivFormer) -> torch.Tensor:
+    """Match input world_feat trailing channel width (`24` vs `32`) to `model.d_world_in` safely."""
+    model_dw = int(getattr(model, "d_world_in", wf.shape[-1]))
+    cur_dw = int(wf.shape[-1])
+    if cur_dw == model_dw:
+        return wf
+    if cur_dw > model_dw:
+        return wf[..., :model_dw].contiguous()
+    pad = torch.zeros((*wf.shape[:-1], model_dw - cur_dw), device=wf.device, dtype=wf.dtype)
+    return torch.cat([wf, pad], dim=-1)
+
+
+def _forward_full_batch(
     model: PureCivFormer,
     batch: Mapping[str, np.ndarray],
     idx: np.ndarray,
@@ -265,7 +317,7 @@ def _forward_logits_and_mem_batch(
     device: torch.device,
     use_bf16: bool,
     mem_prev_override: Optional[torch.Tensor] = None,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     l_max = int(batch["world_feat"].shape[1])
     l_eff = int(np.max(batch["world_len"][idx])) if "world_len" in batch else l_max
     l_eff = max(1, min(l_max, l_eff))
@@ -274,7 +326,10 @@ def _forward_logits_and_mem_batch(
     true_cols = np.flatnonzero(np.any(cm_np, axis=0))
     k_eff = max(2, int(true_cols[-1]) + 1) if len(true_cols) > 0 else int(cm_np.shape[1])
 
-    wf = torch.from_numpy(batch["world_feat"][idx, :l_eff]).to(device=device, dtype=torch.float32)
+    wf = _adapt_world_feat_width(
+        torch.from_numpy(batch["world_feat"][idx, :l_eff]).to(device=device, dtype=torch.float32),
+        model,
+    )
     wt = torch.from_numpy(batch["world_type"][idx, :l_eff]).to(device=device, dtype=torch.long)
     wm = torch.from_numpy(batch["world_mask"][idx, :l_eff]).to(device=device, dtype=torch.bool)
     wqr = torch.from_numpy(batch["world_hex_qr"][idx, :l_eff]).to(device=device, dtype=torch.long)
@@ -297,7 +352,7 @@ def _forward_logits_and_mem_batch(
     mw = int(batch["map_w"][idx[0]]) if "map_w" in batch else 0
 
     with _autocast_ctx(device, use_bf16):
-        H_world, mem_next, _ = model.encode_world(
+        H_world, mem_next, plan_probs = model.encode_world(
             wf,
             world_type=wt,
             world_mask=wm,
@@ -320,7 +375,27 @@ def _forward_logits_and_mem_batch(
             cand_mask=cm,
             map_w=mw,
         )
-    return logits, cm, mem_next.float()
+    return logits, cm, mem_next.float(), plan_probs.float()
+
+
+def _forward_logits_and_mem_batch(
+    model: PureCivFormer,
+    batch: Mapping[str, np.ndarray],
+    idx: np.ndarray,
+    *,
+    device: torch.device,
+    use_bf16: bool,
+    mem_prev_override: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    logits, cm, mem_next, _ = _forward_full_batch(
+        model,
+        batch,
+        idx,
+        device=device,
+        use_bf16=use_bf16,
+        mem_prev_override=mem_prev_override,
+    )
+    return logits, cm, mem_next
 
 
 def _forward_logits_batch(
@@ -353,6 +428,7 @@ def evaluate_student_against_ensemble(
     max_val_rows_per_shard: int = 12000,
     use_bf16: bool = True,
     teacher_mode: str = "prob",
+    eval_mem_plan: bool = False,
 ) -> Dict[str, Any]:
     """Evaluate student KL and top-1 agreement against `P_ens` on disjoint holdout shards."""
     student.eval()
@@ -369,6 +445,10 @@ def evaluate_student_against_ensemble(
     total_n = 0
     total_disagree = 0
     total_agree_dis = 0
+    total_mem_mse = 0.0
+    total_mem_cos = 0.0
+    total_plan_kl = 0.0
+    total_aux_n = 0
 
     with torch.no_grad():
         for s_idx, sp in enumerate(val_shards):
@@ -378,11 +458,30 @@ def evaluate_student_against_ensemble(
             n = int(data["sub_id"].shape[0])
             for st in range(0, n, batch_size):
                 idx = np.arange(st, min(n, st + batch_size), dtype=np.int64)
-                s_logits, cm = _forward_logits_batch(student, data, idx, device=device, use_bf16=use_bf16)
-                t_logits_list = [
-                    _forward_logits_batch(t, data, idx, device=device, use_bf16=use_bf16)[0]
-                    for t in teachers
-                ]
+                if eval_mem_plan:
+                    s_logits, cm, s_mem, s_plan = _forward_full_batch(
+                        student, data, idx, device=device, use_bf16=use_bf16
+                    )
+                    t_full = [
+                        _forward_full_batch(t, data, idx, device=device, use_bf16=use_bf16)
+                        for t in teachers
+                    ]
+                    t_logits_list = [x[0] for x in t_full]
+                    t0_mem = t_full[0][2]
+                    t0_plan = t_full[0][3].clamp(min=1e-8)
+                    mem_mse_row = ((s_mem - t0_mem) ** 2).mean(dim=-1)
+                    mem_cos_row = F.cosine_similarity(s_mem, t0_mem, dim=-1, eps=1e-8)
+                    plan_kl_row = (t0_plan * (torch.log(t0_plan) - torch.log(s_plan.clamp(min=1e-8)))).sum(dim=-1).clamp(min=0.0)
+                    total_mem_mse += float(mem_mse_row.sum().item())
+                    total_mem_cos += float(mem_cos_row.sum().item())
+                    total_plan_kl += float(plan_kl_row.sum().item())
+                    total_aux_n += int(len(idx))
+                else:
+                    s_logits, cm = _forward_logits_batch(student, data, idx, device=device, use_bf16=use_bf16)
+                    t_logits_list = [
+                        _forward_logits_batch(t, data, idx, device=device, use_bf16=use_bf16)[0]
+                        for t in teachers
+                    ]
                 p_ens = compute_ensemble_prob_targets(t_logits_list, cm, teacher_mode=teacher_mode)
                 kl = compute_forward_kl_per_row(s_logits, p_ens, cm).cpu().numpy()
 
@@ -432,7 +531,7 @@ def evaluate_student_against_ensemble(
         macro_kls = [sub_kl_sum[s] / max(1, sub_count[s]) for s in sorted(sub_count.keys())]
         macro_agrees = [sub_agree_sum[s] / max(1, sub_count[s]) for s in sorted(sub_count.keys())]
 
-    return {
+    out: Dict[str, Any] = {
         "n_rows": total_n,
         "mean_kl": round(total_kl / max(1, total_n), 5),
         "top1_agree": round(total_agree / max(1, total_n), 4),
@@ -442,6 +541,11 @@ def evaluate_student_against_ensemble(
         "agree_on_teacher_disagree": round(total_agree_dis / max(1, total_disagree), 4) if total_disagree > 0 else None,
         "per_sub": per_sub,
     }
+    if eval_mem_plan and total_aux_n > 0:
+        out["mem_mse"] = round(total_mem_mse / total_aux_n, 6)
+        out["mem_cos"] = round(total_mem_cos / total_aux_n, 5)
+        out["plan_kl"] = round(total_plan_kl / total_aux_n, 6)
+    return out
 
 
 def verify_disjoint_shard_splits(train_shards: Sequence[Path], val_shards: Sequence[Path]) -> Dict[str, int]:
@@ -472,10 +576,11 @@ def verify_disjoint_shard_splits(train_shards: Sequence[Path], val_shards: Seque
 def train_distill_ensemble(
     *,
     teacher_paths: Sequence[Path],
-    init_checkpoint: Path,
+    init_checkpoint: Optional[Path],
     shards_dir: Path,
     out_dir: Path,
     scope: str = "bridge_head",
+    fresh_init_arch: Optional[str] = None,
     holdout_shards: int = 3,
     epochs: int = 2,
     batch_size: int = 512,
@@ -486,6 +591,8 @@ def train_distill_ensemble(
     weight_decay: float = 1e-4,
     sub_weight_power: float = 0.5,
     teacher_mode: str = "prob",
+    mem_align_coef: float = 0.0,
+    plan_align_coef: float = 0.0,
     seed: int = 42,
     device_str: str = "auto",
 ) -> Dict[str, Any]:
@@ -511,17 +618,31 @@ def train_distill_ensemble(
             p.requires_grad_(False)
         teachers.append(tm)
 
-    student = load_cvfc_binary(str(init_checkpoint)).to(device)
-    bridge_params, trunk_params, n_train, n_total = configure_student_trainable_params(student, scope)
+    is_fresh = bool(fresh_init_arch)
+    eff_scope = "full_trunk" if is_fresh else str(scope)
+    if is_fresh:
+        student = build_fresh_student_model(str(fresh_init_arch), seed=int(seed)).to(device)
+        eff_trunk_lr = float(lr) if float(trunk_lr) <= 3.01e-5 and float(lr) > float(trunk_lr) else float(trunk_lr)
+    else:
+        if init_checkpoint is None:
+            raise ValueError("init_checkpoint is required unless fresh_init_arch is set")
+        student = load_cvfc_binary(str(init_checkpoint)).to(device)
+        eff_trunk_lr = float(trunk_lr)
+
+    use_aux_align = bool(float(mem_align_coef) > 0.0 or float(plan_align_coef) > 0.0)
+    bridge_params, trunk_params, n_train, n_total = configure_student_trainable_params(student, eff_scope)
     param_groups = []
     if bridge_params:
         param_groups.append({"params": bridge_params, "lr": float(lr)})
     if trunk_params:
-        param_groups.append({"params": trunk_params, "lr": float(trunk_lr)})
+        param_groups.append({"params": trunk_params, "lr": float(eff_trunk_lr)})
     opt = torch.optim.AdamW(param_groups, weight_decay=float(weight_decay))
 
     print(
-        f"[distill] scope={scope} teacher_mode={teacher_mode} trainable={n_train:,}/{n_total:,} ({100.0*n_train/max(1,n_total):.1f}%) "
+        f"[distill] scope={eff_scope} fresh_arch={fresh_init_arch or 'none'} "
+        f"arch=(d={student.d_model},h={student.n_heads},w={student.world_layers},a={student.action_layers},dw={student.d_world_in}) "
+        f"teacher_mode={teacher_mode} mem_align={mem_align_coef} plan_align={plan_align_coef} "
+        f"trainable={n_train:,}/{n_total:,} ({100.0*n_train/max(1,n_total):.1f}%) "
         f"teachers={len(teachers)} train_shards={len(train_shards)} val_shards={len(val_shards)} "
         f"openings={split_info}",
         flush=True,
@@ -530,12 +651,13 @@ def train_distill_ensemble(
     baseline_eval = evaluate_student_against_ensemble(
         student, teachers, val_shards,
         device=device, batch_size=batch_size, max_val_rows_per_shard=max_val_rows_per_shard,
-        use_bf16=use_bf16, teacher_mode=teacher_mode,
+        use_bf16=use_bf16, teacher_mode=teacher_mode, eval_mem_plan=use_aux_align,
     )
     print(
         f"[distill] BASELINE (init): kl={baseline_eval['mean_kl']:.5f} macro_kl={baseline_eval['macro_sub_mean_kl']} "
         f"top1={baseline_eval['top1_agree']:.4f} macro_top1={baseline_eval['macro_sub_top1_agree']} "
-        f"disagree_agree={baseline_eval['agree_on_teacher_disagree']}",
+        f"disagree_agree={baseline_eval['agree_on_teacher_disagree']} "
+        f"mem_cos={baseline_eval.get('mem_cos')} plan_kl={baseline_eval.get('plan_kl')}",
         flush=True,
     )
 
@@ -553,6 +675,9 @@ def train_distill_ensemble(
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=_lr_lambda)
 
     history: List[Dict[str, Any]] = []
+    best_val_kl = float("inf")
+    best_state_cpu: Optional[Dict[str, torch.Tensor]] = None
+    best_epoch = 0
     t0 = time.time()
     global_steps = 0
     for ep in range(1, int(epochs) + 1):
@@ -560,6 +685,8 @@ def train_distill_ensemble(
         shard_order = rng.permutation(len(train_shards))
         ep_loss = 0.0
         ep_kl = 0.0
+        ep_mem_mse = 0.0
+        ep_plan_kl = 0.0
         ep_rows = 0
         ep_steps = 0
         for s_pos in shard_order.tolist():
@@ -578,17 +705,43 @@ def train_distill_ensemble(
                 if len(idx) == 0:
                     continue
                 with torch.no_grad():
-                    t_logits_list = [
-                        _forward_logits_batch(t, data, idx, device=device, use_bf16=use_bf16)[0]
-                        for t in teachers
-                    ]
+                    if use_aux_align:
+                        t_full = [
+                            _forward_full_batch(t, data, idx, device=device, use_bf16=use_bf16)
+                            for t in teachers
+                        ]
+                        t_logits_list = [x[0] for x in t_full]
+                        t0_mem = t_full[0][2]
+                        t0_plan = t_full[0][3].clamp(min=1e-8)
+                    else:
+                        t_logits_list = [
+                            _forward_logits_batch(t, data, idx, device=device, use_bf16=use_bf16)[0]
+                            for t in teachers
+                        ]
+                        t0_mem = None
+                        t0_plan = None
                 opt.zero_grad(set_to_none=True)
-                s_logits, cm = _forward_logits_batch(student, data, idx, device=device, use_bf16=use_bf16)
+                if use_aux_align:
+                    s_logits, cm, s_mem, s_plan = _forward_full_batch(
+                        student, data, idx, device=device, use_bf16=use_bf16
+                    )
+                else:
+                    s_logits, cm = _forward_logits_batch(student, data, idx, device=device, use_bf16=use_bf16)
+                    s_mem = None
+                    s_plan = None
                 p_ens = compute_ensemble_prob_targets(t_logits_list, cm, teacher_mode=teacher_mode)
                 kl_row = compute_forward_kl_per_row(s_logits, p_ens, cm)
                 subs = torch.from_numpy(data["sub_id"][idx]).to(device=device, dtype=torch.long).clamp(0, 15)
                 w_row = w_table_t[subs]
                 loss = (kl_row * w_row).sum() / w_row.sum().clamp(min=1e-6)
+                if float(mem_align_coef) > 0.0 and s_mem is not None and t0_mem is not None:
+                    m_loss = F.mse_loss(s_mem, t0_mem)
+                    loss = loss + float(mem_align_coef) * m_loss
+                    ep_mem_mse += float(m_loss.item())
+                if float(plan_align_coef) > 0.0 and s_plan is not None and t0_plan is not None:
+                    p_loss = (t0_plan * (torch.log(t0_plan) - torch.log(s_plan.clamp(min=1e-8)))).sum(dim=-1).clamp(min=0.0).mean()
+                    loss = loss + float(plan_align_coef) * p_loss
+                    ep_plan_kl += float(p_loss.item())
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(student.parameters(), 1.0)
                 opt.step()
@@ -603,8 +756,13 @@ def train_distill_ensemble(
         val_ev = evaluate_student_against_ensemble(
             student, teachers, val_shards,
             device=device, batch_size=batch_size, max_val_rows_per_shard=max_val_rows_per_shard,
-            use_bf16=use_bf16, teacher_mode=teacher_mode,
+            use_bf16=use_bf16, teacher_mode=teacher_mode, eval_mem_plan=use_aux_align,
         )
+        if float(val_ev["mean_kl"]) < best_val_kl:
+            best_val_kl = float(val_ev["mean_kl"])
+            best_epoch = ep
+            if is_fresh:
+                best_state_cpu = {k: v.detach().cpu().clone() for k, v in student.state_dict().items()}
         kl_red = (
             100.0 * (1.0 - val_ev["mean_kl"] / max(1e-9, baseline_eval["mean_kl"]))
             if baseline_eval["mean_kl"] > 0 else 0.0
@@ -620,23 +778,30 @@ def train_distill_ensemble(
             "elapsed_s": round(time.time() - t0, 1),
             "train_wkl": round(ep_loss / max(1, ep_steps), 5),
             "train_kl": round(ep_kl / max(1, ep_steps), 5),
+            "train_mem_mse": round(ep_mem_mse / max(1, ep_steps), 6) if float(mem_align_coef) > 0.0 else None,
+            "train_plan_kl": round(ep_plan_kl / max(1, ep_steps), 6) if float(plan_align_coef) > 0.0 else None,
             "val": val_ev,
             "kl_reduction_pct": round(kl_red, 2),
             "macro_kl_reduction_pct": round(macro_kl_red, 2),
         }
         history.append(ep_row)
         print(
-            f"[distill:{scope}] ep={ep}/{epochs} rows={ep_rows:,} train_kl={ep_row['train_kl']:.5f} "
+            f"[distill:{eff_scope}] ep={ep}/{epochs} rows={ep_rows:,} train_kl={ep_row['train_kl']:.5f} "
             f"val_kl={val_ev['mean_kl']:.5f} (-{kl_red:.1f}%) macro_kl={val_ev['macro_sub_mean_kl']} (-{macro_kl_red:.1f}%) "
             f"top1={val_ev['top1_agree']:.4f} macro_top1={val_ev['macro_sub_top1_agree']} "
-            f"disagree_agree={val_ev['agree_on_teacher_disagree']} ({ep_row['elapsed_s']}s)",
+            f"mem_cos={val_ev.get('mem_cos')} ({ep_row['elapsed_s']}s)",
             flush=True,
         )
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_cvfc = out_dir / f"student_distill_{scope}.cvfc"
+    if is_fresh and best_state_cpu is not None:
+        student.load_state_dict(best_state_cpu)
+        final_val = history[best_epoch - 1]["val"]
+    else:
+        final_val = history[-1]["val"] if history else baseline_eval
+    stem = f"student_fresh_{fresh_init_arch}" if is_fresh else f"student_distill_{eff_scope}"
+    out_cvfc = out_dir / f"{stem}.cvfc"
     export_cvfc_binary(student.eval().cpu(), str(out_cvfc))
-    final_val = history[-1]["val"] if history else baseline_eval
     kl_red_final = (
         100.0 * (1.0 - final_val["mean_kl"] / max(1e-9, baseline_eval["mean_kl"]))
         if baseline_eval["mean_kl"] > 0 else 0.0
@@ -661,14 +826,31 @@ def train_distill_ensemble(
         "final_macro_top1": final_val["macro_sub_top1_agree"],
         "baseline_disagree_agree": baseline_eval["agree_on_teacher_disagree"],
         "final_disagree_agree": final_val["agree_on_teacher_disagree"],
+        "final_mem_cos": final_val.get("mem_cos"),
+        "final_mem_mse": final_val.get("mem_mse"),
+        "final_plan_kl": final_val.get("plan_kl"),
+        "best_epoch": best_epoch,
     }
     report = {
-        "scope": scope,
+        "scope": eff_scope,
+        "fresh_init_arch": fresh_init_arch,
+        "student_arch": {
+            "d_model": int(student.d_model),
+            "n_heads": int(student.n_heads),
+            "world_layers": int(student.world_layers),
+            "action_layers": int(student.action_layers),
+            "d_ffn_world": int(student.d_ffn_world),
+            "d_ffn_action": int(student.d_ffn_action),
+            "d_world_in": int(student.d_world_in),
+            "d_mem": int(student.d_mem),
+        },
         "teacher_mode": str(teacher_mode),
+        "mem_align_coef": float(mem_align_coef),
+        "plan_align_coef": float(plan_align_coef),
         "trainable_params": n_train,
         "total_params": n_total,
         "teachers": [str(p) for p in teacher_paths],
-        "init_checkpoint": str(init_checkpoint),
+        "init_checkpoint": str(init_checkpoint) if init_checkpoint is not None else None,
         "out_cvfc": str(out_cvfc),
         "split_info": split_info,
         "baseline_val": baseline_eval,
@@ -677,17 +859,18 @@ def train_distill_ensemble(
         "history": history,
     }
     (out_dir / "distill_eval.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(f"[distill:{scope}] GATE: {json.dumps(gate)}", flush=True)
+    print(f"[distill:{eff_scope}] GATE: {json.dumps(gate)}", flush=True)
     return report
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Full-Distribution Soft-KL Policy Distillation of FoW-Certified Ensemble")
     ap.add_argument("--teachers", required=True, help="Colon-separated .cvfc teacher paths")
-    ap.add_argument("--init-checkpoint", required=True, help="Initial student .cvfc checkpoint")
+    ap.add_argument("--init-checkpoint", default="", help="Initial student .cvfc checkpoint (omit with --fresh-init-arch)")
+    ap.add_argument("--fresh-init-arch", default="", choices=("", "v18_wide", "v18_deep", "v18_base"), help="Instantiate fresh-init capacity student instead of loading --init-checkpoint")
     ap.add_argument("--shards-dir", required=True)
     ap.add_argument("--out-dir", required=True)
-    ap.add_argument("--scope", default="bridge_head", choices=("bridge_head", "full_trunk"))
+    ap.add_argument("--scope", default="bridge_head", choices=("bridge_head", "bridge_head_u1", "bridge_mem_u1", "full_trunk"))
     ap.add_argument("--holdout-shards", type=int, default=3)
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--batch-size", type=int, default=512)
@@ -698,14 +881,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--weight-decay", type=float, default=1e-4)
     ap.add_argument("--sub-weight-power", type=float, default=0.5)
     ap.add_argument("--teacher-mode", default="prob", choices=("prob", "logit"), help="Ensemble target mode matching C++ CIV5_FC_ENSEMBLE_MODE")
+    ap.add_argument("--mem-align-coef", type=float, default=0.0, help="MSE alignment loss on mem_next vs teacher_0 (essential for fresh-init mem_gru)")
+    ap.add_argument("--plan-align-coef", type=float, default=0.0, help="Forward KL alignment loss on plan_probs vs teacher_0 (essential for fresh-init plan head)")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--device", default="auto", choices=("auto", "cuda", "cpu"))
     args = ap.parse_args(argv)
 
     teacher_paths = [Path(p).resolve() for p in args.teachers.split(":") if p.strip()]
+    init_ckpt = Path(args.init_checkpoint).resolve() if str(args.init_checkpoint).strip() else None
+    fresh_arch = str(args.fresh_init_arch).strip() or None
     train_distill_ensemble(
         teacher_paths=teacher_paths,
-        init_checkpoint=Path(args.init_checkpoint).resolve(),
+        init_checkpoint=init_ckpt,
+        fresh_init_arch=fresh_arch,
         shards_dir=Path(args.shards_dir).resolve(),
         out_dir=Path(args.out_dir),
         scope=str(args.scope),
@@ -719,6 +907,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         weight_decay=float(args.weight_decay),
         sub_weight_power=float(args.sub_weight_power),
         teacher_mode=str(args.teacher_mode),
+        mem_align_coef=float(args.mem_align_coef),
+        plan_align_coef=float(args.plan_align_coef),
         seed=int(args.seed),
         device_str=str(args.device),
     )
