@@ -276,7 +276,7 @@ def check_fleet_engine_fow(engine_sha256: str) -> None:
         "7572583055a31b8f3557cef4e84a4a9c8351876cf6cf2fb101af0e0173e90049",
         "cbad3204d7184a8fde60f42c179ad732fb853e59a21069ad87a5963b595a8bc2",
     }:
-        raise ValueError("FoW quarantine: rebuild and recertify settler-site visibility before fleet use")
+        raise ValueError("FoW quarantine: rebuild and recertify foreign trade destination visibility before fleet use")
 
 
 def sha256_file(path: Path) -> str:

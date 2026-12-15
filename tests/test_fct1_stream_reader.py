@@ -16,6 +16,7 @@ Compiles a tiny standalone C++14 helper against `cpp/policy/CivFullControlNet.h`
 from __future__ import annotations
 
 import math
+import os
 import subprocess
 import sys
 import tempfile
@@ -429,7 +430,7 @@ class TestFCT1StreamReader(unittest.TestCase):
 
         inc_dir = REPO_ROOT / "cpp" / "policy"
         cmd = [
-            "clang++",
+            os.environ.get("CXX", "clang++"),
             "-std=c++14",
             "-O2",
             "-Wall",

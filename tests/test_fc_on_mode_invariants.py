@@ -843,10 +843,15 @@ def test_bug353_council_find_latest_training_batch_includes_arb_rl(tmp_path) -> 
     assert cr.find_latest_training_batch(tmp_path) == live_npz
 
 
+_empire_headers = pytest.mark.parametrize("header", [
+    EMPIRE_H,
+    REPO_ROOT / "cpp/path2_staged/wave17-bm1-criticrouter/CivFullControlEmpire.h",
+    REPO_ROOT / "cpp/path2_staged/wave18-multi-victory/CivFullControlEmpire.h",
+], ids=["policy", "v17", "v18b"])
 
 
-
-def test_settler_site_spacing_ignores_hidden_city_mutations(tmp_path):
+@_empire_headers
+def test_settler_site_spacing_ignores_hidden_city_mutations(header, tmp_path):
     """Compile the production neighbour check with fixed revealed terrain and mutable city state."""
     import shutil
     import subprocess
@@ -854,7 +859,7 @@ def test_settler_site_spacing_ignores_hidden_city_mutations(tmp_path):
     compiler = shutil.which("c++")
     if not compiler:
         pytest.skip("C++ compiler unavailable")
-    src = EMPIRE_H.read_text()
+    src = header.read_text()
     start = src.index("if (pNbr", src.index("int revealedCitySites = 0"))
     guard = src[start:src.index("}", start) + 1]
     assert "tooClose = true" in guard
@@ -879,6 +884,53 @@ def test_settler_site_spacing_ignores_hidden_city_mutations(tmp_path):
     }
     """
     exe = tmp_path / "site_spacing"
+    subprocess.run([compiler, "-std=c++11", "-x", "c++", "-", "-o", str(exe)],
+                   input=fixture, text=True, check=True)
+    subprocess.run([str(exe)], check=True)
+
+
+@_empire_headers
+def test_naval_trade_destinations_ignore_hidden_city_mutations(header, tmp_path):
+    """Mutate a foreign city's existence with terrain, distance and diplomacy fixed."""
+    import shutil
+    import subprocess
+
+    compiler = shutil.which("c++")
+    if not compiler:
+        pytest.skip("C++ compiler unavailable")
+    src = header.read_text()
+    start = src.index("if (pOC->plot()", src.index("bool hasKnownSeaDest = false"))
+    scan = src[start:src.index("break;", start) + len("break;")]
+    fixture = """
+    #include <cstddef>
+    struct City {
+        bool visible;
+        const City *plot() const { return this; }
+        bool isRevealed(int) const { return true; }
+        bool isVisible(int) const { return visible; }
+        bool isCoastal() const { return true; }
+        int getArea() const { return 1; }
+        int getX() const { return 5; }
+        int getY() const { return 0; }
+    };
+    int plotDistance(int, int, int x, int) { return x; }
+    int destinations(bool exists, bool visible) {
+        City city{visible};
+        const City *pOC = &city;
+        const int eTeam = 0, cx = 0, cy = 0, cityArea = 1;
+        const bool isCoastal = true;
+        bool hasKnownSeaDest = false, hasKnownLandDest = false;
+        for (int i = 0; i < int(exists); ++i) {
+    """ + scan + """
+        }
+        return 2 * hasKnownSeaDest + hasKnownLandDest;
+    }
+    int main() {
+        if (destinations(false, false) != destinations(true, false)) return 1;
+        if (destinations(false, true) != 0 || destinations(true, true) != 3) return 2;
+    }
+    """
+    exe = tmp_path / "trade_destinations"
     subprocess.run([compiler, "-std=c++11", "-x", "c++", "-", "-o", str(exe)],
                    input=fixture, text=True, check=True)
     subprocess.run([str(exe)], check=True)

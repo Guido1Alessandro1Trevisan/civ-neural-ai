@@ -4273,7 +4273,7 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                     }
                 }
             }
-            // 2) Met non-at-war revealed foreign cities (strict human FoW; NEVER call GetNumPotentialConnections!)
+            // 2) Only visible foreign cities can establish current trade destinations.
             if (!hasKnownSeaDest || !hasKnownLandDest) {
                 for (int pid = 0; pid < MAX_CIV_PLAYERS; ++pid) {
                     const PlayerTypes eOther = static_cast<PlayerTypes>(pid);
@@ -4285,7 +4285,7 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                     if (!kTeam.isHasMet(eOtherTeam) || kTeam.isAtWar(eOtherTeam)) continue;
                     int cLoop = 0;
                     for (const CvCity* pOC = kOther.firstCity(&cLoop); pOC != NULL; pOC = kOther.nextCity(&cLoop)) {
-                        if (pOC->plot() == NULL || !pOC->plot()->isRevealed(eTeam)) continue;
+                        if (pOC->plot() == NULL || !pOC->plot()->isVisible(eTeam)) continue;
                         const int d = plotDistance(cx, cy, pOC->getX(), pOC->getY());
                         if (isCoastal && pOC->isCoastal() && d <= 20) hasKnownSeaDest = true;
                         if (pOC->plot()->getArea() == cityArea && d <= 10) hasKnownLandDest = true;
