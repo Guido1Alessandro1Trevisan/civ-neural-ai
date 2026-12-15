@@ -135,6 +135,14 @@ WAR_LATE_PROBES: List[Tuple[int, str, int]] = [
     (960050, "Continents", 95),
     (991040, "Pangaea", 85),
 ]
+WAR_MID_LATE_PROBES: List[Tuple[int, str, int]] = [
+    (991022, "Pangaea", 60),
+    (960001, "Pangaea", 40),
+    (960003, "Archipelago", 40),
+    (960030, "Pangaea", 125),
+    (960050, "Continents", 95),
+    (991040, "Pangaea", 85),
+]
 PROBE_SETS: Dict[str, List[Tuple[int, str, int]]] = {
     "war_mid": WAR_MID_PROBES,
     "primary": DEFAULT_PROBES,
@@ -142,6 +150,7 @@ PROBE_SETS: Dict[str, List[Tuple[int, str, int]]] = {
     "war_t65": WAR_T65_PROBES,
     "war_t115": WAR_T115_PROBES,
     "war_late": WAR_LATE_PROBES,
+    "war_mid_late": WAR_MID_LATE_PROBES,
 }
 
 
