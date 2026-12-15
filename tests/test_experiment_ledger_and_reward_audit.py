@@ -704,3 +704,82 @@ def test_bug329_invalid_eval_rows_excluded_from_reward_routing_and_non_circular_
     res_circ = fc_eval.compute_reward_quality_and_routing(circ_rows)
     assert res_circ["shaping_vs_survival_auc"] == 1.0
     assert res_circ["shaping_vs_survival_non_circular_auc"] == 0.5
+
+
+def test_bug340_bug341_counterfactual_integrity_and_fleet_100p_min(tmp_path) -> None:
+    """Council #105 regression (Bugs #340/#341):
+    1. verify_loss_cause_counterfactual MUST reject cp_leak>0, mismatched opening context
+       (while allowing intentional engine_hash diffs), invalid audit, and duplicate keys.
+    2. fc_eval_fleet.merge_and_summarize MUST default official fleet promotion to min_paired_games=100
+       (refusing PROMOTE on an 18-pair panel when dev_ladder=False).
+    """
+    base = [
+        dict.fromkeys(fc_eval._PAIR_CONTEXT, "x")
+        | dict(
+            seed=i,
+            seat=0,
+            difficulty="king",
+            rc=0,
+            cp_leak=0,
+            official_ended=True,
+            summary_valid=True,
+            missing_audit=False,
+            unhandled=0,
+            neural_ownership_pct=100,
+            official_win=False,
+            non_time_win=False,
+            loss_cause="siege",
+        )
+        for i in range(18)
+    ]
+    cand = [dict(r, official_win=True, non_time_win=True, loss_cause="win") for r in base]
+
+    # Clean match with intentional engine_hash counterfactual diff MUST still verify
+    cand_eng = [dict(r, engine_hash="new_eng_sha") for r in cand]
+    assert fc_eval.verify_loss_cause_counterfactual(base, cand_eng, "siege", n_boot=300)["status"] == fc_eval.LOSS_CAUSE_CONFIDENCE_VERIFIED
+
+    # FoW leak, mismatched map/db/civ context, missing audit, or duplicate key MUST fail closed
+    for bad_patch in (
+        {"cp_leak": 1},
+        {"map": "Archipelago"},
+        {"db_hash": "other_db"},
+        {"missing_audit": True},
+        {"summary_valid": False},
+    ):
+        bad_cand = [dict(r, **bad_patch) for r in cand]
+        res = fc_eval.verify_loss_cause_counterfactual(base, bad_cand, "siege", n_boot=300)
+        assert res["status"] == fc_eval.LOSS_CAUSE_CONFIDENCE_REFUTED, f"Expected REFUTED for {bad_patch}, got {res}"
+        assert "INTEGRITY_FAIL" in res["reason"]
+
+    dup_cand = list(cand) + [dict(cand[0])]
+    res_dup = fc_eval.verify_loss_cause_counterfactual(base, dup_cand, "siege", n_boot=300)
+    assert res_dup["status"] == fc_eval.LOSS_CAUSE_CONFIDENCE_REFUTED
+    assert "duplicate_key" in res_dup["reason"]
+
+    # Bug #341: Official fleet merge_and_summarize (dev_ladder=False) must NOT promote on 18 pairs
+    shard = tmp_path / "fleet18.jsonl"
+    rows = [dict(r, arm="champion") for r in base] + [dict(r, arm="challenger") for r in cand]
+    shard.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    args = argparse.Namespace(
+        mode="sealed",
+        tag="bug341_18p_check",
+        checkpoint="cand.cvfc",
+        sealed=False,
+        dev_ladder=False,
+        fast=False,
+        no_record_fct1=True,
+        gate_metric="non_time_win",
+        target_difficulty="",
+        max_fair_drop_pp=None,
+        max_bankrupt_delta_turns=15.0,
+    )
+    out = fleet.merge_and_summarize(
+        [shard],
+        out_dir=tmp_path,
+        args=args,
+        wall_s=1.0,
+        fleet_used=["worker"],
+        experiment_ledger_path=tmp_path / "ledger.jsonl",
+    )
+    assert out["promotion_gate"]["verdict"] == "NO-PROMOTE"
+    assert out["promotion_gate"]["checks"]["min_paired_games"] == 100

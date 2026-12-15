@@ -297,7 +297,7 @@ def test_validate_engine_env_contract_accepts_valid_and_rejects_silent_noops() -
         "reposition_units",
         "buy_and_reposition",
     )
-    assert fleet.VALID_CIV5_FC_ENSEMBLE_MODES == ("prob", "logit")
+    assert fleet.VALID_CIV5_FC_ENSEMBLE_MODES == ("prob", "logit", "war_switch", "war_switch_tact")
 
     # Valid combinations pass cleanly (case-insensitive PLAN_BIAS, unbounded negative turns, boundary eps)
     for bias in ("", "none", "buy_defender", "reposition_units", "buy_and_reposition", "BUY_DEFENDER"):

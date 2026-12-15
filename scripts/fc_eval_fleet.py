@@ -2742,6 +2742,12 @@ def merge_and_summarize(
     champ_summary = fc_eval.summarize_arm_rows(champ_cp_rows) if champ_cp_rows else {}
     failure_modes = fc_eval.cluster_failure_modes(cand_cp_rows)
     dev_ladder = bool(getattr(args, "dev_ladder", False))
+    explicit_min_pairs = getattr(args, "min_paired_games", None)
+    fleet_min_paired_games = (
+        int(explicit_min_pairs)
+        if explicit_min_pairs is not None
+        else (fc_eval.DEFAULT_MIN_PAIRED_GAMES if dev_ladder else 100)
+    )
     gate = fc_eval.evaluate_promotion_gate(
         cand_cp_rows,
         champ_cp_rows if champ_cp_rows else None,
@@ -2749,6 +2755,7 @@ def merge_and_summarize(
         target_difficulty=(args.target_difficulty or None),
         max_fair_drop_pp=getattr(args, "max_fair_drop_pp", None),
         max_bankrupt_delta_turns=getattr(args, "max_bankrupt_delta_turns", 15.0),
+        min_paired_games=fleet_min_paired_games,
         dev_ladder=dev_ladder,
     )
     if futility_report is not None and futility_report.get("early_stop"):
@@ -3120,6 +3127,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         help="Max allowed Fair Prince win-rate drop in pp (default: 5.0pp, or 10.0pp at N<=18 under --dev-ladder)",
     )
     ap.add_argument("--max-bankrupt-delta-turns", type=float, default=15.0)
+    ap.add_argument(
+        "--min-paired-games",
+        type=int,
+        default=None,
+        help="Minimum paired games required for PROMOTE (default: 100 for official fleet promotion, 18 under --dev-ladder)",
+    )
     ap.add_argument(
         "--dev-ladder",
         action="store_true",

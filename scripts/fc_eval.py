@@ -1785,18 +1785,43 @@ def verify_loss_cause_counterfactual(
         raise ValueError("target_cause must be a non-empty loss_cause string")
 
     base_by_key: Dict[Tuple[str, int, int], Mapping[str, Any]] = {}
-    for r in baseline_games:
-        if r.get("rc", 0) != 0:
-            continue
-        base_by_key[_canonical_pair_key(r)] = r
-
     intv_by_key: Dict[Tuple[str, int, int], Mapping[str, Any]] = {}
-    for r in counterfactual_games:
-        if r.get("rc", 0) != 0:
-            continue
-        intv_by_key[_canonical_pair_key(r)] = r
+    integrity_errors: List[str] = []
 
+    def _index_arm(rows: Sequence[Mapping[str, Any]], label: str, out: Dict[Tuple[str, int, int], Mapping[str, Any]]) -> None:
+        for r in rows:
+            if r.get("rc", 0) != 0:
+                continue
+            if int(r.get("cp_leak", 0) or 0) != 0:
+                integrity_errors.append(f"{label}:cp_leak")
+            if r.get("missing_audit") is True:
+                integrity_errors.append(f"{label}:missing_audit")
+            if r.get("summary_valid") is False:
+                integrity_errors.append(f"{label}:summary_valid_false")
+            if int(r.get("unhandled", 0) or 0) != 0:
+                integrity_errors.append(f"{label}:unhandled")
+            if r.get("neural_ownership_pct") is not None and r.get("neural_ownership_pct") != 100:
+                integrity_errors.append(f"{label}:neural_ownership_pct")
+            k = _canonical_pair_key(r)
+            if k in out:
+                integrity_errors.append(f"{label}:duplicate_key")
+            out[k] = r
+
+    _index_arm(baseline_games, "baseline", base_by_key)
+    _index_arm(counterfactual_games, "counterfactual", intv_by_key)
+
+    # Opening/map context fields that must match across paired counterfactual games
+    # (intentionally excludes engine_hash so legitimate engine/policy code counterfactuals remain valid).
+    _CF_OPENING_FIELDS = ("map", "db_hash", "lua_hash", "major_civs", "major_leaders", "seat_civ", "seat_leader")
     shared_keys = sorted(set(base_by_key.keys()) & set(intv_by_key.keys()))
+    for k in shared_keys:
+        br = base_by_key[k]
+        ir = intv_by_key[k]
+        for field in _CF_OPENING_FIELDS:
+            if field in br or field in ir:
+                if br.get(field) != ir.get(field):
+                    integrity_errors.append(f"opening_context_mismatch:{field}")
+                    break
     seed_base_all: Dict[str, List[float]] = collections.defaultdict(list)
     seed_intv_all: Dict[str, List[float]] = collections.defaultdict(list)
     seed_base_target: Dict[str, List[float]] = collections.defaultdict(list)
@@ -1874,7 +1899,11 @@ def verify_loss_cause_counterfactual(
     # Bug #208: conditioning solely on baseline losses forces n10 == 0 inside the filtered subset,
     # allowing two equal-strength policies with complementary outcomes to mutually "verify" each
     # other. Require BOTH target-cause flip evidence AND unconditioned overall paired improvement.
-    if n_target_pairs == 0:
+    if integrity_errors:
+        status = LOSS_CAUSE_CONFIDENCE_REFUTED
+        uniq_errs = sorted(set(integrity_errors))
+        reason = f"INTEGRITY_FAIL({','.join(uniq_errs[:6])})"
+    elif n_target_pairs == 0:
         status = LOSS_CAUSE_CONFIDENCE_HYPOTHESIS
         reason = f"NO_PAIRED_GAMES_WITH_CAUSE({cause_norm})"
     elif (

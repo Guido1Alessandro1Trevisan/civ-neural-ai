@@ -330,7 +330,7 @@ def _frontier_ensemble(env):
         return {}
     paths = spec.split(":")
     mode = env.get("CIV5_FC_ENSEMBLE_MODE", "prob")
-    if mode not in ("prob", "logit") or len(paths) > 7 or not all(paths):
+    if mode not in ("prob", "logit", "war_switch", "war_switch_tact") or len(paths) > 7 or not all(paths):
         raise ValueError("invalid frontier ensemble")
     if [cert.sha_file(Path(p)) for p in paths] != pins.split(","):
         raise ValueError("frontier ensemble differs from the expected SHA-256 list")
@@ -347,6 +347,9 @@ def test_frontier_ensemble_pins_order_and_mode(tmp_path):
         _frontier_ensemble(config)
     env = dict(config, CIV5_FOW_TEST_ENSEMBLE_SHA256=",".join(map(cert.sha_file, members)))
     assert _frontier_ensemble(env) == config
+    for valid_mode in ("logit", "war_switch", "war_switch_tact"):
+        env_m = dict(env, CIV5_FC_ENSEMBLE_MODE=valid_mode)
+        assert _frontier_ensemble(env_m)["CIV5_FC_ENSEMBLE_MODE"] == valid_mode
     env["CIV5_FC_ENSEMBLE_WEIGHTS"] = ":".join(map(str, reversed(members)))
     with pytest.raises(ValueError, match="SHA-256"):
         _frontier_ensemble(env)
