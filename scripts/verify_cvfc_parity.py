@@ -46,7 +46,7 @@ from civ_ai.civ5.models.pure_civformer import (  # noqa: E402
 )
 
 
-def compile_cpp_binary(bin_path: Path) -> None:
+def compile_cpp_binary(bin_path: Path, *, v18: bool = False) -> None:
     src_path = REPO_ROOT / "cpp" / "tests" / "test_pure_civformer_cpp.cpp"
     inc_dir = REPO_ROOT / "cpp" / "policy"
     cmd = [
@@ -56,6 +56,7 @@ def compile_cpp_binary(bin_path: Path) -> None:
         "-Wall",
         "-Wextra",
         "-Werror",
+        *(["-I" + str(REPO_ROOT / "cpp/path2_staged/wave18-multi-victory")] if v18 else []),
         f"-I{inc_dir}",
         str(src_path),
         "-o",
@@ -89,10 +90,11 @@ def make_test_case(
     k_cands: int,
     map_w: int,
     sub_id: int,
+    d_world_in: int = D_WORLD_IN,
 ) -> Dict[str, torch.Tensor]:
     rng = np.random.default_rng(seed)
 
-    world_feat = rng.uniform(-1.0, 1.0, size=(L_WORLD, D_WORLD_IN)).astype(np.float32)
+    world_feat = rng.uniform(-1.0, 1.0, size=(L_WORLD, d_world_in)).astype(np.float32)
     world_type = np.zeros((L_WORLD,), dtype=np.uint8)
     world_mask = np.zeros((L_WORLD,), dtype=np.uint8)
     world_hex_qr = np.full((L_WORLD, 2), -1, dtype=np.int16)
@@ -187,9 +189,9 @@ def write_inputs_bin(path: Path, case: Dict[str, torch.Tensor]) -> None:
         fp.write(case["legal_mask"].numpy().astype("<u1").tobytes())
 
 
-def read_outputs_bin(path: Path, k_cands: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+def read_outputs_bin(path: Path, k_cands: int, d_model: int = D_MODEL) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     raw = path.read_bytes()
-    expected_floats = k_cands + N_PLANS + D_MEM + L_WORLD * D_MODEL
+    expected_floats = k_cands + N_PLANS + D_MEM + L_WORLD * d_model
     arr = np.frombuffer(raw, dtype="<f4")
     if arr.size != expected_floats:
         raise RuntimeError(f"Output float count mismatch: got {arr.size}, expected {expected_floats}")
@@ -199,7 +201,7 @@ def read_outputs_bin(path: Path, k_cands: int) -> Tuple[np.ndarray, np.ndarray, 
     logits = arr[:p0].copy()
     plan_probs = arr[p0:p1].copy()
     mem_next = arr[p1:p2].copy()
-    h_world = arr[p2:].reshape(L_WORLD, D_MODEL).copy()
+    h_world = arr[p2:].reshape(L_WORLD, d_model).copy()
     return logits, plan_probs, mem_next, h_world
 
 
@@ -226,7 +228,7 @@ def verify_model_parity(
     worst_mem = 0.0
 
     for seed, k_cands, map_w, sub_id in test_configs:
-        case = make_test_case(seed, k_cands, map_w, sub_id)
+        case = make_test_case(seed, k_cands, map_w, sub_id, model.d_world_in)
         in_path = Path(f"/tmp/parity_in_{name}_{k_cands}.bin")
         out_path = Path(f"/tmp/parity_out_{name}_{k_cands}.bin")
         write_inputs_bin(in_path, case)
@@ -239,7 +241,7 @@ def verify_model_parity(
         if res.returncode != 0:
             raise RuntimeError(f"C++ parity run failed ({name}, K={k_cands}): {res.stderr}")
 
-        cpp_logits, cpp_plan, cpp_mem, cpp_hw = read_outputs_bin(out_path, k_cands)
+        cpp_logits, cpp_plan, cpp_mem, cpp_hw = read_outputs_bin(out_path, k_cands, model.d_model)
 
         with torch.no_grad():
             py_hw, py_mem, py_plan = model.encode_world(
@@ -310,6 +312,8 @@ def verify_model_parity(
 def main() -> int:
     parser = argparse.ArgumentParser(description="Verify Python <-> C++ .cvfc v1 parity.")
     parser.add_argument("--tol", type=float, default=5e-5, help="Max absolute diff tolerance (default 5e-5)")
+    parser.add_argument("--v18-capacity", action="store_true",
+                        help="Also check staged v18 with legacy inputs and fresh wide and deep students")
     args = parser.parse_args()
 
     bin_path = Path("/tmp/test_pure_civformer_cpp")
@@ -336,6 +340,22 @@ def main() -> int:
         f"max|logit|={r_ds['max_logit_diff']:.3e}, max|H_world|={r_ds['max_hw_diff']:.3e}, "
         f"max|plan|={r_ds['max_plan_diff']:.3e}, max|mem|={r_ds['max_mem_diff']:.3e}"
     )
+    if args.v18_capacity:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            binary = Path(td) / "parity_v18"
+            compile_cpp_binary(binary, v18=True)
+            for name, model in (
+                ("v18_legacy", m_pure),
+                ("v18_wide", PureCivFormer(d_model=192, n_heads=6, d_world_in=32,
+                                            d_ffn_world=576, d_ffn_action=576)),
+                ("v18_deep", PureCivFormer(world_layers=5, action_layers=2, d_world_in=32)),
+            ):
+                if model is not m_pure:
+                    perturb_identity_params(model, seed=1001)
+                verify_model_parity(name, model, binary, Path(td) / f"{name}.cvfc", args.tol)
+        print("[PASS] v18 legacy, wide and deep parity")
     return 0
 
 

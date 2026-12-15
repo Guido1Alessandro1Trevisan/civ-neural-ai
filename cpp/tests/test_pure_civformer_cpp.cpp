@@ -515,7 +515,7 @@ void TestFCT1Recorder() {
 
 // Parity CLI mode invoked by scripts/verify_cvfc_parity.py:
 // Input binary layout:
-//   - world_feat[64][24] f32
+//   - world_feat[64][d_world_in] f32
 //   - world_type[64]     u8
 //   - world_mask[64]     u8
 //   - world_hex_qr[64][2] i16
@@ -557,7 +557,12 @@ int RunParityCli(const char* weightsPath, const char* inputsPath, const char* ou
     std::memset(initMem, 0, sizeof(initMem));
 
     bool ok = true;
-    ok = ok && (std::fread(snap.feat, sizeof(float), L_WORLD * D_W, fp) == L_WORLD * D_W);
+    // Staged v18 also accepts 24-column checkpoints but stores 32 floats per row.
+    const size_t dw = model.Header().d_world_in;
+    if (dw > sizeof(snap.feat[0]) / sizeof(float)) ok = false;
+    for (int i = 0; i < L_WORLD && ok; ++i) {
+        ok = std::fread(snap.feat[i], sizeof(float), dw, fp) == dw;
+    }
     ok = ok && (std::fread(snap.type_id, 1, L_WORLD, fp) == L_WORLD);
     ok = ok && (std::fread(snap.mask, 1, L_WORLD, fp) == L_WORLD);
     ok = ok && (std::fread(snap.hex_qr, sizeof(int16_t), L_WORLD * 2, fp) == L_WORLD * 2);
