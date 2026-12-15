@@ -2174,3 +2174,18 @@ def test_bug324_hold_complete_crn_groups_extends_non_prince_grace_deadline() -> 
     assert ready_crn is False
 
 
+
+
+def test_macro_exploration_survives_stream_merge(tmp_path):
+    shards = []
+    for i, eps in enumerate([0., .08]):
+        rows = _make_sample_records(episode_id=101+i, seed=321+i)
+        for row in rows:
+            row["behavior_macro_eps"] = eps
+        path = tmp_path / f"actor{i}.npz"
+        worker.pack_31key_batch_npz(rows, path)
+        shards.append(path)
+    merged = tmp_path / "batch.npz"
+    online_rl.merge_and_validate_npz_shards(shards, merged, observed_cp_leak=0)
+    with np.load(merged) as z:
+        np.testing.assert_allclose(z["behavior_macro_eps"], np.where(z["episode_id"] == 101, 0., .08))

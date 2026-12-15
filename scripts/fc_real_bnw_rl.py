@@ -281,10 +281,25 @@ def compute_awr_pg_row(
     return pg_row
 
 
+def _behavior_log_distribution(scaled: Any, mask: Any, uniform_eps: Optional[Any]) -> Any:
+    """Apply the actor's legal-only exploration after temperature scaling."""
+    import torch
+    import torch.nn.functional as F
+
+    lp = F.log_softmax(scaled.masked_fill(~mask, -1e9), dim=-1)
+    if uniform_eps is None:
+        return lp
+    eps = uniform_eps.detach().float().reshape(-1, 1)
+    count = mask.sum(-1, keepdim=True).clamp_min(1)
+    mixed = torch.logaddexp(lp + torch.log1p(-eps), torch.log(eps / count))
+    return mixed.masked_fill(~mask, -1e9)
+
+
 def compute_behavior_entropy_bonus(
     logits: Any,
     cand_mask: Any,
     behavior_temp: Optional[Any] = None,
+    uniform_eps: Optional[Any] = None,
 ) -> Tuple[Any, Any]:
     """Compute temperature-matched PPO entropy bonus & diagnostic behavior entropy (Bug #23).
 
@@ -303,7 +318,6 @@ def compute_behavior_entropy_bonus(
     reduces identically to standard `T = 1.0` entropy.
     """
     import torch
-    import torch.nn.functional as F
 
     lg_f = logits.float()
     cm_b = cand_mask.bool()
@@ -314,7 +328,7 @@ def compute_behavior_entropy_bonus(
     else:
         bt = None
         lg_eff = lg_f
-    lp_b = F.log_softmax(lg_eff.masked_fill(~cm_b, -1e9), dim=-1)
+    lp_b = _behavior_log_distribution(lg_eff, cm_b, uniform_eps)
     p_b = lp_b.exp()
     ent_row = -torch.where(cm_b, p_b * lp_b, torch.zeros_like(p_b)).sum(dim=-1)
     raw_beh_ent = ent_row.mean()
@@ -1124,15 +1138,29 @@ def critic_sidecar_path(cvfc_path: Union[str, Path]) -> Path:
     return Path(f"{cvfc_path}.critic.pt")
 
 
+def macro_uniform_eps(data: Mapping[str, Any], sid: Any) -> Optional[Any]:
+    """CivFullControlCore applies macro exploration only on research, build and purchase."""
+    import torch
+
+    if "behavior_macro_eps" not in data:
+        return None  # legacy batches
+    raw = np.asarray(data["behavior_macro_eps"], dtype=np.float32)
+    if raw.shape != tuple(sid.shape) or not np.all((raw >= 0.) & (raw <= .25)):
+        raise ValueError("Invalid behavior_macro_eps")
+    if not raw.any():
+        return None
+    return torch.from_numpy(raw).to(sid.device) * ((sid == 0) | (sid == 1) | (sid == 3))
+
+
 def compute_behavior_log_probs(
     logits: Any,
     cand_mask: Any,
     chosen_idx: Any,
     behavior_temp: Optional[Any] = None,
+    uniform_eps: Optional[Any] = None,
 ) -> Any:
-    """Compute exact temperature-matched chosen log-probs `log_softmax(logits / T)[a]` in FP32."""
+    """Chosen FP32 log probabilities including any recorded legal-action mixture."""
     import torch
-    import torch.nn.functional as F
 
     lg_f = logits.float()
     if behavior_temp is not None:
@@ -1140,7 +1168,7 @@ def compute_behavior_log_probs(
         scaled = lg_f / t_col
     else:
         scaled = lg_f
-    lp_beh = F.log_softmax(scaled.masked_fill(~cand_mask, -1e9), dim=-1)
+    lp_beh = _behavior_log_distribution(scaled, cand_mask, uniform_eps)
     return lp_beh.gather(1, chosen_idx.unsqueeze(1)).squeeze(1)
 
 
@@ -2526,6 +2554,10 @@ def pack_rl_batch_npz(samples: List[Dict[str, Any]], out_path: Path, max_cands: 
         save_kwargs["plan_probs"] = plan_probs_arr
     if beh_temp_arr is not None:
         save_kwargs["behavior_temp"] = beh_temp_arr
+    if any("behavior_macro_eps" in row for row in samples):
+        save_kwargs["behavior_macro_eps"] = np.asarray(
+            [row.get("behavior_macro_eps", 0.) for row in samples], dtype=np.float32
+        )
     np.savez(out_path, **save_kwargs)
     return {
         "path": str(out_path),
@@ -2816,6 +2848,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
         for idx_r, rec in enumerate(recs):
             rec["diff_id"] = did
             rec["behavior_temp"] = ep_temp_val
+            rec["behavior_macro_eps"] = float(f"{min(.25, max(0., args.macro_eps)):.4f}") if ep_temp_raw > 0 else 0.
             rec["cap_risk_20t_label"] = float(cap_lbls[idx_r])
             rec["cap_risk_20t_valid"] = bool(cap_vals[idx_r])
         all_recs.extend(recs)
@@ -5266,6 +5299,8 @@ def _join_rl_shards(shards: List[Dict[str, np.ndarray]]) -> Dict[str, np.ndarray
             arrays.setdefault("source_seed", []).append(shard["seed"])
         for key, value in shard.items():
             arrays.setdefault(key, []).append(value)
+    if "behavior_macro_eps" in arrays and len(arrays["behavior_macro_eps"]) != len(shards):
+        raise ValueError("Mixed shards with missing behavior_macro_eps provenance")
     rows = sum(map(len, arrays["sub_id"]))
     return {k: parts[0] if len(parts) == 1 else np.concatenate(parts, axis=0)
             for k, parts in arrays.items() if sum(map(len, parts)) == rows}
@@ -5604,6 +5639,10 @@ def cmd_train(args: argparse.Namespace) -> int:
     mw_arr = data["map_w"].astype(np.int64) if "map_w" in data else np.full((N,), 66, dtype=np.int64)
     map_w = int(np.bincount(np.maximum(mw_arr, 0)).argmax()) if N > 0 else 66
 
+    # PPO optimizes the same mixture that sampled actions. Preserve the explicitly
+    # off-policy target for CISPO and the unregularized imitation target for AWR.
+    eps_t = macro_uniform_eps(data, sid) if args.loss == "ppo" else None
+
     # Validate exact behavior old_logp BEFORE precompute when --use-behavior-logp is requested
     beh_lp_t: Optional[torch.Tensor] = None
     beh_valid_t: Optional[torch.Tensor] = None
@@ -5762,7 +5801,7 @@ def cmd_train(args: argparse.Namespace) -> int:
             lp_all = F.log_softmax(lg.masked_fill(~cm[sl], -1e9), dim=-1)
             init_lp_s = lp_all.gather(1, act[sl].unsqueeze(1)).squeeze(1)
             bt_se = behavior_temp_t[sl] if behavior_temp_t is not None else None
-            init_old_lp[sl] = compute_behavior_log_probs(lg, cm[sl], act[sl], bt_se)
+            init_old_lp[sl] = compute_behavior_log_probs(lg, cm[sl], act[sl], bt_se, eps_t[sl] if eps_t is not None else None)
             if is_dual_anchor:
                 # Dual-anchor reuses the two existing FP16 logit buffers with ZERO extra VRAM:
                 #   old_logits_ref    <- moving pi_{k-1} anchor (prev_cvfc or init_cvfc)
@@ -6386,7 +6425,7 @@ def cmd_train(args: argparse.Namespace) -> int:
                         cf[p_idx], cv[p_idx], cp[p_idx], cr[p_idx], cm[p_idx], map_w=map_w, use_sdpa=True,
                     )
                 p_bt = behavior_temp_t[p_idx] if behavior_temp_t is not None else None
-                p_lp_beh = compute_behavior_log_probs(p_lg.float(), cm[p_idx], act[p_idx], p_bt)
+                p_lp_beh = compute_behavior_log_probs(p_lg.float(), cm[p_idx], act[p_idx], p_bt, eps_t[p_idx] if eps_t is not None else None)
                 p_is = compute_clipped_is_ratio(
                     p_lp_beh,
                     old_lp[p_idx],
@@ -6591,9 +6630,9 @@ def cmd_train(args: argparse.Namespace) -> int:
                     probs = lp_all.exp()
                     new_lp = lp_all.gather(1, act[idx].unsqueeze(1)).squeeze(1)
                     bt_idx = behavior_temp_t[idx] if behavior_temp_t is not None else None
-                    new_lp_beh = compute_behavior_log_probs(lg_f, cm[idx], act[idx], bt_idx)
+                    new_lp_beh = compute_behavior_log_probs(lg_f, cm[idx], act[idx], bt_idx, eps_t[idx] if eps_t is not None else None)
                     ent = -torch.where(cm[idx], probs * lp_all, torch.zeros_like(probs)).sum(dim=-1).mean()
-                    ent_reg, beh_ent_raw = compute_behavior_entropy_bonus(lg_f, cm[idx], bt_idx)
+                    ent_reg, beh_ent_raw = compute_behavior_entropy_bonus(lg_f, cm[idx], bt_idx, eps_t[idx] if eps_t is not None else None)
                     is_out = compute_clipped_is_ratio(
                         new_lp_beh,
                         old_lp[idx],
@@ -7583,6 +7622,7 @@ def cmd_train(args: argparse.Namespace) -> int:
         "behavior_old_lp_stats": beh_logp_stats,
         "has_behavior_temp": has_behavior_temp,
         "behavior_temp_mean": round(float(behavior_temp_mean), 5),
+        "ppo_macro_mixture_rows": int((eps_t > 0).sum().item()) if eps_t is not None else 0,
         "step0_approx_kl": round(float(step0_approx_kl), 6),
         "step0_clip_fraction": round(float(step0_clip_fraction), 5),
         "step0_bptt_approx_kl": step0_bptt_approx_kl,

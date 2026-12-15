@@ -5448,6 +5448,8 @@ def parse_real_bnw_rl_metrics(
     fallback_stdout: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Extract normalized online-RL metrics & `out_cvfc` from `fc_real_bnw_rl.py --metrics-json`."""
+    from fc_referee_audit import ppo_step0_check
+
     fb = fallback_stdout or {}
     offline_val = metrics_data.get("offline_val") if isinstance(metrics_data.get("offline_val"), Mapping) else {}
     last_ep = metrics_data.get("last_epoch") if isinstance(metrics_data.get("last_epoch"), Mapping) else {}
@@ -5520,8 +5522,7 @@ def parse_real_bnw_rl_metrics(
                 offline_val.get("val_cap_risk_20t_auroc", metrics_data.get("val_cap_risk_auroc")),
             )
         ),
-        "step0_approx_kl": _coerce_finite_float(metrics_data.get("step0_approx_kl")),
-        "step0_clip_fraction": _coerce_finite_float(metrics_data.get("step0_clip_fraction")),
+        **ppo_step0_check(metrics_data),
         "out_critic_sidecar": str(metrics_data.get("out_critic_sidecar") or "").strip(),
         "rolled_back_to_epoch": rolled_back_to_epoch,
         "val_armd_sub_kl_1": _coerce_finite_float(
@@ -6588,6 +6589,7 @@ class OnlineRLLineage:
                 "pbrs_coef": self.config.pbrs_coef,
                 "pbrs_clip": self.config.pbrs_clip,
                 "plan_aux_coef": self.config.plan_aux_coef,
+                "macro_eps": self.config.macro_eps,
                 "cap_risk_aux_coef": self.config.cap_risk_aux_coef,
                 "preserve_bank": self.config.preserve_bank,
                 "space_bank": self.config.space_bank,
@@ -9965,6 +9967,57 @@ class OnlineRLLineage:
         health["is_r6"] = bool(is_r6)
         return health
 
+    def _quarantine_iteration(
+        self, next_iter: int, collected_tel: OnlineTelemetry, sig_health: Mapping[str, Any],
+    ) -> Dict[str, Any]:
+        reasons_list = [str(r) for r in (sig_health.get("reasons") or [])]
+        reasons_str = "; ".join(reasons_list) or "unknown_signal_health_violation"
+        q_msg = (
+            f"[online_rl] QUARANTINED by live Signal-Health Guard "
+            f"(lineage={self.config.lineage_id}, iter={next_iter}, "
+            f"profile={self.config.engine_profile}): {reasons_str}"
+        )
+        print(q_msg, file=sys.stderr, flush=True)
+        self.status = "QUARANTINED_SIGNAL_HEALTH"
+        self.halt_reason = f"signal_health_quarantine({reasons_str})"
+        quarantine_event: Dict[str, Any] = {
+            "event": "[online_rl] QUARANTINED by live Signal-Health Guard",
+            "message": q_msg,
+            "lineage_id": self.config.lineage_id,
+            "iteration": next_iter,
+            "status": self.status,
+            "decision": "quarantined",
+            "quarantined": True,
+            "halt_reason": self.halt_reason,
+            "engine_profile": self.config.engine_profile,
+            "signal_health_guard": sig_health,
+            "telemetry": collected_tel.to_dict(),
+            "ts": utc_now_iso(),
+        }
+        self.signal_health_quarantine = {
+            "event": quarantine_event["event"],
+            "message": q_msg,
+            "iteration": next_iter,
+            "reasons": reasons_list,
+            "metrics": dict(sig_health.get("metrics") or {}),
+            "ts": quarantine_event["ts"],
+        }
+        self._log_escalation_alert(
+            "QUARANTINED_SIGNAL_HEALTH",
+            q_msg,
+            details={
+                "iteration": next_iter,
+                "engine_profile": self.config.engine_profile,
+                "reasons": reasons_list,
+                "metrics": dict(sig_health.get("metrics") or {}),
+            },
+        )
+        self.history.append(quarantine_event)
+        append_jsonl(self.iterations_log_path, quarantine_event)
+        append_jsonl(self.telemetry_log_path, quarantine_event)
+        self.save_manifest_atomic()
+        return quarantine_event
+
     def run_single_iteration(self) -> Dict[str, Any]:
         """Execute one complete moving-anchor online RL iteration (collect -> train -> kill-switch -> VGS/outer-gate)."""
         next_iter = self.iteration + 1
@@ -10019,53 +10072,7 @@ class OnlineRLLineage:
         if not self.config.dry_run:
             sig_health = self._check_live_batch_signal_health(next_iter, collected_tel)
             if not sig_health.get("ok", True):
-                reasons_list = [str(r) for r in (sig_health.get("reasons") or [])]
-                reasons_str = "; ".join(reasons_list) or "unknown_signal_health_violation"
-                q_msg = (
-                    f"[online_rl] QUARANTINED by live Signal-Health Guard "
-                    f"(lineage={self.config.lineage_id}, iter={next_iter}, "
-                    f"profile={self.config.engine_profile}): {reasons_str}"
-                )
-                print(q_msg, file=sys.stderr, flush=True)
-                self.status = "QUARANTINED_SIGNAL_HEALTH"
-                self.halt_reason = f"signal_health_quarantine({reasons_str})"
-                quarantine_event: Dict[str, Any] = {
-                    "event": "[online_rl] QUARANTINED by live Signal-Health Guard",
-                    "message": q_msg,
-                    "lineage_id": self.config.lineage_id,
-                    "iteration": next_iter,
-                    "status": self.status,
-                    "decision": "quarantined",
-                    "quarantined": True,
-                    "halt_reason": self.halt_reason,
-                    "engine_profile": self.config.engine_profile,
-                    "signal_health_guard": sig_health,
-                    "telemetry": collected_tel.to_dict(),
-                    "ts": utc_now_iso(),
-                }
-                self.signal_health_quarantine = {
-                    "event": quarantine_event["event"],
-                    "message": q_msg,
-                    "iteration": next_iter,
-                    "reasons": reasons_list,
-                    "metrics": dict(sig_health.get("metrics") or {}),
-                    "ts": quarantine_event["ts"],
-                }
-                self._log_escalation_alert(
-                    "QUARANTINED_SIGNAL_HEALTH",
-                    q_msg,
-                    details={
-                        "iteration": next_iter,
-                        "engine_profile": self.config.engine_profile,
-                        "reasons": reasons_list,
-                        "metrics": dict(sig_health.get("metrics") or {}),
-                    },
-                )
-                self.history.append(quarantine_event)
-                append_jsonl(self.iterations_log_path, quarantine_event)
-                append_jsonl(self.telemetry_log_path, quarantine_event)
-                self.save_manifest_atomic()
-                return quarantine_event
+                return self._quarantine_iteration(next_iter, collected_tel, sig_health)
 
         # 2. Run moving-anchor learner step on GPU (anchor = pi_{k-1})
         trainer = self.train_step_fn or self._default_train_step
@@ -10101,6 +10108,15 @@ class OnlineRLLineage:
                 collected_tel,
                 self.config,
             )
+
+        # Apply the same P0 check before changing any checkpoint pointer or accepted count.
+        from fc_referee_audit import ppo_step0_mismatch
+
+        metrics = post_tel.extra.get("train_metrics") or {}
+        if ppo_step0_mismatch(metrics):
+            return self._quarantine_iteration(next_iter, post_tel, {
+                "ok": False, "reasons": ["PPO_STEP0_MISMATCH"], "metrics": metrics,
+            })
 
         # Capture initial pi_0 baselines on iter 1 (collected under step_init_cvfc=pi_0) if still unset
         if self.baseline_bankrupt_turns is None and _coerce_finite_float(post_tel.bankrupt_turns) is not None:
@@ -10612,6 +10628,10 @@ class OnlineRLLineage:
                         "rollbacks": self.rollbacks,
                         "consecutive_rollbacks": self.consecutive_rollbacks,
                     }
+
+                if not self.config.dry_run:
+                    from fc_eval import check_fleet_engine_fow
+                    check_fleet_engine_fow(self.engine_sha256)
 
                 # 2. Claim & start warm GPU VM first (unless --shared-gpu-queue defers GPU claim to train step)
                 gpu_node = parse_gpu_vm_spec(self.config.gpu_vm)

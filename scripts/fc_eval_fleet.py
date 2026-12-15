@@ -3251,6 +3251,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     args.binary = validate_binary_path(args.binary)
+    if not args.dry_run and Path(args.binary).is_file():
+        fc_eval.check_fleet_engine_fow(fc_eval.sha256_file(Path(args.binary)))
     req_seeds = range(int(args.seed_start), int(args.seed_start) + max(0, int(args.n_seeds)))
     if any(900001 <= s <= 900036 for s in req_seeds) and not args.sealed:
         raise SystemExit(

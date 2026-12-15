@@ -4562,3 +4562,25 @@ def test_v26_plan_macro_r6_profile_and_smdp_plan_cli():
 
 
 
+
+
+def test_macro_exploration_replays_actor_distribution_and_gradients():
+    # Rare legal action, a padded action with a high score, and a non-macro row.
+    lg = torch.tensor([[1., -2., 50.], [1., -2., 50.]], requires_grad=True)
+    mask = torch.tensor([[True, True, False]] * 2)
+    act = torch.ones(2, dtype=torch.long)
+    temp = torch.full((2,), .25)
+    eps = torch.tensor([.08, 0.])
+    probs = (lg[:, :2].double() / .25).softmax(-1)
+    target = (1 - eps[:, None].double()) * probs + eps[:, None].double() / 2
+    expected = target[:, 1].log()
+    plain = bnw_rl.compute_behavior_log_probs(lg, mask, act, temp)
+    assert abs((plain - expected)[0].item()) > 8
+    actual = bnw_rl.compute_behavior_log_probs(lg, mask, act, temp, eps)
+    bonus, raw = bnw_rl.compute_behavior_entropy_bonus(lg, mask, temp, eps)
+    entropy = -(target * target.log()).sum(1).mean()
+    torch.testing.assert_close(actual.double(), expected, atol=1e-6, rtol=1e-6)
+    assert raw.item() == pytest.approx(entropy.item(), abs=1e-6)
+    grad = torch.autograd.grad(actual.sum() + bonus, lg)[0]
+    ref = torch.autograd.grad(expected.sum() + entropy * .25, lg)[0]
+    torch.testing.assert_close(grad, ref, atol=1e-6, rtol=1e-6)

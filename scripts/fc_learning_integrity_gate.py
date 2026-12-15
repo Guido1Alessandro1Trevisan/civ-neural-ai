@@ -2175,6 +2175,23 @@ def check_highbatch_control() -> Dict[str, Any]:
     return {"ok": not reasons, "reasons": reasons, "metrics": {"games": len(jobs)}}
 
 
+def check_macro_behavior_replay() -> Dict[str, Any]:
+    """Compare PPO replay against the legal-action mixture sampled by the C++ actor."""
+    import torch
+
+    sid = torch.tensor([0, 1, 3, 11, 1])
+    eps = bnw_rl.macro_uniform_eps({"behavior_macro_eps": [.08] * 4 + [0.]}, sid)
+    logits = torch.tensor([[1., -2., 50.]] * 5)
+    mask = torch.tensor([[True, True, False]] * 5)
+    lp = bnw_rl.compute_behavior_log_probs(
+        logits, mask, torch.ones(5, dtype=torch.long), torch.full((5,), .25), eps
+    )
+    rare = 1. / (1. + math.exp(12.))
+    expected = torch.tensor([math.log(.92 * rare + .04)] * 3 + [math.log(rare)] * 2)
+    reasons = [] if torch.allclose(lp, expected, atol=1e-6, rtol=0) else ["macro replay mismatch"]
+    return {"ok": not reasons, "reasons": reasons}
+
+
 def check_credit_boundaries() -> Dict[str, Any]:
     """Check option timing, validation isolation and gradients on small real learner inputs."""
     import torch
@@ -2369,6 +2386,7 @@ def run_gate(
         "shard_metadata_pairing": check_shard_metadata_pairing(),
         "es_receipts": check_es_receipts(),
         "credit_boundaries": check_credit_boundaries(),
+        "macro_behavior_replay": check_macro_behavior_replay(),
         "online_partitions": check_online_partitions(),
         "highbatch_control": check_highbatch_control(),
         "sparse_reward_events": check_sparse_reward_events(),

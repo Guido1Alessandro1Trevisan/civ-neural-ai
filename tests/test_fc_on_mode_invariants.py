@@ -844,3 +844,41 @@ def test_bug353_council_find_latest_training_batch_includes_arb_rl(tmp_path) -> 
 
 
 
+
+
+def test_settler_site_spacing_ignores_hidden_city_mutations(tmp_path):
+    """Compile the production neighbour check with fixed revealed terrain and mutable city state."""
+    import shutil
+    import subprocess
+
+    compiler = shutil.which("c++")
+    if not compiler:
+        pytest.skip("C++ compiler unavailable")
+    src = EMPIRE_H.read_text()
+    start = src.index("if (pNbr", src.index("int revealedCitySites = 0"))
+    guard = src[start:src.index("}", start) + 1]
+    assert "tooClose = true" in guard
+    fixture = """
+    #include <cstddef>
+    struct Plot {
+        bool visible, city;
+        bool isRevealed(int) const { return true; }
+        bool isVisible(int) const { return visible; }
+        bool isCity() const { return city; }
+    };
+    bool blocked(Plot plot) {
+        Plot *pNbr = &plot;
+        int eTeam = 0;
+        bool tooClose = false;
+    """ + guard + """
+        return tooClose;
+    }
+    int main() {
+        if (blocked({false, false}) != blocked({false, true})) return 1;
+        if (blocked({true, false}) || !blocked({true, true})) return 2;
+    }
+    """
+    exe = tmp_path / "site_spacing"
+    subprocess.run([compiler, "-std=c++11", "-x", "c++", "-", "-o", str(exe)],
+                   input=fixture, text=True, check=True)
+    subprocess.run([str(exe)], check=True)

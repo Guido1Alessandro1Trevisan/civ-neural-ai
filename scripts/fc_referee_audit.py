@@ -348,6 +348,23 @@ def detect_architectural_ceilings(metrics_data: Mapping[str, Any], *, npz_stats:
     return breaches
 
 
+def ppo_step0_check(metrics: Mapping[str, Any]) -> Dict[str, Optional[float]]:
+    return {
+        "step0_approx_kl": _extract_top_num(metrics, "step0_approx_kl"),
+        "step0_clip_fraction": _extract_top_num(metrics, "step0_clip_fraction", "step0_clip_frac"),
+        "mean_ema_kl": _extract_num(metrics, "mean_ema_kl", "ema_kl"),
+    }
+
+
+def ppo_step0_mismatch(check: Mapping[str, Any]) -> bool:
+    ema = check.get("mean_ema_kl")
+    kl = check.get("step0_approx_kl")
+    clip = check.get("step0_clip_fraction")
+    return ema is not None and ema < .02 and (
+        (kl is not None and kl > .02) or (clip is not None and clip > .20)
+    )
+
+
 def audit_training_and_batch_invariants(
     repo_dir: Path, *, metrics_path: Optional[Path] = None, npz_path: Optional[Path] = None,
     tactical_stats: Optional[Mapping[str, Any]] = None, eval_cp_leak_rows: int = 0, max_npz_sample_rows: int = 50000,
@@ -379,14 +396,16 @@ def audit_training_and_batch_invariants(
         findings.append(_finding("MISSING_TRAINING_BATCH", "WARN", "INTEGRITY",
                                  f"No matching batch for {eff_metrics}. NPZ checks were unchecked."))
 
-    # PPO_STEP0_MISMATCH
     if metrics_data:
-        s0_kl = _extract_top_num(metrics_data, "step0_approx_kl")
-        s0_clip = _extract_top_num(metrics_data, "step0_clip_fraction", "step0_clip_frac")
-        ema_kl = _extract_num(metrics_data, "mean_ema_kl", "ema_kl")
-        telemetry["ppo_check"] = {"step0_approx_kl": s0_kl, "step0_clip_fraction": s0_clip, "mean_ema_kl": ema_kl}
-        if ema_kl is not None and ema_kl < 0.02 and ((s0_kl is not None and s0_kl > 0.02) or (s0_clip is not None and s0_clip > 0.20)):
-            findings.append(_finding("PPO_STEP0_MISMATCH", "P0", "PARADIGM", f"PPO_STEP0_MISMATCH: step0_kl={s0_kl}, step0_clip={s0_clip}, ema_kl={ema_kl}", hard_violation=True, evidence=telemetry["ppo_check"]))
+        check = ppo_step0_check(metrics_data)
+        telemetry["ppo_check"] = check
+        if ppo_step0_mismatch(check):
+            findings.append(_finding(
+                "PPO_STEP0_MISMATCH", "P0", "PARADIGM",
+                f"PPO_STEP0_MISMATCH: step0_kl={check['step0_approx_kl']}, "
+                f"step0_clip={check['step0_clip_fraction']}, ema_kl={check['mean_ema_kl']}",
+                hard_violation=True, evidence=check,
+            ))
 
     # NPZ batch inspection (VALUE_SUPPORT_CLAMP + SUBSYSTEM_POINTER_BLINDNESS + overflow telemetry)
     v_lo = _extract_num(metrics_data, "v_win_min")

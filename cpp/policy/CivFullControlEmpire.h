@@ -1729,7 +1729,7 @@ inline void RunResearch(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
             for (int dx = -3; dx <= 3; ++dx) {
                 for (int dy = -3; dy <= 3; ++dy) {
                     CvPlot* pPl = plotXYWithRangeCheck(cx, cy, dx, dy, 3);
-                    if (pPl == NULL || !pPl->isRevealed(eTeam) || pPl->isCity()) continue;
+                    if (pPl == NULL || !pPl->isVisible(eTeam) || pPl->isCity()) continue;
                     if (pPl->isOwned() && pPl->getOwner() != ePlayer) continue;
                     const ResourceTypes eRes = pPl->getResourceType(eTeam);
                     if (eRes == NO_RESOURCE) continue;
@@ -2203,7 +2203,8 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                     for (int sx = -3; sx <= 3 && !tooClose; ++sx) {
                         for (int sy = -3; sy <= 3 && !tooClose; ++sy) {
                             CvPlot* pNbr = plotXYWithRangeCheck(pSite->getX(), pSite->getY(), sx, sy, 3);
-                            if (pNbr != NULL && pNbr->isRevealed(eTeam) && pNbr->isCity()) {
+                            // Revealed terrain does not expose cities founded or razed in fog.
+                            if (pNbr != NULL && pNbr->isVisible(eTeam) && pNbr->isCity()) {
                                 tooClose = true;
                             }
                         }
@@ -2254,7 +2255,7 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                     }
                 }
             }
-            // 2) Met non-at-war revealed foreign cities (strict human FoW; NEVER call GetNumPotentialConnections!)
+            // 2) Met non-at-war visible foreign cities (strict human FoW; NEVER call GetNumPotentialConnections!)
             if (!hasKnownSeaDest || !hasKnownLandDest) {
                 for (int pid = 0; pid < MAX_CIV_PLAYERS; ++pid) {
                     const PlayerTypes eOther = static_cast<PlayerTypes>(pid);
@@ -2266,7 +2267,7 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                     if (!kTeam.isHasMet(eOtherTeam) || kTeam.isAtWar(eOtherTeam)) continue;
                     int cLoop = 0;
                     for (const CvCity* pOC = kOther.firstCity(&cLoop); pOC != NULL; pOC = kOther.nextCity(&cLoop)) {
-                        if (pOC->plot() == NULL || !pOC->plot()->isRevealed(eTeam)) continue;
+                        if (pOC->plot() == NULL || !pOC->plot()->isVisible(eTeam)) continue;
                         const int d = plotDistance(cx, cy, pOC->getX(), pOC->getY());
                         if (isCoastal && pOC->isCoastal() && d <= 20) hasKnownSeaDest = true;
                         if (pOC->plot()->getArea() == cityArea && d <= 10) hasKnownLandDest = true;

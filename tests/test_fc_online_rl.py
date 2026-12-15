@@ -3717,3 +3717,32 @@ def test_stream_run_namespace_isolates_engine_sha_and_gate0_tests_v26_space_conv
 
 
 
+
+
+def test_referee_mismatch_quarantines_before_hot_reload(tmp_path):
+    init = tmp_path / "init.cvfc"
+    init.write_bytes(b"original")
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="replay_mismatch", init_cvfc=str(init), work_dir=tmp_path / "work",
+        claims_dir=tmp_path / "claims", queue_path=tmp_path / "queue.jsonl",
+        ledger_path=tmp_path / "ledger.jsonl", min_decisions_per_update=10000, dry_run=True,
+    )
+
+    def collect(*args):
+        return online_rl.OnlineTelemetry(decisions=278037, games_completed=60, cp_leak=0)
+
+    def train(it, initial, anchor, out, tel, cfg):
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_bytes(b"candidate")
+        tel.extra["train_metrics"] = online_rl.parse_real_bnw_rl_metrics({
+            "step0_approx_kl": .081022, "step0_clip_fraction": .01124,
+            "last_epoch": {"mean_ema_kl": .004987},
+        })
+        return out, tel
+
+    loop = online_rl.OnlineRLLineage(cfg, collect_batch_fn=collect, train_step_fn=train)
+    event = loop.run_single_iteration()
+    assert event["decision"] == "quarantined"
+    assert "PPO_STEP0_MISMATCH" in loop.halt_reason
+    assert loop.accepted_steps == 0 and loop.current_cvfc == init
+    assert json.loads(loop.manifest_path.read_text())["history"][0]["telemetry"]["decisions"] == 278037

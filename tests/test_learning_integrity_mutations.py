@@ -2424,3 +2424,9 @@ def test_bug330_truncated_window_excludes_pre_and_post_window_events_and_diag() 
     assert r_post[11] == pytest.approx(0.0050, abs=1e-9)
     assert sum(r_post.values()) == pytest.approx(0.0050, abs=1e-9)
     assert diag_post["combat_kd_shaping"] == pytest.approx(0.0050, abs=1e-9)
+
+
+def test_gate_rejects_missing_actor_macro_mixture(monkeypatch):
+    monkeypatch.setattr(gate.bnw_rl, "macro_uniform_eps", lambda data, sid: None)
+    report = gate.run_gate()
+    assert "macro_behavior_replay" in report["failed_checks"]

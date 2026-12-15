@@ -270,6 +270,15 @@ def elo_from_winrate(p: float, eps: float = 1e-6) -> float:
 # ============================================================================
 # Hashing & Artifact Pinning
 # ============================================================================
+def check_fleet_engine_fow(engine_sha256: str) -> None:
+    """Old v17/v18b probes missed live city checks on remembered terrain."""
+    if engine_sha256 in {
+        "7572583055a31b8f3557cef4e84a4a9c8351876cf6cf2fb101af0e0173e90049",
+        "cbad3204d7184a8fde60f42c179ad732fb853e59a21069ad87a5963b595a8bc2",
+    }:
+        raise ValueError("FoW quarantine: rebuild and recertify settler-site visibility before fleet use")
+
+
 def sha256_file(path: Path) -> str:
     if not path.is_file():
         return ""

@@ -333,7 +333,7 @@ EXPECTED_31_KEYS: Tuple[str, ...] = (
     "world_rel_packed",
     "world_type",
 )
-OPTIONAL_EXTRA_KEYS: Tuple[str, ...] = ("behavior_temp", "world_len", "source_seed")
+OPTIONAL_EXTRA_KEYS: Tuple[str, ...] = ("behavior_temp", "world_len", "source_seed", "behavior_macro_eps")
 
 
 # ============================================================================
@@ -2559,6 +2559,7 @@ def pack_31key_batch_npz(
         "act_feat": af,
         "act_qr": aqr,
         "behavior_temp": beh_temp,
+        "behavior_macro_eps": np.asarray([s.get("behavior_macro_eps", 0.) for s in samples], dtype=np.float32),
         "cand_feat": cf,
         "cand_mask": cm,
         "cand_ptr": cp,
@@ -2710,8 +2711,7 @@ def run_one_game_job(
             }
         )
         job_macro_eps = max(0.0, min(0.25, float(job.get("macro_eps", 0.0) or 0.0)))
-        if job_macro_eps > 0.0:
-            env["CIV5_FC_MACRO_EPS"] = f"{job_macro_eps:.4f}"
+        env["CIV5_FC_MACRO_EPS"] = f"{job_macro_eps:.4f}"
         if str(job["opp_handicap"]) != "HANDICAP_PRINCE":
             env["CIV5_VARIANT_MASK"] = "1"
             env["CIV5_NN_OPPONENT_HANDICAP"] = str(job["opp_handicap"])
@@ -2992,6 +2992,7 @@ def run_one_game_job(
                     rec["ret"] = float(g_by_t[t_i])
                     rec["diff_id"] = did_i
                     rec["behavior_temp"] = ep_temp
+                    rec["behavior_macro_eps"] = float(env["CIV5_FC_MACRO_EPS"]) if float(env["CIV5_FC_TEMP"]) > 0 else 0.
                     rec["cap_risk_20t_label"] = float(cap_lbls[idx_r])
                     rec["cap_risk_20t_valid"] = bool(cap_vals[idx_r])
                     rec["cf_score"] = float(r_tot)

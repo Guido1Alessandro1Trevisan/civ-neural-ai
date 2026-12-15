@@ -297,7 +297,12 @@ def test_validate_engine_env_contract_accepts_valid_and_rejects_silent_noops() -
         "reposition_units",
         "buy_and_reposition",
     )
-    assert fleet.VALID_CIV5_FC_ENSEMBLE_MODES == ("prob", "logit", "war_switch", "war_switch_tact")
+    assert fleet.VALID_CIV5_FC_ENSEMBLE_MODES == (
+        "prob", "logit", "war_switch", "war_switch_tact", "critic_router", "critic_router_tact",
+    )
+    for mode in ("critic_router", "critic_router_tact"):
+        with pytest.raises(ValueError, match="CIV5_FC_CRITIC_ENCODER"):
+            fleet.validate_engine_env_contract({"CIV5_FC_ENSEMBLE_MODE": mode})
 
     # Valid combinations pass cleanly (case-insensitive PLAN_BIAS, unbounded negative turns, boundary eps)
     for bias in ("", "none", "buy_defender", "reposition_units", "buy_and_reposition", "BUY_DEFENDER"):
@@ -590,3 +595,15 @@ def test_bug338_renew_vm_claims_fallback_uses_claims_lock(tmp_path: Path, monkey
     claim_data = json.loads((claims_dir / "vm-x.json").read_text(encoding="utf-8"))
     assert claim_data["owner"] == "owner_b"
 
+
+
+@pytest.mark.parametrize("digest", [
+    "7572583055a31b8f3557cef4e84a4a9c8351876cf6cf2fb101af0e0173e90049",
+    "cbad3204d7184a8fde60f42c179ad732fb853e59a21069ad87a5963b595a8bc2",
+])
+def test_quarantined_engine_rejected_before_claims(tmp_path, monkeypatch, digest):
+    binary = tmp_path / "renamed-build"
+    binary.write_bytes(b"test")
+    monkeypatch.setattr(fleet.fc_eval, "sha256_file", lambda path: digest)
+    with pytest.raises(ValueError, match="FoW quarantine"):
+        fleet.main(["--binary", str(binary), "--checkpoint", "test.cvfc", "--out-dir", str(tmp_path)])
