@@ -2550,3 +2550,66 @@ def test_prewar_forecast_rejects_missing_terminal_outcomes(monkeypatch):
     for bad in (None, "false", 2):
         with pytest.raises(ValueError, match="loss100"):
             compare([r if r["loss100"] else dict(r, loss100=bad) for r in rows])
+
+
+def test_archived_plan_replay_requires_recorded_conditioning(monkeypatch):
+    """An episode's persisted PLAN can differ from the encoder's fresh softmax."""
+    torch = pytest.importorskip("torch")
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "experiments"))
+    import arb1323_plan_replay as replay
+
+    class PlanProbe:
+        def encode_world(self, *args, plan_probs_override=None, **kwargs):
+            fresh = torch.tensor([[0.9, 0.1]])
+            return (fresh if plan_probs_override is None else plan_probs_override), None, None
+
+        def score_actions(self, hidden, *args, **kwargs):
+            return hidden
+
+    data = {key: np.zeros((1, 64), dtype=np.int16) for key in replay.FIELDS}
+    data.update(world_rel_packed=np.zeros((1, 1024), dtype=np.uint8),
+                world_len=np.array([64]), map_w=np.array([66]),
+                cand_mask=np.ones((1, 2), dtype=bool), chosen_idx=np.array([1]),
+                behavior_temp=np.array([.22], dtype=np.float32),
+                plan_probs=np.array([[.25, .5]], dtype=np.float32))
+    model = PlanProbe()
+    recorded = -np.log1p(np.exp(-1 / (3 * .22)))
+    assert replay.score(model, data, True)[0] == pytest.approx(recorded, abs=1e-6)
+    assert abs(replay.score(model, data, False)[0] - recorded) > 1
+
+    original = model.encode_world
+
+    def drop_plan(*args, **kwargs):
+        kwargs.pop("plan_probs_override", None)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(model, "encode_world", drop_plan)
+    errors = np.zeros((2, 36, 64))
+    errors[0] = 1
+    assert replay.summarize(errors)["passed"]
+    errors[1, 0, 0] = abs(replay.score(model, data, True)[0] - recorded)
+    assert not replay.summarize(errors)["passed"]
+    errors[1, 0, 0] = 5e-5
+    assert not replay.summarize(errors)["passed"]
+    errors[1, 0, 0] = np.nan
+    with pytest.raises(ValueError, match="nonfinite"):
+        replay.summarize(errors)
+    with pytest.raises(ValueError, match="missing"):
+        replay.summarize(errors[:, :-1])
+
+
+def test_gradient_diagnostic_counts_time_win_and_blocks_inexact_replay(monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "experiments"))
+    import arb1322_pg_snr as diag
+
+    # Shard 16 contains a unanimous winning opening with one Time win.
+    wins = diag.official_wins(np.array([2, 2, 2, 1, 0, -1, 2, 1]))
+    assert wins.tolist() == [1, 1, 1, 1, 0, 0, 1, 1]
+    assert not diag.centred(wins, np.repeat([0, 1], 4))[:4].any()
+    for bad in (np.nan, 3, -2):
+        with pytest.raises(ValueError):
+            diag.official_wins(np.array([bad]))
+    diag.require_parity(4.99e-5)
+    for bad in (np.nan, np.inf, 5e-5, 6.21):
+        with pytest.raises(ValueError, match="parity"):
+            diag.require_parity(bad)
