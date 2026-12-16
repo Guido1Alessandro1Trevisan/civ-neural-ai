@@ -46,6 +46,7 @@ def extract(game):
     assert all(a[i][k] == b[i][k] for k in ("turn", "seat", "actor_id", "sub_id",
                                              "state_summary", "candidates"))
     counts = [0, 0]
+    threat = settler_only = 0
     last = {}
     observed = 0
     for x in b:
@@ -61,12 +62,19 @@ def extract(game):
             tag = ("FOCUS_FOOD", "FOCUS_PRODUCTION")[satellite]
             assert x["origin"] == "replay_script" and 0 <= x["chosen_idx"] < len(x["candidates"])
             assert x["candidates"][x["chosen_idx"]]["tag"] == tag
+            # Descriptive only. See the production-focus candidate construction
+            # in the staged v18 CivFullControlEmpire.h. Threat can overlap a settler.
+            if not satellite:
+                prod, = [c["feat"] for c in x["candidates"] if c["tag"] == "FOCUS_PRODUCTION"]
+                if prod[0] > 1:
+                    threat += int(prod[2] > .9)
+                    settler_only += int(prod[2] <= .9)
             counts[satellite] += 1
             last[x["actor_id"]] = x["turn"], tag
         else:
             assert x["origin"] == "neural"
     return dict(seed=seed, map=game["map"], orders=counts, observed=observed,
-                t50=[state(p) for p in (base, roles)])
+                threat=threat, settler_only=settler_only, t50=[state(p) for p in (base, roles)])
 
 
 def summarize(rows):
@@ -87,7 +95,9 @@ def summarize(rows):
     passes = (10*deltas["science"] >= totals["science"][0] and deltas["population"] > 0
               and min(deltas["cities"], deltas["military_units"]) >= 0
               and max(deltas["unhappy"], deltas["capital_lost"]) <= 0)
-    return dict(observed=sum(r["observed"] for r in rows),
+    return dict(threat=sum(r["threat"] for r in rows),
+                settler_only=sum(r["settler_only"] for r in rows),
+                observed=sum(r["observed"] for r in rows),
                 orders=list(map(sum, zip(*(r["orders"] for r in rows)))), t50=totals,
                 passed=passes)
 
