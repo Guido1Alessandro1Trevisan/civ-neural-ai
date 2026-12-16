@@ -1,0 +1,37 @@
+{
+  "stage": "Tested",
+  "verdict": "NO-PROMOTE",
+  "code_sha": "1873dc4fbc7889f2f26d5b79673fd53904b5e9d8",
+  "checks": {
+    "router": 0,
+    "reader": 0,
+    "focused": 0,
+    "plan": 0,
+    "verified": 0,
+    "staged": 0,
+    "gate1": 0,
+    "audit": 0,
+    "receipts": 0,
+    "independent": 0,
+    "gate0": 0,
+    "parity": 0
+  },
+  "treaty": "Bug #405. Three compiled probes reproduced forced peace after a failed build with zero commits. Canonical, v17 router and v18 now check white peace construction, remove the direct fallback and require a committed treaty that ends the war. All 24 cases per tree passed. Five outgoing major proposals in 192 archived H552 episodes through T100 provide no count of failed commits.",
+  "finance": {
+    "starts": 36,
+    "first_orders": 35,
+    "menus": 101,
+    "holds": 99,
+    "max_k": 19,
+    "hold_starts": 25,
+    "five_consecutive_holds": 3,
+    "median_cheapest_gold_share_on_hold": 0.5988,
+    "half_budget_or_less": 6,
+    "any_city_offer": 1,
+    "same_city_hold": 1,
+    "passed": false
+  },
+  "new_worker_usd": 0,
+  "new_games": 0,
+  "archive_sha256": "909f2a0cfb59de975b190329d22e9c3726dafe630797a1eb7e6247d43cdc6dc7"
+}
