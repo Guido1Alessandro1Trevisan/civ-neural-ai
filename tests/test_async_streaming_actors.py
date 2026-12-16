@@ -1764,7 +1764,8 @@ def test_p1_persistent_cursor_and_consumed_chunks_prevent_replay(tmp_path: Path)
         assert set(int(x) for x in np.unique(z2["episode_id"]).tolist()) == {9102}
 
 
-def test_p1_exact_subgroup_metric_pooling(tmp_path: Path) -> None:
+@pytest.mark.parametrize("missing", ["none", "partial", "all_unverified", "restaged"])
+def test_p1_exact_subgroup_metric_pooling(tmp_path: Path, missing: str) -> None:
     # 1. Verify worker.aggregate_telemetry emits all required subgroup sum & count fields
     chunk1_games = [
         {"rc": 0, "cp_leak": 0, "difficulty": "king", "map": "Pangaea.lua", "official_win": (i == 0), "seat_dows": (1 if i == 0 else 0), "bankrupt_turns": 4, "alive_t100": True, "t100_cities": 2.0, "t200_sci": 100.0}
@@ -1840,6 +1841,23 @@ def test_p1_exact_subgroup_metric_pooling(tmp_path: Path) -> None:
         **lineage._stream_vm_paths("civ5-rl-train-1"),
     }
     lineage._vm_pushed_policy["civ5-rl-train-1"] = (0, online_rl.sha256_file_full(ckpt_p))
+
+    if missing != "none":
+        # Reload local markers after restart. Today's VM cannot attest yesterday's files.
+        lineage._enable_remote_staging = True
+        markers = sorted(staging_dir.glob("*.json"))
+        for marker in markers if missing == "all_unverified" else markers[:1]:
+            data = json.loads(marker.read_text())
+            del data["engine_sha256"]
+            worker._write_json_atomic(marker, data)
+        if missing == "all_unverified":
+            lineage.engine_sha256 = "v25_3_unverified"
+        if missing == "restaged":
+            lineage._vm_engine_sha256["civ5-rl-train-1"] = bin_sha
+        with pytest.raises(RuntimeError, match="Missing verified engine_sha256"):
+            lineage._collect_streaming_iteration_batch(1, lineage.curriculum.current_mix(), ckpt_p, current_policy_iter=0)
+        assert not (work_dir / "iter_0001" / "batch.npz").exists()
+        return
 
     tel = lineage._collect_streaming_iteration_batch(1, lineage.curriculum.current_mix(), ckpt_p, current_policy_iter=0)
     # Exact pooled Prince T100 = 10.0 / 2 = 5.0 (NOT polluted by Chunk 1's King fallback of 2.0!)

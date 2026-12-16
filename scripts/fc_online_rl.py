@@ -486,6 +486,17 @@ def is_staged_stream_ready_for_merge(
     return eff_usable_dec >= int(poll_target_decisions)
 
 
+def verify_stream_engine_hashes(chunk_shas: Mapping[str, str], expected: str) -> None:
+    """Check the generating binary recorded for each selected shard, including carryover."""
+    for chunk, digest in chunk_shas.items():
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise RuntimeError(f"Missing verified engine_sha256 for streaming chunk {chunk}")
+        if digest != expected:
+            raise RuntimeError(
+                f"Streaming chunk {chunk} reported engine_sha256={digest[:16]} != expected {expected[:16]}"
+            )
+
+
 def select_streaming_chunks_for_merge(
     staged_entries: Sequence[Dict[str, Any]],
     *,
@@ -8164,9 +8175,6 @@ class OnlineRLLineage:
                     continue
 
                 cmeta.setdefault("vm_name", vm_name)
-                staged_vm_sha = self._vm_engine_sha256.get(vm_name, "")
-                if staged_vm_sha and not cmeta.get("engine_sha256"):
-                    cmeta["engine_sha256"] = staged_vm_sha
 
                 # P0 #4: Fatal cp_leak invariant checked IMMEDIATELY BEFORE policy_sha, lag filter, deletion, or decision count!
                 c_leak = int(cmeta.get("cp_leak", 0) or 0)
@@ -8748,7 +8756,8 @@ class OnlineRLLineage:
         chunk_shas: Dict[str, str] = {}
         for idx_c, cm in enumerate(selected_chunks):
             vn = str(cm.get("vm_name") or f"chunk_{idx_c}")
-            vsha = str(cm.get("engine_sha256") or self._vm_engine_sha256.get(vn) or "").strip()
+            # A restarted VM may now be running a different engine.
+            vsha = str(cm.get("engine_sha256") or "").strip()
             chunk_shas[f"{vn}#{idx_c}"] = vsha
         observed_shas = {s for s in chunk_shas.values() if s}
         if len(observed_shas) > 1:
@@ -8760,7 +8769,9 @@ class OnlineRLLineage:
             if (self.engine_sha256 and not self.engine_sha256.endswith("_unverified"))
             else ""
         )
-        if expected_batch_sha:
+        if self._enable_remote_staging:
+            verify_stream_engine_hashes(chunk_shas, expected_batch_sha)
+        elif expected_batch_sha:
             for ck, vsha in chunk_shas.items():
                 if vsha and vsha != expected_batch_sha:
                     raise RuntimeError(

@@ -2115,6 +2115,17 @@ def check_dagger_row_budgets() -> Dict[str, Any]:
 def check_online_partitions() -> Dict[str, Any]:
     """Exercise the 12-worker, K=4 batch configuration with two groups per host."""
     reasons = []
+    expected = "a" * 64
+    try:
+        online_rl.verify_stream_engine_hashes({"valid": expected}, expected)
+    except RuntimeError:
+        reasons.append("rejected a verified streaming engine")
+    for digest, pin in (("", expected), ("b" * 64, expected), (expected, "")):
+        try:
+            online_rl.verify_stream_engine_hashes({"valid": expected, "other": digest}, pin)
+        except RuntimeError:
+            continue
+        reasons.append("accepted unverified streaming engine")
     spec = {"difficulty_weights": {"king": 1.0}, "peaceful_archipelago_share": 0.0,
             "map_weights": {"Archipelago": .34, "Continents": .33, "Pangaea": .33}}
     seen = set()

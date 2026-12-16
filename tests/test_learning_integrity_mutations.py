@@ -2495,3 +2495,10 @@ def test_gate_rejects_scale_up_despite_map_collapse(monkeypatch):
 
     monkeypatch.setattr(fc_eval, "compute_reward_quality_and_routing", ignore_map_collapse)
     assert "map_collapse_routing" in gate.run_gate()["failed_checks"]
+
+
+def test_gate_rejects_skipping_empty_stream_engine_hashes(monkeypatch):
+    verify = online_rl.verify_stream_engine_hashes
+    monkeypatch.setattr(online_rl, "verify_stream_engine_hashes",
+                        lambda hashes, pin: verify({k: v for k, v in hashes.items() if v}, pin))
+    assert "accepted unverified streaming engine" in gate.check_online_partitions()["reasons"]
