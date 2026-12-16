@@ -1,0 +1,58 @@
+{
+  "stage": "Tested",
+  "verdict": "NO-PROMOTE",
+  "code_sha": "20dafa74dbabae015b0d3afec7a04184a5aa3869",
+  "checks": {
+    "router": 0,
+    "reader": 0,
+    "focused": 0,
+    "plan": 0,
+    "verified": 0,
+    "staged": 0,
+    "gate1": 0,
+    "gate0": 0,
+    "parity": 0
+  },
+  "regression": "Bug #410. All three hybrid modes in v17 and v18 picked the first peace candidate on every retry. With both options available they now ask for free peace first and select the public paid quote on a subsequent attempt in the same war. Both menu orders passed. Neural mode, cooldown and rival response are unchanged.",
+  "coverage": {
+    "sources": 36,
+    "episodes": 192,
+    "arms": {
+      "control": {
+        "episodes": 0,
+        "sources": 0,
+        "weighted_share": 0.0
+      },
+      "either": {
+        "episodes": 59,
+        "sources": 20,
+        "weighted_share": 0.375
+      },
+      "cash": {
+        "episodes": 43,
+        "sources": 17,
+        "weighted_share": 0.2881944444444444
+      },
+      "income": {
+        "episodes": 53,
+        "sources": 16,
+        "weighted_share": 0.2847222222222222
+      },
+      "first_retry": {
+        "episodes": 55,
+        "sources": 19,
+        "weighted_share": 0.3576388888888889
+      },
+      "complete": {
+        "episodes": 64,
+        "sources": 20,
+        "weighted_share": 0.40625
+      }
+    },
+    "passed": true
+  },
+  "interpretation": "Of 192 archived Deity episodes, 64 had complete windows. Assuming the war continues after a failed free request at +5, 59 had at least 40 gold or positive income at +8 or +11 across 20 of 36 sources. Equal-source coverage was 37.50% versus zero bids under free-only selection. The first retry alone covered 55 episodes (35.76%). Cash alone qualified in 43 (28.82%). Eligibility and acceptance are unknown.",
+  "new_games": 0,
+  "new_worker_usd": 0,
+  "dev_deity": "H580, pred_0368. Compute Engine rejected the compiler start with BILLING_DISABLED. No new binary, live certification, games or worker charge. Both benchmarks keep tight_awr_perm as a weight reference only. Dev-Deity remains due."
+}
