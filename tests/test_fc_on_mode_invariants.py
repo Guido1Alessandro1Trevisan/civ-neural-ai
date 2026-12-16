@@ -765,27 +765,27 @@ def test_rotating_audit3_v18_great_musician_requires_revealed_owner_fow() -> Non
 
 def test_bug352_peace_concession_pass2_budget_fow_guard() -> None:
     """Bug #352 (P0 FoW): FindPeaceDeal Pass-2 llTotalCityVal budget loop must filter
-    unrevealed rival cities (isRevealed(eMyTeam)) so mutating hidden enemy cities never
+    all out-of-sight cities, including previously revealed plots so mutating hidden enemy cities never
     changes iExtractCityId, iLossScore, gold/GPT asks, or SUB_DIPLOMACY_PROACTIVE cand_feat."""
     diplo_path = REPO_ROOT / "cpp" / "policy" / "CivFullControlDiplo.h"
     clean = _read_clean(diplo_path)
     idx = clean.find("int cLoop2 = 0;")
     assert idx >= 0, "Expected Pass-2 cLoop2 loop in cpp/policy/CivFullControlDiplo.h"
     loop_window = clean[idx : idx + 600]
-    assert "pLoopCity->plot()->isRevealed(eMyTeam)" in loop_window, (
-        "Bug #352 regression: FindPeaceDeal Pass-2 cLoop2 sums unrevealed rival cities"
+    assert "!pLoopCity->plot()->isVisible(eMyTeam)" in loop_window.split("GetCityValueForDeal")[0], (
+        "Bug #352 regression: FindPeaceDeal Pass-2 cLoop2 sums hidden rival cities"
     )
     # Differential oracle reproducing the pre-fix leak vs post-fix invariance
-    def _select_pass2_city(cities, loss_score: int, filter_revealed: bool) -> int:
+    def _select_pass2_city(cities, loss_score: int, filter_visible: bool) -> int:
         total = sum(
             c["comp_val"]
             for c in cities
-            if (not filter_revealed or c["revealed"]) and c["comp_val"] > 0
+            if (not filter_visible or c["visible"]) and c["comp_val"] > 0
         )
         budget = (total * (loss_score // 5)) // 100
         best_id, best_val = -1, 0
         for c in cities:
-            if c["capital"] or not c["revealed"]:
+            if c["capital"] or not c["visible"]:
                 continue
             if 0 < c["val"] < budget and c["val"] > best_val:
                 best_val = c["val"]
@@ -793,18 +793,18 @@ def test_bug352_peace_concession_pass2_budget_fow_guard() -> None:
         return best_id
 
     base_state = [
-        {"id": 1, "capital": True, "revealed": True, "comp_val": 1200, "val": 1200},
-        {"id": 2, "capital": False, "revealed": True, "comp_val": 500, "val": 500},
-        {"id": 3, "capital": False, "revealed": False, "comp_val": 4000, "val": 4000},
+        {"id": 1, "capital": True, "visible": True, "comp_val": 1200, "val": 1200},
+        {"id": 2, "capital": False, "visible": True, "comp_val": 500, "val": 500},
+        {"id": 3, "capital": False, "visible": False, "comp_val": 4000, "val": 4000},
     ]
     mutated_hidden = [
         base_state[0],
         base_state[1],
-        {"id": 3, "capital": False, "revealed": False, "comp_val": 100, "val": 100},
+        {"id": 3, "capital": False, "visible": False, "comp_val": 100, "val": 100},
     ]
     # Pre-fix (unfiltered) leaks hidden city mutation into candidate selection
     assert _select_pass2_city(base_state, 70, False) != _select_pass2_city(mutated_hidden, 70, False)
-    # Post-fix (revealed-only) is 100% invariant to unrevealed rival cities
+    # Post-fix (visible only) ignores hidden city values
     assert _select_pass2_city(base_state, 70, True) == _select_pass2_city(mutated_hidden, 70, True)
 
 
@@ -1007,3 +1007,143 @@ def test_peacetime_move_refreshes_world_before_next_menu(tmp_path, stage_name):
     subprocess.run([compiler, "-std=c++11", "-x", "c++", "-", "-o", str(exe)],
                    input=fixture, text=True, check=True)
     subprocess.run([str(exe)], check=True)
+
+
+def test_diplomacy_hidden_city_inputs(tmp_path):
+    """Run the canonical distance and peace loops with paired remembered cities."""
+    import subprocess
+
+    header = (POLICY_DIR / "CivFullControlDiplo.h").read_text()
+    start = header.index("inline int CapitalDistance(")
+    distance = header[start:header.index("\n}", start) + 2]
+    start = header.index("int iExtractCityId = -1;", header.index("inline PeaceDealProposal FindPeaceDeal"))
+    concessions = header[start:header.index("const int iTheirGoldRaw", start)]
+    src = tmp_path / "diplo.cpp"
+    src.write_text(r"""
+#include <algorithm>
+#include <climits>
+#include <cstdio>
+#include <cstdlib>
+int hiddenReads = 0;
+struct Plot {
+    bool visible;
+    bool isVisible(int) const { return visible; }
+    bool isRevealed(int) const { return true; }
+};
+struct CvCity {
+    int id, value;
+    Plot site;
+    bool capital;
+    const Plot* plot() const { return &site; }
+    bool isCapital() const { if (!site.visible) ++hiddenReads; return capital; }
+    int getX() const { return id; }
+    int getY() const { return 0; }
+    int GetID() const { return id; }
+};
+CvCity cities[] = {{0,0,{true},true}, {3,10,{false},true},
+                   {7,10,{false},false}, {9,25,{true},false}};
+struct CvPlayer {
+    int cap;
+    int getTeam() const { return 0; }
+    const CvCity* getCapitalCity() const { return cap < 0 ? NULL : cities + cap; }
+    int getNumCities() const { return 3; }
+    CvCity* firstCity(int* i) { *i = 1; return cities + *i; }
+    CvCity* nextCity(int* i) { return ++*i < 4 ? cities + *i : NULL; }
+} me{0}, rival{1};
+CvPlayer& GET_PLAYER(int) { return rival; }
+int plotDistance(int x, int, int y, int) { return std::abs(x-y); }
+struct Deal {
+    bool IsPossibleToTradeItem(int,int,int,int,int) { return true; }
+    int GetCityValueForDeal(CvCity* c, int, bool endangered, int, bool = false) {
+        if (!c->site.visible) ++hiddenReads;
+        return endangered && c->id == 9 ? INT_MAX : c->value;
+    }
+} kProbe, *pRivalDealAI = &kProbe;
+""" + distance + r"""
+int offer(int iLossScore) {
+    const int eMyTeam=0, eMyPlayer=0, eOther=1, TRADE_ITEM_CITIES=0;
+    const CvPlayer& kOther = rival;
+""" + concessions + r"""
+    return iExtractCityId;
+}
+int main() {
+    for (int i : {1,2,-1}) {
+        rival.cap = i;
+        std::printf("%d ", CapitalDistance(me, rival));
+    }
+    rival.cap = 1;
+    cities[2].value = INT_MAX;
+    for (int v : {10,500}) {
+        cities[1].value = v;
+        std::printf("%d ", offer(80));
+    }
+    cities[2].value = 10;
+    cities[2].capital = true;
+    cities[1].capital = false;
+    rival.cap = 2;
+    std::printf("%d ", offer(40));
+    rival.cap = 1;
+    cities[1].capital = true;
+    cities[2].capital = false;
+    std::printf("%d ", offer(40));
+    std::printf("%d ", hiddenReads);
+    cities[1].site.visible = true;
+    std::printf("%d %d ", CapitalDistance(me, rival), offer(80));
+    cities[2].site.visible = true;
+    std::printf("%d\n", offer(40));
+}
+""")
+    exe = tmp_path / "diplo"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++14", str(src), "-o", str(exe)], check=True)
+    values = list(map(int, subprocess.check_output([exe], text=True).split()))
+    assert values == [30, 30, 30, -1, -1, -1, -1, 0, 3, 9, 7], str(values)
+
+
+def test_diplomacy_hidden_city_count(tmp_path):
+    """Change only an unseen city's existence, then reveal the new city."""
+    import subprocess
+
+    header = (POLICY_DIR / "CivFullControlDiplo.h").read_text()
+    end = header.index("// 0. DIPLO_WAIT (always legal)")
+    start = header.rindex("cands.reserve(10);", 0, end) + len("cands.reserve(10);")
+    src = tmp_path / "count.cpp"
+    src.write_text(r"""
+#include <algorithm>
+#include <cstdio>
+#include <cmath>
+struct CvCity {
+    bool visible;
+    const CvCity* plot() const { return this; }
+    bool isVisible(int) const { return visible; }
+} cities[] = {{true}, {false}};
+struct Player {
+    int n;
+    int getNumCities() const { return n; }
+    const CvCity* firstCity(int* i) const { *i = 0; return cities; }
+    const CvCity* nextCity(int* i) const { return ++*i < n ? cities + *i : nullptr; }
+} kOther;
+namespace diplo_detail {
+    float ClampF(float v, float l, float h) { return std::max(l, std::min(v,h)); }
+}
+struct Candidate { float feat[16]; };
+int count() {
+    int eMyTeam=0, iWarTurns=0, iMetTurns=0;
+    bool bAtWar=false, bRivalDenUs=false, bWeDenRival=false, bDoF=false;
+    float fDistNorm=0, fMilRatio=1, fScoreRatio=1;
+""" + header[start:end] + r"""
+    Candidate c{};
+    fillSharedRivalFeats(c);
+    return std::lround(c.feat[14]*10);
+}
+int main() {
+    kOther.n=1;
+    std::printf("%d ", count());
+    kOther.n=2;
+    std::printf("%d ", count());
+    cities[1].visible=true;
+    std::printf("%d\n", count());
+}
+""")
+    exe = tmp_path / "count"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++14", str(src), "-o", str(exe)], check=True)
+    assert subprocess.check_output([exe], text=True).split() == ["1", "1", "2"]

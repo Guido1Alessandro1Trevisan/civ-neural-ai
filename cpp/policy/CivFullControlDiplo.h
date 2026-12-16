@@ -279,14 +279,14 @@ inline void FillDiploEmpireFeatures(const CvPlayer& kPlayer, float outFeat[EMPIR
                                           static_cast<float>(iAliveMajors > 0 ? iAliveMajors : 1));
 }
 
-// Strict human FoW: only compute exact CapitalDistance when kB's capital plot is revealed to kA!
+// A remembered plot does not establish which city is currently the capital.
 inline int CapitalDistance(const CvPlayer& kA, const CvPlayer& kB) {
     const CvCity* pCapA = kA.getCapitalCity();
     const CvCity* pCapB = kB.getCapitalCity();
     if (pCapA == NULL || pCapB == NULL || pCapB->plot() == NULL) {
         return 30;
     }
-    if (!pCapB->plot()->isRevealed(kA.getTeam())) {
+    if (!pCapB->plot()->isVisible(kA.getTeam())) {
         return 30;
     }
     return plotDistance(pCapA->getX(), pCapA->getY(), pCapB->getX(), pCapB->getY());
@@ -987,7 +987,8 @@ inline bool BuildPeaceDeal(PlayerTypes eMyPlayer,
     }
     if (prop.their_city_id >= 0) {
         CvCity* pCity = GET_PLAYER(eOther).getCity(prop.their_city_id);
-        if (pCity == NULL || pCity->isCapital() ||
+        if (pCity == NULL || pCity->plot() == NULL ||
+            !pCity->plot()->isVisible(GET_PLAYER(eMyPlayer).getTeam()) || pCity->isCapital() ||
             !kDealOut.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_CITIES, pCity->getX(), pCity->getY())) {
             return false;
         }
@@ -1050,18 +1051,18 @@ inline PeaceDealProposal FindPeaceDeal(const CvPlayer& kPlayer,
         CvDeal kProbe(eMyPlayer, eOther);
         kProbe.SetDuration(iDealDur);
 
-        // Optional non-capital revealed city extraction when winning decisively (mirrors CP thresholds)
+        // Optional visible non-capital city extraction when winning decisively (mirrors CP thresholds)
         int iExtractCityId = -1;
-        if (iLossScore > 25 && kOther.getNumCities() > 1) {
+        if (iLossScore > 25) {
             CvPlayer& kOtherMut = GET_PLAYER(eOther);
             int iBestCityVal = 0;
             int cLoop = 0;
-            // Pass 1: Endangered revealed non-capital city (iLossScore > 25)
+            // Pass 1: Endangered visible non-capital city (iLossScore > 25)
             for (CvCity* pLoopCity = kOtherMut.firstCity(&cLoop);
                  pLoopCity != NULL;
                  pLoopCity = kOtherMut.nextCity(&cLoop)) {
-                if (pLoopCity->isCapital() || pLoopCity->plot() == NULL) continue;
-                if (!pLoopCity->plot()->isRevealed(eMyTeam)) continue; // Strict human FoW
+                if (pLoopCity->plot() == NULL || !pLoopCity->plot()->isVisible(eMyTeam)) continue;
+                if (pLoopCity->isCapital()) continue;
                 if (!kProbe.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_CITIES, pLoopCity->getX(), pLoopCity->getY())) {
                     continue;
                 }
@@ -1078,7 +1079,8 @@ inline PeaceDealProposal FindPeaceDeal(const CvPlayer& kPlayer,
                 for (CvCity* pLoopCity = kOtherMut.firstCity(&cLoop2);
                      pLoopCity != NULL;
                      pLoopCity = kOtherMut.nextCity(&cLoop2)) {
-                    if (pLoopCity->plot() == NULL || !pLoopCity->plot()->isRevealed(eMyTeam)) continue; // Strict human FoW
+                    // Hidden city values must not affect the budget for a visible city.
+                    if (pLoopCity->plot() == NULL || !pLoopCity->plot()->isVisible(eMyTeam)) continue;
                     const int iCompVal = pRivalDealAI->GetCityValueForDeal(pLoopCity, eMyPlayer, false, iLossScore, /*bForCityComparison*/ true);
                     if (iCompVal > 0 && iCompVal != INT_MAX) {
                         llTotalCityVal += static_cast<long long>(iCompVal);
@@ -1089,8 +1091,8 @@ inline PeaceDealProposal FindPeaceDeal(const CvPlayer& kPlayer,
                 for (CvCity* pLoopCity = kOtherMut.firstCity(&cLoop3);
                      pLoopCity != NULL;
                      pLoopCity = kOtherMut.nextCity(&cLoop3)) {
-                    if (pLoopCity->isCapital() || pLoopCity->plot() == NULL) continue;
-                    if (!pLoopCity->plot()->isRevealed(eMyTeam)) continue; // Strict human FoW
+                    if (pLoopCity->plot() == NULL || !pLoopCity->plot()->isVisible(eMyTeam)) continue;
+                    if (pLoopCity->isCapital()) continue;
                     if (!kProbe.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_CITIES, pLoopCity->getX(), pLoopCity->getY())) {
                         continue;
                     }
@@ -1635,6 +1637,10 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
         std::vector<Candidate> cands;
         cands.reserve(10);
 
+        int visibleCities = 0, cityLoop = 0;
+        for (const CvCity* c = kOther.firstCity(&cityLoop); c; c = kOther.nextCity(&cityLoop)) {
+            if (c->plot() && c->plot()->isVisible(eMyTeam)) ++visibleCities;
+        }
         // Helper to populate shared rival-context features into slots [6..15]
         auto fillSharedRivalFeats = [&](Candidate& c) {
             c.feat[6]  = bAtWar ? 1.0f : 0.0f;
@@ -1645,7 +1651,7 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
             c.feat[11] = bRivalDenUs ? 1.0f : 0.0f;
             c.feat[12] = bWeDenRival ? 1.0f : 0.0f;
             c.feat[13] = bDoF ? 1.0f : 0.0f;
-            c.feat[14] = diplo_detail::ClampF(static_cast<float>(kOther.getNumCities()) / 10.0f, 0.0f, 2.0f);
+            c.feat[14] = diplo_detail::ClampF(static_cast<float>(visibleCities) / 10.0f, 0.0f, 2.0f);
             c.feat[15] = diplo_detail::ClampF(static_cast<float>(iMetTurns) / 50.0f, 0.0f, 2.0f);
         };
 
