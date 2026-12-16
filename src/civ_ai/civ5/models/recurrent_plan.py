@@ -795,7 +795,10 @@ def compute_smdp_plan_advantages(
     (matching `compute_decision_level_turn_gae`), detects `[PLAN]` revision boundaries:
       - Primary (when valid `plan_probs [N, P]` is provided and non-start unchanged turn
         fraction within the episode >= `persist_unchanged_min_frac` (0.25)):
-            `is_rev[b] = ep_start[b] | (max_c |plan_probs[b, c] - plan_probs[b-1, c]| > 1e-4)`
+            Split turns at each observed change between adjacent decision rows
+            (maximum absolute probability difference above plan_change_tol).
+            A mid-turn emergency starts a new option immediately. Two revisions
+            on one turn have zero elapsed time between them.
       - Fallback (legacy `.npz` without `plan_probs` or continuous EMA mode):
             `is_rev[b] = ep_start[b] | (turn[b] - last_rev_turn >= commit_interval)`
             `| (|at_war[b] - at_war[b-1]| > 1e-4) | (|n_cities[b] - n_cities[b-1]| > 1e-4)`
@@ -805,7 +808,7 @@ def compute_smdp_plan_advantages(
     For each option, K is elapsed game turns to the next revision, or through
     the final observed turn inclusive. Missing turns have zero observed reward.
       - `G_opt = sum_b gamma^(turn[b]-turn[start]) * r_b + gamma^K * V(next)`
-      - `A_opt = (G_opt - V(s_{b_m})) + nonterm * (gamma * lam_opt)^K * A_opt_{m+1}`
+      - `A_opt = (G_opt - V(s_{b_m})) + nonterm * gamma^K * lam_opt^max(1,K) * A_opt_{m+1}`
       - `opt_ret = A_opt + V(s_{b_m})` (identically equals `G_opt` when `lam_opt == 0.0`)
 
     Writes `opt_adv`, `opt_ret`, and `rev_mask = True` ONLY at `first_dec[b_m]`; all
@@ -928,59 +931,55 @@ def compute_smdp_plan_advantages(
     is_new[0] = True
     if n > 1:
         is_new[1:] = (ep_sorted[1:] != ep_sorted[:-1]) | (t_sorted[1:] != t_sorted[:-1])
-    bucket_starts = np.flatnonzero(is_new)
-    n_buckets = int(bucket_starts.size)
-
-    first_dec = np.empty((n_buckets,), dtype=np.int64)
-    b_ep = np.empty((n_buckets,), dtype=np.int64)
-    b_turn = np.empty((n_buckets,), dtype=np.int64)
-    b_rew = np.empty((n_buckets,), dtype=np.float64)
-    b_val = np.empty((n_buckets,), dtype=np.float64)
-    b_last_val = np.empty((n_buckets,), dtype=np.float64)
-    b_done = np.empty((n_buckets,), dtype=np.bool_)
-    b_plan: Optional[np.ndarray] = (
-        np.empty((n_buckets, pp_np.shape[1]), dtype=np.float64) if pp_np is not None else None
-    )
-    b_wf: Optional[np.ndarray] = (
-        np.empty((n_buckets, wf_emp_np.shape[1]), dtype=np.float64) if wf_emp_np is not None else None
-    )
-
-    for b in range(n_buckets):
-        s = int(bucket_starts[b])
-        e = int(bucket_starts[b + 1]) if (b + 1 < n_buckets) else n
-        orig_idxs = sort_idx[s:e]
-        first_dec[b] = int(orig_idxs[0])
-        b_ep[b] = int(ep_sorted[s])
-        b_turn[b] = int(t_sorted[s])
-        b_rew[b] = float(np.sum(r_np[orig_idxs]))
-        b_val[b] = float(v_np[orig_idxs[0]]) if value_agg == "first" else float(np.mean(v_np[orig_idxs]))
-        b_last_val[b] = float(v_np[orig_idxs[-1]])
-        b_done[b] = bool(np.any(d_np[orig_idxs]))
-        if b_plan is not None and pp_np is not None:
-            b_plan[b] = pp_np[orig_idxs[0]]
-        if b_wf is not None and wf_emp_np is not None:
-            b_wf[b] = wf_emp_np[orig_idxs[0]]
-
-    # Episode start boundaries (new episode_id OR immediately after a terminal done=True bucket)
-    ep_start = np.zeros((n_buckets,), dtype=np.bool_)
-    ep_start[0] = True
-    if n_buckets > 1:
-        ep_start[1:] = (b_ep[1:] != b_ep[:-1]) | b_done[:-1]
-
-    # Detect [PLAN] revision boundaries: primary bit-exact plan_probs vs fallback turn/FoW
-    # A held-out episode must never switch the revision rule for training.
-    ep_starts_idx = np.flatnonzero(ep_start)
-    is_rev = ep_start.copy()
-    if b_plan is not None:
-        row_valid = np.all(np.isfinite(b_plan), axis=-1) & (np.abs(b_plan.sum(axis=-1) - 1.0) < 0.1)
-    for lo, hi in zip(ep_starts_idx, [*ep_starts_idx[1:], n_buckets]):
-        if hi - lo <= 1:
-            continue
-        if b_plan is not None and row_valid[lo:hi].mean() > 0.9:
-            diff = np.max(np.abs(np.diff(b_plan[lo:hi], axis=0)), axis=-1)
-            if (diff <= tol_f).mean() >= persist_unchanged_min_frac:
-                is_rev[lo + 1:hi] = diff > tol_f
+    # Detect terminal turns before splitting. Some collectors repeat done
+    # on every decision of a terminal turn, including before a revision.
+    turns_start = np.flatnonzero(is_new)
+    turn_done = np.logical_or.reduceat(d_np[sort_idx], turns_start)
+    turn_ep = ep_sorted[turns_start]
+    starts = np.r_[True, (turn_ep[1:] != turn_ep[:-1]) | turn_done[:-1]]
+    episodes = np.flatnonzero(starts)
+    ep_rows = turns_start[episodes]
+    revisions = np.zeros(n, dtype=bool)
+    revisions[ep_rows] = True
+    persistent = np.zeros(len(episodes), dtype=bool)
+    if pp_np is not None:
+        # Classify persistence using the original turn starts only. Repeated
+        # rows within a turn must not make an EMA episode look persistent.
+        plans = pp_np[sort_idx]
+        valid = np.isfinite(plans).all(axis=1) & (np.abs(plans.sum(axis=1) - 1.) < .1)
+        for ei, (lo, hi) in enumerate(zip(episodes, [*episodes[1:], len(turns_start)])):
+            rows = turns_start[lo:hi]
+            if len(rows) < 2 or valid[rows].mean() <= .9:
                 continue
+            diff = np.max(np.abs(np.diff(plans[rows], axis=0)), axis=1)
+            if (diff <= tol_f).mean() < persist_unchanged_min_frac:
+                continue
+            persistent[ei] = True
+            start = rows[0]
+            stop = turns_start[hi] if hi < len(turns_start) else n
+            changes = np.max(np.abs(np.diff(plans[start:stop], axis=0)), axis=1)
+            revisions[start + 1:stop] = ((changes > tol_f) & valid[start:stop - 1]
+                                         & valid[start + 1:stop])
+
+    # Retain per-turn discounting but sum only rewards belonging to each
+    # contiguous plan segment. A change followed by a reversion still counts.
+    bucket_starts = np.flatnonzero(is_new | revisions)
+    n_buckets = len(bucket_starts)
+    first_dec = sort_idx[bucket_starts]
+    ends = np.r_[bucket_starts[1:], n]
+    b_turn = t_np[first_dec]
+    b_rew = np.add.reduceat(r_np[sort_idx], bucket_starts)
+    b_val = v_np[first_dec] if value_agg == "first" else (
+        np.add.reduceat(v_np[sort_idx], bucket_starts) / (ends - bucket_starts)
+    )
+    b_last_val = v_np[sort_idx[ends - 1]]
+    b_wf = wf_emp_np[first_dec] if wf_emp_np is not None else None
+    ep_starts_idx = np.searchsorted(bucket_starts, ep_rows)
+    terminated = turn_done[np.r_[episodes[1:], len(turns_start)] - 1]
+    is_rev = revisions[bucket_starts]
+    for ei, (lo, hi) in enumerate(zip(ep_starts_idx, [*ep_starts_idx[1:], n_buckets])):
+        if persistent[ei] or hi - lo <= 1:
+            continue
         has_war_col = b_wf is not None and (0 <= int(at_war_feat_idx) < b_wf.shape[1])
         has_cities_col = b_wf is not None and (0 <= int(cities_feat_idx) < b_wf.shape[1])
         last_rev_turn = int(b_turn[lo])
@@ -1006,7 +1005,6 @@ def compute_smdp_plan_advantages(
     rev_mask = np.zeros((n,), dtype=np.bool_)
 
     n_eps = int(ep_starts_idx.size)
-    gamma_lam = gamma_f * lam_f
 
     for ei in range(n_eps):
         ep_lo = int(ep_starts_idx[ei])
@@ -1015,7 +1013,7 @@ def compute_smdp_plan_advantages(
         if not rev_buckets:
             continue
         m_cnt = len(rev_buckets)
-        ep_terminated = bool(b_done[ep_hi - 1])
+        ep_terminated = bool(terminated[ei])
         next_a_opt = 0.0
         for m in range(m_cnt - 1, -1, -1):
             b_m = rev_buckets[m]
@@ -1029,7 +1027,10 @@ def compute_smdp_plan_advantages(
                         for b in range(b_m, b_next))
             if has_next:
                 g_opt = g_sum + disc * float(b_val[b_next])
-                a_opt = (g_opt - float(b_val[b_m])) + (gamma_lam ** k_len) * next_a_opt
+                # Zero elapsed turns still cross one option boundary. In
+                # particular lambda=0 must give a one-option TD target.
+                trace = disc * lam_f ** max(1, k_len)
+                a_opt = (g_opt - float(b_val[b_m])) + trace * next_a_opt
             elif bool(bootstrap_truncated) and not ep_terminated:
                 # Bug #38 fix: non-terminal truncated episode boundary bootstraps V(s_{T_end})
                 g_opt = g_sum + disc * float(b_last_val[ep_hi - 1])

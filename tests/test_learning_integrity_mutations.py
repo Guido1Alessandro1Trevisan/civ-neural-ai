@@ -2138,19 +2138,23 @@ def test_highbatch_gate_rejects_batch_duplication(monkeypatch):
 
 
 @pytest.mark.parametrize("mutation,expected", [
-    ("gap", "PLAN gap"), ("mask", "held-out PLAN"), ("plan", "critic-free"),
+    ("midturn", "mid-turn PLAN"), ("gap", "PLAN gap"), ("mask", "held-out PLAN"), ("plan", "critic-free"),
     ("scenario", "scenario validation"), ("cutoff", "CRN opening"),
     ("reward", "tech milestone"), ("clamp", "corrective gradient"),
 ])
 def test_credit_boundary_mutations(monkeypatch, mutation, expected):
     from civ_ai.civ5.models import recurrent_plan
-    if mutation in ("gap", "mask"):
+    if mutation in ("gap", "mask", "midturn"):
         original = recurrent_plan.compute_smdp_plan_advantages
 
         def broken_plan(rewards, values, turns, *args, **kwargs):
             if mutation == "gap":
                 turns = list(range(len(turns)))
             a, r, m = original(rewards, values, turns, *args, **kwargs)
+            if mutation == "midturn" and "plan_probs" in kwargs:
+                _, first, index = np.unique(turns, return_index=True, return_inverse=True)
+                kwargs["plan_probs"] = kwargs["plan_probs"][first[index]]
+                return original(rewards, values, turns, *args, **kwargs)
             if mutation == "mask" and "plan_probs" in kwargs:
                 m[1] = kwargs["plan_probs"][-1, 0] == .8
             return a, r, m

@@ -983,3 +983,19 @@ def test_bug223_cispo_lower_trust_region_prevents_neg_adv_kl_explosion():
     ).sum().backward()
     assert float(lg_above.grad[0, 2].item()) < -0.1, "Positive-adv CISPO gradient should remain active above 1+eps"
 
+
+
+@pytest.mark.parametrize("agg", ["first", "mean"])
+def test_plan_midturn_revision_credits_exact_decision(agg):
+    from civ_ai.civ5.models.recurrent_plan import compute_smdp_plan_advantages
+
+    # Two revisions at T3, the second reverts before T4. T4 is terminal
+    # with a final emergency. Repeated done flags describe the whole turn.
+    p = np.array([[.8, .2], [.2, .8]])
+    a, r, m = compute_smdp_plan_advantages(
+        [1., 2., 3., 4., 5., 6.], [0., .2, .3, .4, .5, .6],
+        [1, 3, 3, 3, 4, 4], [0, 0, 0, 0, 1, 1],
+        plan_probs=p[[0, 0, 1, 0, 0, 1]], gamma=.5, lam_opt=0., value_agg=agg)
+    np.testing.assert_array_equal(m, [1, 0, 1, 1, 0, 1])
+    np.testing.assert_allclose(r, [1 + .25*(2+.3), 0, 3+.4, 4+.5*(5+.6), 0, 6])
+    np.testing.assert_allclose(a, [1.575, 0, 3.1, 6.4, 0, 5.4])

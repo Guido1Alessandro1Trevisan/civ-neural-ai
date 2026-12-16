@@ -2212,6 +2212,12 @@ def check_credit_boundaries() -> Dict[str, Any]:
                          commit_interval=interval, lam_opt=1., gamma=DEFAULT_GAMMA_TURN)
         if not math.isclose(ret[0], DEFAULT_GAMMA_TURN ** 105, abs_tol=1e-6):
             reasons.append(f"PLAN gap discount at interval {interval}")
+    # A mid-turn emergency commits immediately. The next turn continues
+    # that plan and cannot collect a second revision credit.
+    _, ret, mask = plan([1., 2., 4., 8.], [0.] * 4, [0, 1, 1, 2], [0, 0, 0, 1],
+                        plan_probs=np.array([[.9, .1]] * 2 + [[.1, .9]] * 2), gamma=.5)
+    if not np.array_equal(mask, [1, 0, 1, 0]) or not np.allclose(ret, [2., 0., 8., 0.]):
+        reasons.append("mid-turn PLAN revision credit")
     masks = []
     for q in (.8, .1):
         _, _, mask = plan([0.] * 4, [0.] * 4, [1, 2, 1, 2], [0, 1, 0, 1], [10, 10, 20, 20],
