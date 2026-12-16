@@ -1770,6 +1770,19 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
                 }
             }
         }
+        // The hybrid ranks the peace action, not its terms. Ask for free
+        // first. If the war continued after our request, allow the current
+        // public quote. Ignore requests made before this war began.
+        if (chosenIdx >= 0 && cands[chosenIdx].id == DIPLO_PROPOSE_PEACE) {
+            const int last = cd.last_peace_prop_turn[iSeat][iOther];
+            const bool retry = last >= 0 && last >= iTurn - iWarTurns;
+            for (size_t ci = 0; ci < cands.size(); ++ci) {
+                if (cands[ci].id == DIPLO_PROPOSE_PEACE && cands[ci].x == (retry ? 1 : 0)) {
+                    chosenIdx = static_cast<int>(ci);
+                    break;
+                }
+            }
+        }
         if (chosenIdx < 0) {
             chosenIdx = brain.SelectCandidate(ctx, cands);
         }

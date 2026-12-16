@@ -1672,3 +1672,70 @@ int main() {
         assert sorted(prices[:3]) == [3, 6, 10], row
         assert sorted(prices[3:5]) == [3, 10]
         assert prices[5:] == [6, 0]
+
+
+@pytest.mark.parametrize("tree", ["wave17-bm1-criticrouter", "wave18-multi-victory"])
+def test_hybrid_peace_retry_can_select_paid_terms(tree, tmp_path):
+    """Exercise all three staged priority loops, without the neural fallback."""
+    import subprocess
+
+    header = (REPO_ROOT / "cpp/path2_staged" / tree / "CivFullControlDiplo.h").read_text()
+    start = header.index("int chosenIdx = -1;", header.index("// 1. DIPLO_PROPOSE_PEACE"))
+    selector = header[start:header.index("if (chosenIdx < 0)", start)]
+    src = tmp_path / "hybrid.cpp"
+    src.write_text(r"""
+#include <cstdio>
+#include <vector>
+enum { DIPLO_WAIT, DIPLO_PROPOSE_PEACE, DIPLO_DECLARE_WAR, DIPLO_PROPOSE_LUXURY_SWAP,
+       DIPLO_PROPOSE_RESEARCH_AGREEMENT, DIPLO_BRIBE_WAR, DIPLO_PROPOSE_DOF,
+       DIPLO_PROPOSE_EMBASSY, NO_RESOURCE=-1, MAX_MAJOR_CIVS=2 };
+using PlayerTypes = int;
+struct Candidate { int id,x; };
+int mode, iWarTurns;
+struct CvPlayer {
+    bool isAlive() const { return true; }
+    int getTeam() const { return 1; }
+    int GetMilitaryMight() const { return 1; }
+    int calculateGoldRate() const { return 8; }
+    CvPlayer* GetTreasury() { return this; }
+    int GetGold() { return 100; }
+    int GetExcessHappiness() { return 2; }
+} kPlayer, kOther;
+const CvPlayer& GET_PLAYER(int) { return kPlayer; }
+struct Team {
+    bool isHasMet(int) { return true; }
+    bool isAtWar(int) { return true; }
+    int GetNumTurnsAtWar(int) { return iWarTurns; }
+} kMyTeam;
+namespace diplo_detail { float CoarseMilitaryAdvisorRatio(int,int) { return 1.f; } }
+namespace CivFC { namespace path2 {
+int GetDiploMode() { return mode; }
+struct Genome { float diplo_sell_lux, diplo_ra_min_gold, diplo_peace_outnumbered, diplo_never_self_dow; };
+Genome GetGenome() { return {1,200,1,1}; }
+}}
+int choose(int last, int age, std::vector<Candidate> cands) {
+    int iTurn=50, iSeat=0, iOther=1, eOtherTeam=1;
+    iWarTurns=age;
+    struct { int last_peace_prop_turn[1][2]; } cd{};
+    cd.last_peace_prop_turn[0][1]=last;
+    struct { bool valid; int our_lux; } luxProp{};
+    struct { bool valid,target_at_war_with_us; int our_gpt,our_gold,cost_score; } bribeProp{};
+""" + selector + r"""
+    return chosenIdx < 0 ? -2 : cands[chosenIdx].x;
+}
+int main() {
+    Candidate wait{DIPLO_WAIT,-1}, free{DIPLO_PROPOSE_PEACE,0}, paid{DIPLO_PROPOSE_PEACE,1};
+    for (mode=0; mode<=3; ++mode) {
+        for (auto menu : {std::vector<Candidate>{wait,free,paid}, {wait,paid,free}}) {
+            printf("%d %d %d %d %d %d %d\n", mode, choose(-1000,15,menu),
+                   choose(47,15,menu), choose(30,15,menu), choose(47,8,menu),
+                   choose(47,15,{wait,free}), choose(47,15,{wait,paid}));
+        }
+    }
+}
+""")
+    exe = tmp_path / "hybrid"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++11", str(src), "-o", str(exe)], check=True)
+    rows = subprocess.check_output([exe], text=True).splitlines()
+    assert rows == ["0 -2 -2 -2 -2 -2 -2"] * 2 + [
+        f"{mode} 0 1 0 {1 if mode == 1 else -1} 0 1" for mode in (1, 2, 3) for _ in range(2)]
