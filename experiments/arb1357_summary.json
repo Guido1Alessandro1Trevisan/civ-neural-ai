@@ -1,0 +1,76 @@
+{
+  "stage": "Tested",
+  "verdict": "NO-PROMOTE",
+  "code_sha": "17cf3bfeeb00e4f87163576fe98a8a7c224d1153",
+  "checks": {
+    "router": 0,
+    "reader": 0,
+    "focused": 0,
+    "plan": 0,
+    "verified": 0,
+    "staged": 0,
+    "gate1": 0,
+    "gate0": 0,
+    "parity": 0
+  },
+  "fixed_offers": "Bug #406. With bilateral legality fixed, changing only the rival reply switched five offers to zero in three compiled probes. Canonical, v17 router and v18 now defer acceptance until execution for embassies, research agreements, defensive pacts and both border offers. A refusal committed nothing. Either illegal side suppressed every offer. Archived controls showed 16 embassy proposals on 11/36 starts through T50, all selected. Suppressed offers are unknown.",
+  "exposure": {
+    "archived_starts": 36,
+    "one_or_more": 11,
+    "offered": {
+      "diplo_propose_embassy": 16
+    },
+    "chosen": {
+      "diplo_propose_embassy": 16
+    },
+    "starts": {
+      "diplo_propose_embassy": 11
+    }
+  },
+  "contact": {
+    "starts": 36,
+    "calls": 30,
+    "multiple_contacts": 22,
+    "timely": 10,
+    "reachable": 8,
+    "hits": 4,
+    "uniform_expected": 4.45,
+    "p_upper": 0.8222222222222222,
+    "passed": false
+  },
+  "enumeration": {
+    "draws": 2160,
+    "hits": 4,
+    "mean": "89/20",
+    "tail": "37/45",
+    "histogram": {
+      "4": 800,
+      "5": 656,
+      "6": 264,
+      "7": 52,
+      "3": 384,
+      "8": 4
+    }
+  },
+  "purchase": {
+    "units": 148,
+    "trees": 3,
+    "db_sha256": "82ee8a7d0e9688e3d76ed51f5f682665ab39247012d7839cb7e68a05827da786",
+    "gold": {
+      "excluded": [
+        "UNIT_INQUISITOR",
+        "UNIT_MISSIONARY"
+      ],
+      "flagged": [],
+      "archaeologist_passes": true
+    },
+    "faith": {
+      "excluded": [],
+      "flagged": [],
+      "archaeologist_passes": true
+    }
+  },
+  "new_worker_usd": 0,
+  "new_games": 0,
+  "archive_sha256": "567e8bc78383ac7d8bdd8024b0579e7ff5f0b3bbdee5bddc38985fd1200594ef"
+}
