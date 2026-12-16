@@ -934,3 +934,71 @@ def test_naval_trade_destinations_ignore_hidden_city_mutations(header, tmp_path)
     subprocess.run([compiler, "-std=c++11", "-x", "c++", "-", "-o", str(exe)],
                    input=fixture, text=True, check=True)
     subprocess.run([str(exe)], check=True)
+
+
+def test_v17_peacetime_move_refreshes_world_before_next_menu(tmp_path):
+    """Replay the v17 movement hook and cache with empty hostile lists and no threat delta."""
+    import shutil
+    import subprocess
+
+    compiler = shutil.which("c++")
+    if not compiler:
+        pytest.skip("C++ compiler unavailable")
+    stage = REPO_ROOT / "cpp/path2_staged/wave17-bm1-criticrouter"
+    src = (stage / "CivFullControlUnits.h").read_text()
+    start = src.index("const CvUnit* pMovedU", src.index("const CombatAction eDoneAct"))
+    stop = src.index(";", src.index("NotifyWorldUnitMoved(", start)) + 1
+    net = (stage / "CivFullControlNet.h").read_text()
+    callback = net[net.index("void OnUnitMoved("):net.index("void MarkEntityDead(")]
+    fixture = """
+    #include <vector>
+    #include <cstddef>
+    namespace v24_config {
+        bool enabled;
+        bool IsV26SpaceConvEnabled() { return enabled; }
+    }
+    struct Cache {
+        int moves_since_encode = 0;
+        enum { CLEAN, DIRTY_ENEMY_REVEALED_4, DIRTY_MOVE_CAP_8 };
+        int dirty = CLEAN;
+        void MarkDirty(int reason) { dirty = reason; }
+    """ + callback + """
+    };
+    struct CvUnit {
+        int x, y;
+        int getX() const { return x; }
+        int getY() const { return y; }
+        const CvUnit* plot() const { return this; }
+        const CvUnit* getUnit(int) const { return this; }
+    };
+    struct Threats {
+        std::vector<int> unitEntries, cityEntries;
+        int EstimateThreat(const CvUnit*, int) { return 0; }
+        void Rebuild(int, int) {}
+    };
+    bool refresh(bool v26SpaceConv, int x, int y, bool hostile, int eDoneAct) {
+        v24_config::enabled = v26SpaceConv;
+        const int ePlayer=0, eTeam=0, uid=1317, prevX=45, prevY=17, ACT_SWAP_UNIT=1;
+        CvUnit kPlayer{x,y};
+        Threats threatMap;
+        if (hostile) threatMap.unitEntries.push_back(1);
+        Cache cache;
+        auto NotifyWorldUnitMoved = [&](int, bool reveal, bool immediate) {
+            cache.OnUnitMoved(reveal, immediate);
+        };
+    """ + src[start:stop] + """
+        return cache.dirty != Cache::CLEAN;
+    }
+    int main() {
+        if (!refresh(true, 46, 18, false, 0)) return 1;
+        if (!refresh(true, 45, 18, false, 0)) return 2;
+        if (refresh(true, 45, 17, false, 0)) return 3;
+        if (refresh(false, 46, 18, false, 0)) return 4;
+        if (!refresh(true, 45, 17, true, 0)) return 5;
+        if (!refresh(true, 45, 17, false, 1)) return 6;
+    }
+    """
+    exe = tmp_path / "move_refresh"
+    subprocess.run([compiler, "-std=c++11", "-x", "c++", "-", "-o", str(exe)],
+                   input=fixture, text=True, check=True)
+    subprocess.run([str(exe)], check=True)

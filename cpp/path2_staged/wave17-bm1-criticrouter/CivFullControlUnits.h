@@ -7280,8 +7280,9 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
             if (eDoneAct == ACT_MOVE || eDoneAct == ACT_PARADROP || eDoneAct == ACT_SWAP_UNIT || eDoneAct == ACT_AIR_REBASE) {
                 const CvUnit* pMovedU = kPlayer.getUnit(uid);
                 bool revealedEnemy4 = false;
-                if (pMovedU != NULL && pMovedU->plot() != NULL &&
-                    (pMovedU->getX() != prevX || pMovedU->getY() != prevY)) {
+                const bool moved = pMovedU != NULL && pMovedU->plot() != NULL &&
+                    (pMovedU->getX() != prevX || pMovedU->getY() != prevY);
+                if (moved) {
                     // P0-1 Fix: Compare post-move radius-4 threat against PRE-MOVE radius-4 threat
                     // on the destination plot (before rebuilding threatMap with newly uncovered FoW),
                     // so revealedEnemy4 triggers ONLY when a NEW enemy actually appears within 4 hexes!
@@ -7291,8 +7292,11 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                     revealedEnemy4 = (postMoveThreat4 > preMoveThreat4);
                 }
                 const bool hasVisibleEnemies = (!threatMap.unitEntries.empty() || !threatMap.cityEntries.empty());
-                const bool combatRefresh = (v26SpaceConv && (hasVisibleEnemies || eDoneAct == ACT_SWAP_UNIT));
-                NotifyWorldUnitMoved(ePlayer, revealedEnemy4, combatRefresh);
+                // A peaceful move can expose neutral occupants that change the next
+                // legal menu without changing the hostile threat map. Refresh both
+                // the actor position and visible entities before scoring that menu.
+                const bool refreshNow = v26SpaceConv && (moved || hasVisibleEnemies || eDoneAct == ACT_SWAP_UNIT);
+                NotifyWorldUnitMoved(ePlayer, revealedEnemy4, refreshNow);
             } else if (eDoneAct == ACT_MELEE_ATTACK || eDoneAct == ACT_RANGE_ATTACK ||
                        eDoneAct == ACT_AIR_STRIKE || eDoneAct == ACT_NUKE) {
                 threatMap.MarkDirty();
