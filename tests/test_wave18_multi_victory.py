@@ -79,10 +79,11 @@ def test_v18_strict_fow_and_opt_in_guards():
     assert "V18CsGiftUncapCacheSlot() = -1;" in diplo
     assert "diplo_detail::ShouldOfferCSGoldGift(" in diplo
 
-    # Great Musician revealed capital pathing gated behind v18 flag
+    # Great Musician revealed territory pathing gated behind v18 flag
     assert 'std::getenv("CIV5_FC_V18_CULTURE_OBS")' in units
     assert "V18CultureObsCacheSlot()  = -1;" in units
-    assert "pOCap->plot()->isRevealed(eTeam)" in units
+    assert "tile->getRevealedOwner(eTeam)" in units
+    assert "pOCap->plot()->isRevealed(eTeam)" not in units
 
 
 def test_v17_to_v18_zero_regression_upgrade_and_step1_gradients(tmp_path):

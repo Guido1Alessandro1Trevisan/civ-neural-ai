@@ -752,16 +752,15 @@ def test_rotating_audit3_cs_diplo_refreshes_world_encode_cache() -> None:
 
 
 def test_rotating_audit3_v18_great_musician_requires_revealed_owner_fow() -> None:
-    """Observation-integrity FoW regression: v18 Great Musician Concert Tour pathing must verify
-    getRevealedOwner(eTeam) == eOther (or direct visibility) on revealed rival capitals so capital
-    relocation under Fog of War is never leaked."""
+    """Remembered territory must never be selected via a hidden capital pointer."""
     units_path = REPO_ROOT / "cpp" / "path2_staged" / "wave18-multi-victory" / "CivFullControlUnits.h"
     clean = _read_clean(units_path)
-    idx = clean.find('moveTag = "GMU_CONCERT_TOUR"')
-    assert idx >= 0
-    window = clean[max(0, idx - 600) : idx]
-    assert "pOCap->plot()->getRevealedOwner(eTeam) == eOther" in window
-    assert "UnitsDetail::IsPlotVisible(pOCap->plot(), eTeam)" in window
+    start = clean.index("const bool useTerritory = UnitsDetail::IsV18CultureObsEnabled()")
+    tour = clean[start:clean.index('moveTag = "GMU_CONCERT_TOUR"', start)]
+    assert tour.index("allowed[iOther] = true") < tour.index("kOther.getCapitalCity()")
+    assert "UnitsDetail::IsPlotVisible(pOCap->plot(), eTeam)" in tour
+    assert tour.index("!tile->isRevealed(eTeam)") < tour.index("tile->getRevealedOwner(eTeam)")
+    assert "!allowed[owner]" in tour
 
 
 def test_bug352_peace_concession_pass2_budget_fow_guard() -> None:

@@ -5366,6 +5366,8 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                 }
             } else if (kInfo.GetDefaultUnitAIType() == UNITAI_MUSICIAN && pUnit->GetTourismBlastStrength() > 0) {
                 // Great Musician Concert Tour (#33): march toward met foreign civ with Open Borders or at war!
+                const bool useTerritory = UnitsDetail::IsV18CultureObsEnabled();
+                bool allowed[MAX_MAJOR_CIVS] = {};
                 int bestDist = 999999;
                 for (int iOther = 0; iOther < MAX_MAJOR_CIVS; ++iOther) {
                     const PlayerTypes eOther = static_cast<PlayerTypes>(iOther);
@@ -5375,20 +5377,37 @@ inline void RunGreatPeople(CvPlayer& kPlayer,
                     const bool canEnter = GET_TEAM(kOther.getTeam()).IsAllowsOpenBordersToTeam(eTeam) ||
                                           GET_TEAM(eTeam).isAtWar(kOther.getTeam());
                     if (!canEnter) continue;
+                    if (useTerritory) {
+                        allowed[iOther] = true;
+                        continue;
+                    }
+                    // Legacy mode only targets a currently visible capital.
                     const CvCity* pOCap = kOther.getCapitalCity();
-                    const bool capKnown = (pOCap != NULL && pOCap->plot() != NULL) &&
-                        (UnitsDetail::IsPlotVisible(pOCap->plot(), eTeam) ||
-                         (UnitsDetail::IsV18CultureObsEnabled() &&
-                          pOCap->plot()->isRevealed(eTeam) &&
-                          pOCap->plot()->getRevealedOwner(eTeam) == eOther));
-                    if (!capKnown) continue;
+                    if (pOCap == NULL || !UnitsDetail::IsPlotVisible(pOCap->plot(), eTeam)) continue;
                     const int d = plotDistance(curX, curY, pOCap->getX(), pOCap->getY());
                     if (d < bestDist) {
                         bestDist = d;
                         pGoal = pOCap->plot();
-                        moveTag = "GMU_CONCERT_TOUR";
                     }
                 }
+                if (useTerritory) {
+                    // A tour needs foreign territory. Remembered ownership says nothing
+                    // about the current capital. Break equal distances by plot index.
+                    const int count = GC.getMap().numPlots();
+                    for (int i = 0; i < count; ++i) {
+                        const CvPlot* tile = GC.getMap().plotByIndex(i);
+                        if (tile == NULL || !tile->isRevealed(eTeam)) continue;
+                        const int owner = static_cast<int>(tile->getRevealedOwner(eTeam));
+                        if (owner < 0 || owner >= MAX_MAJOR_CIVS || !allowed[owner]) continue;
+                        if (tile->isWater() || tile->isMountain()) continue;
+                        const int d = plotDistance(curX, curY, tile->getX(), tile->getY());
+                        if (d > 0 && d < bestDist) {
+                            bestDist = d;
+                            pGoal = tile;
+                        }
+                    }
+                }
+                if (pGoal != NULL) moveTag = "GMU_CONCERT_TOUR";
             } else if (kInfo.GetBaseHurry() > 0) {
                 // Great Engineer: move to capital if rushing Wonder/Spaceship, OR walk out to plant a Manufactory (#33)!
                 const CvCity* pCap = kPlayer.getCapitalCity();

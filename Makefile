@@ -58,6 +58,7 @@ verify: zero-torch-check hypotheses-check
 		tests/test_rl_differential_oracle.py \
 		tests/test_rl_production_learner_oracle.py \
 		tests/test_fc_on_mode_invariants.py \
+		tests/test_v18_concert_fow.py \
 		tests/test_path2_action_integrity.py \
 		tests/test_threat_map_fow.py \
 		tests/test_path2_luxury_fow.py \
