@@ -389,6 +389,24 @@ def test_eval_control_budget_referee_confounders_kd_mirage_mcnemar_and_reserve(t
     assert d["statistical_power"]["paired_mcnemar"][0]["rescued"] == 10
     assert d["statistical_power"]["paired_mcnemar"][0]["mcnemar_p"] < 0.01
     assert d["promotion_readiness"]["L2_training_incumbent_ready"] is True
+    # An L2 result must never exempt the director from the hard floor.
+    for balance, expected in ((15.0, False), (20.0, True), (184.8342, True)):
+        (runs / "budget_state.json").write_text(json.dumps({
+            "total_budget_usd": 1550.0, "remaining_budget_usd": balance, "reserve_floor_usd": 20.0
+        }))
+        result = spec.digest_eval_control_budget_referee(tmp_path, runs, registry_db=db)
+        assert result["promotion_readiness"]["L2_training_incumbent_ready"]
+        budget = result["budget_compliance"]
+        assert budget["reserve_262_compliant"] is expected
+        assert budget["hard_floor_compliant"] is expected
+        assert budget["spendable_usd"] == max(0.0, round(balance - 20.0, 4))
+        assert any(a["code"] == "HARD_RESERVE_FLOOR_BREACH" for a in result["alerts"]) != expected
+        line = spec._format_one_specialist_line("eval_control_budget_referee", {"digest": result})
+        assert f"floor=$20.0 floor_ok={expected}" in line
+    (runs / "budget_state.json").write_text(json.dumps({"effective_spend_usd": 1530.0001}))
+    derived = spec.digest_eval_control_budget_referee(tmp_path, runs, registry_db=db)
+    assert derived["budget_compliance"]["hard_floor_compliant"] is False
+    (runs / "budget_state.json").write_text(json.dumps({"remaining_budget_usd": 240.0}))
     # Former $262 reserve unlocked by owner; remaining=240 stays compliant while remaining=15 breaches $20 floor
     (runs / "eval_paired" / "eval_games.jsonl").unlink()
     d_ok = spec.digest_eval_control_budget_referee(tmp_path, runs, registry_db=db)
@@ -400,7 +418,7 @@ def test_eval_control_budget_referee_confounders_kd_mirage_mcnemar_and_reserve(t
     )
     d_breach = spec.digest_eval_control_budget_referee(tmp_path, runs, registry_db=db)
     assert d_breach["budget_compliance"]["reserve_262_compliant"] is False
-    assert any(a["code"] == "RESERVE_262_BREACH_WITHOUT_L2_METHOD" for a in d_breach["alerts"])
+    assert any(a["code"] == "HARD_RESERVE_FLOOR_BREACH" for a in d_breach["alerts"])
 
 
 def test_event_trigger_deduplication_llm_failover_and_atomic_dossiers(tmp_path: Path) -> None:

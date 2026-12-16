@@ -25,7 +25,7 @@ Each of the 4 specialists uses a two-layer architecture:
       4. `eval_control_budget_referee`: Inspects `EXPERIMENT_LEDGER.jsonl`, `scientific_registry.db`,
          `budget_state.json`, and active/finished/queued wave manifests for single-variable
          confounder discipline, pooled K/D vs ratio-mean integrity, paired McNemar / Wilson power,
-         3-tier L1/L2/L3 promotion readiness, and `$10/$25/$50/$262` reserve compliance.
+         3-tier L1/L2/L3 promotion readiness, and compliance with the hard reserve floor.
   - Layer 2 — Bounded Event-Gated Read-Only LLM Pass (optional; reuses
     `fc_council_runner.default_council_agent_runner`, rotating `claude`/`codex`/`agy`):
       - Fires ONLY when a concrete trigger changes (new eval artifact, new `engine_sha256` / every
@@ -1422,7 +1422,7 @@ def digest_eval_control_budget_referee(
     *,
     registry_db: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Layer 1: Audit confounders, pooled K/D integrity, statistical power, L1/L2/L3 & $10/$25/$50/$262 budget."""
+    """Layer 1: Audit confounders, pooled K/D integrity, statistical power, L1/L2/L3 & the hard reserve floor."""
     ledger_path = runs_dir / "EXPERIMENT_LEDGER.jsonl"
     reg_path = registry_db or (runs_dir / "scientific_registry.db")
     budget_path = runs_dir / "budget_state.json"
@@ -1696,30 +1696,29 @@ def digest_eval_control_budget_referee(
     )
     l3_ready = promoted_count > 0 and (n_eval >= 72 and eval_wins > 0 and (win_ci[0] or 0.0) >= 0.15)
 
-    # 5. $10 / $25 / $50 / $262 Reserve Compliance
+    # 5. Hard reserve compliance is independent of promotion readiness.
     total_cap = _safe_float(budget_state.get("total_budget_usd")) or 1550.0
     reserve_floor = _safe_float(budget_state.get("reserve_floor_usd")) or BUDGET_TIERS_USD["hard_reserve_floor"]
     remaining = _safe_float(budget_state.get("remaining_budget_usd"))
-    eff_spend = _safe_float(budget_state.get("effective_spend_usd") or budget_state.get("spent_usd"))
+    eff_spend = _safe_float(budget_state.get("effective_spend_usd"))
+    if eff_spend is None:
+        eff_spend = _safe_float(budget_state.get("spent_usd"))
     if remaining is None and eff_spend is not None:
-        remaining = round(total_cap - eff_spend, 2)
+        remaining = round(total_cap - eff_spend, 4)
     budget_halted = bool(halt_lock.is_file() or budget_state.get("budget_halted"))
 
-    reserve_262_compliant: Optional[bool] = None
-    spendable_above_262: Optional[float] = None
+    compliant = None
+    headroom = None
     if remaining is not None:
-        spendable_above_262 = round(remaining - BUDGET_TIERS_USD["winning_method_reserve"], 2)
-        reserve_262_compliant = bool(remaining >= BUDGET_TIERS_USD["winning_method_reserve"] or l2_ready)
-        if not reserve_262_compliant:
+        headroom = round(remaining - reserve_floor, 4)
+        compliant = remaining >= reserve_floor
+        if not compliant:
             alerts.append({
                 "severity": "HIGH",
-                "code": "RESERVE_262_BREACH_WITHOUT_L2_METHOD",
-                "detail": (
-                    f"remaining=${remaining:.2f} < ${BUDGET_TIERS_USD['winning_method_reserve']:.0f} protected reserve "
-                    "before an empirically verified L2 winning methodology exists."
-                ),
+                "code": "HARD_RESERVE_FLOOR_BREACH",
+                "detail": f"remaining=${remaining:.4f} below hard floor=${reserve_floor:.2f}",
             })
-        if remaining <= reserve_floor + 10.0:
+        elif remaining <= reserve_floor + 10.0:
             alerts.append({
                 "severity": "HIGH",
                 "code": "APPROACHING_HARD_RESERVE_FLOOR",
@@ -1795,8 +1794,11 @@ def digest_eval_control_budget_referee(
             "active_waves_spend_usd": active_spend,
             "recent_finished_waves": len(recent_finished),
             "tiers_usd": dict(BUDGET_TIERS_USD),
-            "spendable_above_262_reserve_usd": spendable_above_262,
-            "reserve_262_compliant": reserve_262_compliant,
+            "spendable_usd": max(0.0, headroom) if headroom is not None else None,
+            "hard_floor_compliant": compliant,
+            # Compatibility for older dossier readers. No separate scaling reserve.
+            "spendable_above_262_reserve_usd": round(headroom, 2) if headroom is not None else None,
+            "reserve_262_compliant": compliant,
         },
         "alerts": alerts,
     }
@@ -1835,7 +1837,7 @@ def build_specialist_llm_prompt(specialist_name: str, digest: Mapping[str, Any])
         "eval_control_budget_referee": (
             "Evaluation Control, Statistical Power & Budget Referee. "
             "Focus on single-variable confounder discipline, pooled K/D vs ratio-mean integrity, "
-            "paired McNemar/Wilson power, L1/L2/L3 promotion readiness, and $10/$25/$50/$262 reserve compliance."
+            "paired McNemar/Wilson power, L1/L2/L3 promotion readiness, and compliance with the hard reserve floor."
         ),
     }
     role = role_map.get(specialist_name, specialist_name)
@@ -1910,7 +1912,7 @@ def _format_one_specialist_line(name: str, dossier: Mapping[str, Any]) -> str:
         summary = (
             f"confounders={ca.get('confounder_count', 0)} kd_mirage={ki.get('mirage_detected')} "
             f"L1/L2/L3={pr.get('L1_competency_ready')}/{pr.get('L2_training_incumbent_ready')}/{pr.get('L3_official_champion_ready')} "
-            f"rem=${bc.get('remaining_budget_usd')} reserve262_ok={bc.get('reserve_262_compliant')}"
+            f"rem=${bc.get('remaining_budget_usd')} floor=${bc.get('reserve_floor_usd')} floor_ok={bc.get('hard_floor_compliant')}"
         )
     else:
         summary = f"alerts={len(alerts)}"
