@@ -1182,7 +1182,7 @@ inline WarBribeProposal FindWarBribeDeal(const CvPlayer& kPlayer,
     return best;
 }
 
-// Check if mutual Open Borders is legal and acceptable to the rival.
+// Only item legality is public. Ask the rival after selecting the offer.
 inline bool CanProposeMutualOpenBorders(const CvPlayer& kPlayer,
                                         const CvPlayer& kOther,
                                         int iDealDur) {
@@ -1207,9 +1207,7 @@ inline bool CanProposeMutualOpenBorders(const CvPlayer& kPlayer,
         !kDeal.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_OPEN_BORDERS, iDealDur)) {
         return false;
     }
-    kDeal.AddOpenBorders(eMyPlayer, iDealDur);
-    kDeal.AddOpenBorders(eOther, iDealDur);
-    return RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer);
+    return true;
 }
 
 } // namespace diplo_detail
@@ -1502,6 +1500,8 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
             cands.push_back(cDoF);
         }
 
+        // Fixed terms need only bilateral legality here. As with mutual
+        // Open Borders, ask for acceptance only in the execution branch.
         // 8. DIPLO_PROPOSE_EMBASSY (Mutual Embassy Exchange — unlocks RA/DefPact/Cap Vision! #11)
         if (!bAtWar && !bPropExists &&
             (iTurn - cd.last_trade_prop_turn[iSeat][iOther] >= FC_DIPLO_TRADE_PROP_COOLDOWN_TURNS)) {
@@ -1511,18 +1511,14 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
             kEmbDeal.SetDuration(iDealDur);
             if (kEmbDeal.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_ALLOW_EMBASSY) &&
                 kEmbDeal.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_ALLOW_EMBASSY)) {
-                kEmbDeal.AddAllowEmbassy(eMyPlayer);
-                kEmbDeal.AddAllowEmbassy(eOther);
-                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kEmbDeal, eMyPlayer)) {
-                    Candidate cEmb = MakeCandidate(DIPLO_PROPOSE_EMBASSY, iOther, -1, -1, "diplo_propose_embassy", 0.55f);
-                    cEmb.feat[0] = 0.65f;
-                    cEmb.feat[1] = 0.05f;
-                    cEmb.feat[2] = 0.35f;
-                    cEmb.feat[3] = 0.90f;
-                    cEmb.feat[4] = 0.50f;
-                    fillSharedRivalFeats(cEmb);
-                    cands.push_back(cEmb);
-                }
+                Candidate cEmb = MakeCandidate(DIPLO_PROPOSE_EMBASSY, iOther, -1, -1, "diplo_propose_embassy", 0.55f);
+                cEmb.feat[0] = 0.65f;
+                cEmb.feat[1] = 0.05f;
+                cEmb.feat[2] = 0.35f;
+                cEmb.feat[3] = 0.90f;
+                cEmb.feat[4] = 0.50f;
+                fillSharedRivalFeats(cEmb);
+                cands.push_back(cEmb);
             }
         }
 
@@ -1535,18 +1531,14 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
             kRADeal.SetDuration(iDealDur);
             if (kRADeal.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_RESEARCH_AGREEMENT) &&
                 kRADeal.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_RESEARCH_AGREEMENT)) {
-                kRADeal.AddResearchAgreement(eMyPlayer, iDealDur);
-                kRADeal.AddResearchAgreement(eOther, iDealDur);
-                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kRADeal, eMyPlayer)) {
-                    Candidate cRA = MakeCandidate(DIPLO_PROPOSE_RESEARCH_AGREEMENT, iOther, -1, -1, "diplo_research_agreement", 0.95f);
-                    cRA.feat[0] = 1.35f;
-                    cRA.feat[1] = 0.25f;
-                    cRA.feat[2] = 0.85f;
-                    cRA.feat[3] = 0.90f;
-                    cRA.feat[4] = 1.25f;
-                    fillSharedRivalFeats(cRA);
-                    cands.push_back(cRA);
-                }
+                Candidate cRA = MakeCandidate(DIPLO_PROPOSE_RESEARCH_AGREEMENT, iOther, -1, -1, "diplo_research_agreement", 0.95f);
+                cRA.feat[0] = 1.35f;
+                cRA.feat[1] = 0.25f;
+                cRA.feat[2] = 0.85f;
+                cRA.feat[3] = 0.90f;
+                cRA.feat[4] = 1.25f;
+                fillSharedRivalFeats(cRA);
+                cands.push_back(cRA);
             }
         }
 
@@ -1559,18 +1551,14 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
             kDPDeal.SetDuration(iDealDur);
             if (kDPDeal.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_DEFENSIVE_PACT) &&
                 kDPDeal.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_DEFENSIVE_PACT)) {
-                kDPDeal.AddDefensivePact(eMyPlayer, iDealDur);
-                kDPDeal.AddDefensivePact(eOther, iDealDur);
-                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kDPDeal, eMyPlayer)) {
-                    Candidate cDP = MakeCandidate(DIPLO_PROPOSE_DEFENSIVE_PACT, iOther, -1, -1, "diplo_defensive_pact", 0.45f);
-                    cDP.feat[0] = 0.70f;
-                    cDP.feat[1] = 0.20f;
-                    cDP.feat[2] = (fMilRatio < 0.90f) ? 0.75f : 0.20f;
-                    cDP.feat[3] = 0.80f;
-                    cDP.feat[4] = 0.55f;
-                    fillSharedRivalFeats(cDP);
-                    cands.push_back(cDP);
-                }
+                Candidate cDP = MakeCandidate(DIPLO_PROPOSE_DEFENSIVE_PACT, iOther, -1, -1, "diplo_defensive_pact", 0.45f);
+                cDP.feat[0] = 0.70f;
+                cDP.feat[1] = 0.20f;
+                cDP.feat[2] = (fMilRatio < 0.90f) ? 0.75f : 0.20f;
+                cDP.feat[3] = 0.80f;
+                cDP.feat[4] = 0.55f;
+                fillSharedRivalFeats(cDP);
+                cands.push_back(cDP);
             }
         }
 
@@ -1585,18 +1573,14 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
             kOBBuy.SetDuration(iDealDur);
             if (kOBBuy.IsPossibleToTradeItem(eOther, eMyPlayer, TRADE_ITEM_OPEN_BORDERS, iDealDur) &&
                 kOBBuy.IsPossibleToTradeItem(eMyPlayer, eOther, TRADE_ITEM_GOLD_PER_TURN, 2, iDealDur)) {
-                kOBBuy.AddOpenBorders(eOther, iDealDur);
-                kOBBuy.AddGoldPerTurnTrade(eMyPlayer, 2, iDealDur);
-                if (diplo_detail::RivalAcceptsTradeDeal(eOther, kOBBuy, eMyPlayer)) {
-                    Candidate cOB1 = MakeCandidate(DIPLO_BUY_ONEWAY_OPEN_BORDERS, iOther, -1, -1, "diplo_buy_open_borders", 0.15f);
-                    cOB1.feat[0] = 0.45f;
-                    cOB1.feat[1] = 0.15f;
-                    cOB1.feat[2] = 0.15f;
-                    cOB1.feat[3] = 0.85f;
-                    cOB1.feat[4] = 0.45f;
-                    fillSharedRivalFeats(cOB1);
-                    cands.push_back(cOB1);
-                }
+                Candidate cOB1 = MakeCandidate(DIPLO_BUY_ONEWAY_OPEN_BORDERS, iOther, -1, -1, "diplo_buy_open_borders", 0.15f);
+                cOB1.feat[0] = 0.45f;
+                cOB1.feat[1] = 0.15f;
+                cOB1.feat[2] = 0.15f;
+                cOB1.feat[3] = 0.85f;
+                cOB1.feat[4] = 0.45f;
+                fillSharedRivalFeats(cOB1);
+                cands.push_back(cOB1);
             }
         }
 

@@ -1284,3 +1284,101 @@ int main() {
         assert list(map(int, row.split())) == [
             success, success, bits & 1, 1 - success, 0, bits & 1
         ], (bits, kind, row)
+
+
+@pytest.mark.parametrize("tree", ["policy", "path2_staged/wave17-bm1-criticrouter",
+                                  "path2_staged/wave18-multi-victory"])
+def test_fixed_trade_offers_hide_private_response(tree, tmp_path):
+    """Vary both sides' legality and the rival's answer independently."""
+    import subprocess
+
+    header = (REPO_ROOT / "cpp" / tree / "CivFullControlDiplo.h").read_text()
+    start = header.index("inline bool CanProposeMutualOpenBorders(")
+    borders = header[start:header.index("\n}", start) + 2]
+    menu = header[header.index("// 4. DIPLO_PROPOSE_OPEN_BORDERS"):header.index("// 5. DIPLO_DENOUNCE")]
+    start = header.index("// 8. DIPLO_PROPOSE_EMBASSY")
+    menu += header[start:header.index("// 12. DIPLO_SELL_EMBASSY" if tree == "policy"
+                                     else "// Skip brain query", start)]
+    actions = ["DIPLO_PROPOSE_OPEN_BORDERS", "DIPLO_PROPOSE_EMBASSY",
+               "DIPLO_PROPOSE_RESEARCH_AGREEMENT", "DIPLO_PROPOSE_DEFENSIVE_PACT",
+               "DIPLO_BUY_ONEWAY_OPEN_BORDERS"]
+    execution = ""
+    for action in actions:
+        start = header.index("else if (chosen.id == " + action + ")")
+        execution += header[start:header.index("\n        }", start) + 10] + "\n"
+    src = tmp_path / "offers.cpp"
+    src.write_text(r"""
+#include <cstdio>
+#include <vector>
+using PlayerTypes = int;
+using TeamTypes = int;
+enum Actions { """ + ", ".join(actions) + r""" };
+enum { TRADE_ITEM_OPEN_BORDERS, TRADE_ITEM_ALLOW_EMBASSY, TRADE_ITEM_RESEARCH_AGREEMENT,
+       TRADE_ITEM_DEFENSIVE_PACT, TRADE_ITEM_GOLD_PER_TURN, SUB_DIPLOMACY_PROACTIVE,
+       FC_DIPLO_TRADE_PROP_COOLDOWN_TURNS, FC_DIPLO_OPEN_BORDERS_COOLDOWN_TURNS,
+       FC_DIPLO_EMBASSY_COOLDOWN_TURNS, FC_DIPLO_PACT_RA_COOLDOWN_TURNS };
+int illegal, willing, reads, commits;
+struct CvPlayer {
+    int id;
+    int GetID() const { return id; }
+    int getTeam() const { return id; }
+};
+struct CvTeam {
+    bool isOpenBordersTradingAllowedWithTeam(int) const { return true; }
+    bool IsAllowsOpenBordersToTeam(int) const { return false; }
+} teams[2];
+const CvTeam& GET_TEAM(int i) { return teams[i]; }
+struct CvDeal {
+    CvDeal(int,int) {}
+    void SetFromPlayer(int) {}
+    void SetToPlayer(int) {}
+    void SetDuration(int) {}
+    bool IsPossibleToTradeItem(int from,int,int,...) { return illegal != from; }
+    void AddOpenBorders(int,int) {}
+    void AddGoldPerTurnTrade(int,int,int) {}
+    void AddAllowEmbassy(int) {}
+    void AddResearchAgreement(int,int) {}
+    void AddDefensivePact(int,int) {}
+};
+namespace diplo_detail {
+enum { DIPLO_CD_EMBASSY, DIPLO_CD_OPEN_BORDERS, DIPLO_CD_PACT_RA };
+bool RivalAcceptsTradeDeal(int,CvDeal&,int) { ++reads; return willing; }
+bool CommitDeal(int,int,CvDeal&) { ++commits; return true; }
+""" + borders + r"""
+}
+struct Candidate { int id; float feat[16]; };
+Candidate MakeCandidate(int id,int,int,int,const char*,float) { return {id,{}}; }
+struct Cooldown {
+    int last_trade_prop_turn[1][2] = {};
+    bool CanProposeCategory(int,int,int,int,int) { return true; }
+    void RecordCategory(int,int,int,int) {}
+};
+struct Audit { void RecordOrderExecution(int,int,const char*,bool,int) {} } audit;
+int main() {
+    const int iSeat=0, eMyPlayer=0, eMyTeam=0, iOther=1, eOther=1, eOtherTeam=1, iDealDur=20, iTurn=40;
+    const bool bAtWar=false, bPropExists=false, bDoF=true, bRivalDenUs=false, bWeDenRival=false;
+    const float fMilRatio=1.f;
+    CvPlayer kPlayer{0}, kOther{1};
+    const auto& kMyTeam = GET_TEAM(0);
+    auto fillSharedRivalFeats = [](Candidate&) {};
+    auto traceCommitFail = [](int,const char*) {};
+    for (illegal=-1; illegal<2; ++illegal) for (willing=0; willing<=1; ++willing) {
+        Cooldown cd;
+        reads=commits=0;
+        int actionsExecuted=0, mask=0;
+        std::vector<Candidate> cands;
+""" + menu + r"""
+        int pre=reads;
+        for (auto chosen : cands) {
+            mask |= 1 << chosen.id;
+            if (false) {}
+""" + execution + r"""
+        }
+        std::printf("%d %d %d %d %d\n",mask,pre,reads-pre,commits,actionsExecuted);
+    }
+}
+""")
+    exe = tmp_path / "offers"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++11", str(src), "-o", str(exe)], check=True)
+    rows = subprocess.check_output([exe], text=True).splitlines()
+    assert rows == ["31 0 5 0 0", "31 0 5 5 5"] + ["0 0 0 0 0"] * 4
