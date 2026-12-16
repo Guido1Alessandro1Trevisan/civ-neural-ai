@@ -1,0 +1,266 @@
+{
+  "summary": {
+    "turns": 784,
+    "shared": 249,
+    "actor_bit": 784,
+    "tied": 0,
+    "shared_mean": 0.3274942007252323,
+    "actor_bit_mean": 1.0,
+    "openings": 36,
+    "passed": false
+  },
+  "rows": [
+    {
+      "seed": 1392001,
+      "turns": 6,
+      "shared": 3,
+      "actor_bit": 6,
+      "tied": 0
+    },
+    {
+      "seed": 1392002,
+      "turns": 21,
+      "shared": 5,
+      "actor_bit": 21,
+      "tied": 0
+    },
+    {
+      "seed": 1392003,
+      "turns": 16,
+      "shared": 11,
+      "actor_bit": 16,
+      "tied": 0
+    },
+    {
+      "seed": 1392004,
+      "turns": 23,
+      "shared": 3,
+      "actor_bit": 23,
+      "tied": 0
+    },
+    {
+      "seed": 1392005,
+      "turns": 25,
+      "shared": 21,
+      "actor_bit": 25,
+      "tied": 0
+    },
+    {
+      "seed": 1392006,
+      "turns": 17,
+      "shared": 10,
+      "actor_bit": 17,
+      "tied": 0
+    },
+    {
+      "seed": 1392007,
+      "turns": 23,
+      "shared": 11,
+      "actor_bit": 23,
+      "tied": 0
+    },
+    {
+      "seed": 1392008,
+      "turns": 25,
+      "shared": 1,
+      "actor_bit": 25,
+      "tied": 0
+    },
+    {
+      "seed": 1392009,
+      "turns": 25,
+      "shared": 12,
+      "actor_bit": 25,
+      "tied": 0
+    },
+    {
+      "seed": 1392010,
+      "turns": 25,
+      "shared": 8,
+      "actor_bit": 25,
+      "tied": 0
+    },
+    {
+      "seed": 1392011,
+      "turns": 25,
+      "shared": 6,
+      "actor_bit": 25,
+      "tied": 0
+    },
+    {
+      "seed": 1392012,
+      "turns": 25,
+      "shared": 6,
+      "actor_bit": 25,
+      "tied": 0
+    },
+    {
+      "seed": 1392013,
+      "turns": 25,
+      "shared": 8,
+      "actor_bit": 25,
+      "tied": 0
+    },
+    {
+      "seed": 1392014,
+      "turns": 18,
+      "shared": 5,
+      "actor_bit": 18,
+      "tied": 0
+    },
+    {
+      "seed": 1392015,
+      "turns": 25,
+      "shared": 18,
+      "actor_bit": 25,
+      "tied": 0
+    },
+    {
+      "seed": 1392016,
+      "turns": 20,
+      "shared": 7,
+      "actor_bit": 20,
+      "tied": 0
+    },
+    {
+      "seed": 1392017,
+      "turns": 15,
+      "shared": 3,
+      "actor_bit": 15,
+      "tied": 0
+    },
+    {
+      "seed": 1392018,
+      "turns": 25,
+      "shared": 8,
+      "actor_bit": 25,
+      "tied": 0
+    },
+    {
+      "seed": 1392019,
+      "turns": 25,
+      "shared": 0,
+      "actor_bit": 25,
+      "tied": 0
+    },
+    {
+      "seed": 1392020,
+      "turns": 25,
+      "shared": 1,
+      "actor_bit": 25,
+      "tied": 0
+    },
+    {
+      "seed": 1392021,
+      "turns": 20,
+      "shared": 9,
+      "actor_bit": 20,
+      "tied": 0
+    },
+    {
+      "seed": 1392022,
+      "turns": 25,
+      "shared": 0,
+      "actor_bit": 25,
+      "tied": 0
+    },
+    {
+      "seed": 1392023,
+      "turns": 23,
+      "shared": 6,
+      "actor_bit": 23,
+      "tied": 0
+    },
+    {
+      "seed": 1392024,
+      "turns": 18,
+      "shared": 5,
+      "actor_bit": 18,
+      "tied": 0
+    },
+    {
+      "seed": 1392025,
+      "turns": 25,
+      "shared": 4,
+      "actor_bit": 25,
+      "tied": 0
+    },
+    {
+      "seed": 1392026,
+      "turns": 25,
+      "shared": 0,
+      "actor_bit": 25,
+      "tied": 0
+    },
+    {
+      "seed": 1392027,
+      "turns": 25,
+      "shared": 0,
+      "actor_bit": 25,
+      "tied": 0
+    },
+    {
+      "seed": 1392028,
+      "turns": 16,
+      "shared": 7,
+      "actor_bit": 16,
+      "tied": 0
+    },
+    {
+      "seed": 1392029,
+      "turns": 25,
+      "shared": 21,
+      "actor_bit": 25,
+      "tied": 0
+    },
+    {
+      "seed": 1392030,
+      "turns": 25,
+      "shared": 5,
+      "actor_bit": 25,
+      "tied": 0
+    },
+    {
+      "seed": 1392031,
+      "turns": 25,
+      "shared": 1,
+      "actor_bit": 25,
+      "tied": 0
+    },
+    {
+      "seed": 1392032,
+      "turns": 11,
+      "shared": 2,
+      "actor_bit": 11,
+      "tied": 0
+    },
+    {
+      "seed": 1392033,
+      "turns": 23,
+      "shared": 22,
+      "actor_bit": 23,
+      "tied": 0
+    },
+    {
+      "seed": 1392034,
+      "turns": 25,
+      "shared": 5,
+      "actor_bit": 25,
+      "tied": 0
+    },
+    {
+      "seed": 1392035,
+      "turns": 15,
+      "shared": 6,
+      "actor_bit": 15,
+      "tied": 0
+    },
+    {
+      "seed": 1392036,
+      "turns": 24,
+      "shared": 9,
+      "actor_bit": 24,
+      "tied": 0
+    }
+  ]
+}
