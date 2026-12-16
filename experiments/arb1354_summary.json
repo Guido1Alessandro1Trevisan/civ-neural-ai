@@ -1,0 +1,711 @@
+{
+  "code_sha": "36c1b080c1e4d10abdaf6b9b12749dff97d46f39",
+  "stage": "Tested offline",
+  "verdict": "NO-PROMOTE",
+  "new_worker_usd": 0,
+  "checks": {
+    "router": 0,
+    "repeat": 0,
+    "reader": 0,
+    "frontier_control": 0,
+    "focused": 0,
+    "plan": 0,
+    "verified": 0,
+    "staged": 0,
+    "gate1": 0,
+    "classes": 0,
+    "independent": 0,
+    "gate0": 0,
+    "abstain": 0,
+    "parity": 0
+  },
+  "overlap": {
+    "first36": {
+      "n": 36,
+      "doubly_mixed": 6,
+      "common": 38,
+      "expected": 36.666666666666664,
+      "p": 0.23182441700960219,
+      "champion": 18,
+      "selected": 18.666666666666668,
+      "lift_pp": 1.8518518518518519
+    },
+    "king": {
+      "n": 45,
+      "doubly_mixed": 9,
+      "common": 44,
+      "expected": 43.333333333333336,
+      "p": 0.45120154448000815,
+      "champion": 23,
+      "selected": 21.5,
+      "lift_pp": -3.3333333333333335
+    },
+    "conditional": {
+      "n": 75,
+      "doubly_mixed": 15,
+      "common": 12,
+      "expected": 13.8,
+      "p": 0.889724401942528,
+      "champion": 6,
+      "selected": 4.65,
+      "lift_pp": -1.8
+    },
+    "by_level": {
+      "emperor": {
+        "n": 52,
+        "doubly_mixed": 12,
+        "common": 9,
+        "expected": 11.0,
+        "p": 0.939300917248,
+        "champion": 5,
+        "selected": 2.65,
+        "lift_pp": -4.519230769230769
+      },
+      "immortal": {
+        "n": 23,
+        "doubly_mixed": 3,
+        "common": 3,
+        "expected": 2.8,
+        "p": 0.628,
+        "champion": 1,
+        "selected": 2.0,
+        "lift_pp": 4.3478260869565215
+      }
+    },
+    "passed": false
+  },
+  "abstain": {
+    "base": {
+      "real": {
+        "goals": {
+          "TECH_WRITING": {
+            "choose": [
+              984,
+              984,
+              36
+            ],
+            "defer": [
+              381,
+              381,
+              36
+            ]
+          },
+          "BUILDING_LIBRARY": {
+            "choose": [
+              234,
+              234,
+              23
+            ],
+            "defer": [
+              950,
+              950,
+              36
+            ]
+          },
+          "UNIT_ARCHER": {
+            "choose": [
+              863,
+              863,
+              34
+            ],
+            "defer": [
+              263,
+              321,
+              36
+            ]
+          },
+          "BUILDING_WALLS": {
+            "choose": [
+              383,
+              383,
+              34
+            ],
+            "defer": [
+              789,
+              801,
+              36
+            ]
+          },
+          "UNIT_SETTLER": {
+            "choose": [
+              686,
+              686,
+              35
+            ],
+            "defer": [
+              498,
+              498,
+              36
+            ]
+          },
+          "UNIT_WORKER": {
+            "choose": [
+              996,
+              996,
+              36
+            ],
+            "defer": [
+              188,
+              188,
+              27
+            ]
+          }
+        },
+        "exact": 36,
+        "windows": [
+          [
+            381,
+            381
+          ],
+          [
+            12,
+            12
+          ],
+          [
+            98,
+            98
+          ],
+          [
+            617,
+            617
+          ]
+        ],
+        "passed": false
+      },
+      "null": {
+        "goals": {
+          "TECH_WRITING": {
+            "choose": [
+              7,
+              984,
+              36
+            ],
+            "defer": [
+              334,
+              381,
+              36
+            ]
+          },
+          "BUILDING_LIBRARY": {
+            "choose": [
+              22,
+              234,
+              23
+            ],
+            "defer": [
+              886,
+              950,
+              36
+            ]
+          },
+          "UNIT_ARCHER": {
+            "choose": [
+              67,
+              863,
+              34
+            ],
+            "defer": [
+              313,
+              321,
+              36
+            ]
+          },
+          "BUILDING_WALLS": {
+            "choose": [
+              8,
+              383,
+              34
+            ],
+            "defer": [
+              753,
+              801,
+              36
+            ]
+          },
+          "UNIT_SETTLER": {
+            "choose": [
+              36,
+              686,
+              35
+            ],
+            "defer": [
+              464,
+              498,
+              36
+            ]
+          },
+          "UNIT_WORKER": {
+            "choose": [
+              9,
+              996,
+              36
+            ],
+            "defer": [
+              188,
+              188,
+              27
+            ]
+          }
+        },
+        "exact": 0,
+        "windows": [
+          [
+            0,
+            381
+          ],
+          [
+            0,
+            12
+          ],
+          [
+            3,
+            98
+          ],
+          [
+            583,
+            617
+          ]
+        ],
+        "passed": false
+      }
+    },
+    "plan": {
+      "real": {
+        "goals": {
+          "TECH_WRITING": {
+            "choose": [
+              361,
+              361,
+              36
+            ],
+            "defer": [
+              1078,
+              1078,
+              36
+            ]
+          },
+          "BUILDING_LIBRARY": {
+            "choose": [
+              539,
+              539,
+              36
+            ],
+            "defer": [
+              580,
+              580,
+              36
+            ]
+          },
+          "UNIT_ARCHER": {
+            "choose": [
+              687,
+              690,
+              34
+            ],
+            "defer": [
+              396,
+              429,
+              36
+            ]
+          },
+          "BUILDING_WALLS": {
+            "choose": [
+              407,
+              407,
+              35
+            ],
+            "defer": [
+              698,
+              712,
+              36
+            ]
+          },
+          "UNIT_SETTLER": {
+            "choose": [
+              629,
+              629,
+              35
+            ],
+            "defer": [
+              490,
+              490,
+              36
+            ]
+          },
+          "UNIT_WORKER": {
+            "choose": [
+              857,
+              857,
+              36
+            ],
+            "defer": [
+              262,
+              262,
+              27
+            ]
+          }
+        },
+        "exact": 36,
+        "windows": [
+          [
+            146,
+            146
+          ],
+          [
+            259,
+            259
+          ],
+          [
+            470,
+            470
+          ],
+          [
+            272,
+            272
+          ]
+        ],
+        "passed": false
+      },
+      "null": {
+        "goals": {
+          "TECH_WRITING": {
+            "choose": [
+              0,
+              361,
+              36
+            ],
+            "defer": [
+              635,
+              1078,
+              36
+            ]
+          },
+          "BUILDING_LIBRARY": {
+            "choose": [
+              33,
+              539,
+              36
+            ],
+            "defer": [
+              515,
+              580,
+              36
+            ]
+          },
+          "UNIT_ARCHER": {
+            "choose": [
+              74,
+              690,
+              34
+            ],
+            "defer": [
+              414,
+              429,
+              36
+            ]
+          },
+          "BUILDING_WALLS": {
+            "choose": [
+              3,
+              407,
+              35
+            ],
+            "defer": [
+              693,
+              712,
+              36
+            ]
+          },
+          "UNIT_SETTLER": {
+            "choose": [
+              33,
+              629,
+              35
+            ],
+            "defer": [
+              451,
+              490,
+              36
+            ]
+          },
+          "UNIT_WORKER": {
+            "choose": [
+              8,
+              857,
+              36
+            ],
+            "defer": [
+              262,
+              262,
+              27
+            ]
+          }
+        },
+        "exact": 0,
+        "windows": [
+          [
+            0,
+            146
+          ],
+          [
+            37,
+            259
+          ],
+          [
+            32,
+            470
+          ],
+          [
+            233,
+            272
+          ]
+        ],
+        "passed": false
+      }
+    },
+    "passed": false
+  },
+  "classes": {
+    "independent": {
+      "goals": {
+        "BUILDING_LIBRARY": {
+          "choose": [
+            0,
+            0,
+            0
+          ],
+          "defer": [
+            176,
+            179,
+            36
+          ]
+        },
+        "UNIT_ARCHER": {
+          "choose": [
+            21,
+            21,
+            8
+          ],
+          "defer": [
+            158,
+            158,
+            34
+          ]
+        },
+        "BUILDING_WALLS": {
+          "choose": [
+            0,
+            0,
+            0
+          ],
+          "defer": [
+            179,
+            179,
+            36
+          ]
+        },
+        "UNIT_SETTLER": {
+          "choose": [
+            102,
+            102,
+            36
+          ],
+          "defer": [
+            77,
+            77,
+            36
+          ]
+        },
+        "UNIT_WORKER": {
+          "choose": [
+            162,
+            162,
+            36
+          ],
+          "defer": [
+            17,
+            17,
+            6
+          ]
+        }
+      },
+      "replacements": {
+        "UNIT_MAYAN_ATLATLIST": 8
+      },
+      "replacement_hits": [
+        8,
+        8,
+        2
+      ],
+      "native_comparisons": 895,
+      "precision_changes": 0,
+      "exact_tag_errors": 11,
+      "class_errors": 3,
+      "passed": false
+    },
+    "shrine": {
+      "goals": {
+        "BUILDING_LIBRARY": {
+          "choose": [
+            218,
+            218,
+            25
+          ],
+          "defer": [
+            771,
+            771,
+            36
+          ]
+        },
+        "UNIT_ARCHER": {
+          "choose": [
+            752,
+            753,
+            36
+          ],
+          "defer": [
+            236,
+            236,
+            36
+          ]
+        },
+        "BUILDING_WALLS": {
+          "choose": [
+            305,
+            305,
+            29
+          ],
+          "defer": [
+            684,
+            684,
+            36
+          ]
+        },
+        "UNIT_SETTLER": {
+          "choose": [
+            584,
+            584,
+            35
+          ],
+          "defer": [
+            405,
+            405,
+            36
+          ]
+        },
+        "UNIT_WORKER": {
+          "choose": [
+            799,
+            799,
+            36
+          ],
+          "defer": [
+            190,
+            190,
+            29
+          ]
+        }
+      },
+      "replacements": {
+        "UNIT_INCAN_SLINGER": 16,
+        "UNIT_BABYLONIAN_BOWMAN": 51,
+        "BUILDING_WALLS_OF_BABYLON": 12
+      },
+      "replacement_hits": [
+        78,
+        79,
+        2
+      ],
+      "native_comparisons": 4765,
+      "precision_changes": 0,
+      "exact_tag_errors": 78,
+      "class_errors": 1,
+      "passed": false
+    },
+    "pooled": {
+      "goals": {
+        "BUILDING_LIBRARY": {
+          "choose": [
+            218,
+            218,
+            25
+          ],
+          "defer": [
+            947,
+            950,
+            72
+          ]
+        },
+        "UNIT_ARCHER": {
+          "choose": [
+            773,
+            774,
+            44
+          ],
+          "defer": [
+            394,
+            394,
+            70
+          ]
+        },
+        "BUILDING_WALLS": {
+          "choose": [
+            305,
+            305,
+            29
+          ],
+          "defer": [
+            863,
+            863,
+            72
+          ]
+        },
+        "UNIT_SETTLER": {
+          "choose": [
+            686,
+            686,
+            71
+          ],
+          "defer": [
+            482,
+            482,
+            72
+          ]
+        },
+        "UNIT_WORKER": {
+          "choose": [
+            961,
+            961,
+            72
+          ],
+          "defer": [
+            207,
+            207,
+            35
+          ]
+        }
+      },
+      "replacements": {
+        "UNIT_MAYAN_ATLATLIST": 8,
+        "UNIT_INCAN_SLINGER": 16,
+        "UNIT_BABYLONIAN_BOWMAN": 51,
+        "BUILDING_WALLS_OF_BABYLON": 12
+      },
+      "replacement_hits": [
+        86,
+        87,
+        4
+      ],
+      "native_comparisons": 5660,
+      "precision_changes": 0,
+      "exact_tag_errors": 89,
+      "class_errors": 4,
+      "passed": true
+    }
+  },
+  "counts": "[correct, menus, distinct starts] for choose, defer and replacement_hits. Windows are [correct, menus] for Writing present, absent, then Library present, absent.",
+  "decision_sha256": {
+    "decisions.jsonl": "71500635a48e931cdf44024d20d11652e2ca20fedf89987fa33bc9fe9af36574",
+    "class_decisions.jsonl": "b327c6cfa921b052d1ec66cdd87fe0252bfb652f9968fa52c0ae31508c4fe423"
+  }
+}
