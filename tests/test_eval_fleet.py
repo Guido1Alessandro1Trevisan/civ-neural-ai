@@ -503,7 +503,10 @@ def test_bug336_sibling_recovery_unique_vms_and_seed_validation(tmp_path: Path, 
 
     def _fake_scp(ip, remote_src, local_dst, timeout=0.0):
         seen_scp_srcs.append(remote_src)
-        Path(local_dst).write_text('{"seed": 100}\n{"seed": 101}\n{"seed": 102}\n', encoding="utf-8")
+        Path(local_dst).write_text("\n".join(
+            json.dumps(dict(seed=seed, map=mp, difficulty="emperor", seat=0, arm="challenger"))
+            for seed, mp in enumerate(("Pangaea", "Continents", "Archipelago"), 100)
+        ), encoding="utf-8")
 
     monkeypatch.setattr(fleet.subprocess, "run", _fake_subproc)
     monkeypatch.setattr(fleet, "_scp_from", _fake_scp)
@@ -544,9 +547,14 @@ def test_bug336_sibling_recovery_unique_vms_and_seed_validation(tmp_path: Path, 
 
     # Verify out-of-range seed validation rejects contaminated shard downloads
     bad_jsonl = tmp_path / "bad.jsonl"
-    bad_jsonl.write_text('{"seed": 100}\n{"seed": 999}\n', encoding="utf-8")
+    bad_jsonl.write_text(json.dumps(dict(seed=999, map="Pangaea", difficulty="emperor",
+                                         seat=0, arm="challenger")), encoding="utf-8")
     with pytest.raises(fleet.ShardExecutionError):
-        fleet._validate_shard_jsonl_seeds(bad_jsonl, seed_start=100, n_seeds=3, shard_idx=0, vm_name="vm-b")
+        fleet._validate_shard_jsonl_seeds(
+            bad_jsonl, seed_start=100, n_seeds=3, shard_idx=0, vm_name="vm-b",
+            global_seed_start=100, maps=["Pangaea"], difficulties=["emperor"],
+            paired=False, mirror_seats=False, fishtest=False, skip_h2h=False,
+        )
 
 
 def test_bug337_record_spot_event_multiprocess_no_lost_updates(tmp_path: Path) -> None:

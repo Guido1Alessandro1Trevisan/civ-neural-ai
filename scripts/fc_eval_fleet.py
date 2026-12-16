@@ -1057,40 +1057,50 @@ def _validate_shard_jsonl_seeds(
     n_seeds: int,
     shard_idx: int,
     vm_name: str,
+    global_seed_start: int,
+    maps: Sequence[str],
+    difficulties: Sequence[str],
+    paired: bool,
+    mirror_seats: bool,
+    fishtest: bool,
+    skip_h2h: bool,
 ) -> None:
-    """Fail-closed check that downloaded shard rows belong exclusively to this shard's seed range."""
-    if n_seeds <= 0 or not local_jsonl.is_file():
-        return
-    lo = int(seed_start)
-    hi = int(seed_start) + int(n_seeds) - 1
-    bad_seeds: List[int] = []
-    with open(local_jsonl, "r", encoding="utf-8") as fp:
-        for line in fp:
-            s = line.strip()
-            if not s:
-                continue
-            try:
-                row = json.loads(s)
-            except Exception:
-                continue
-            if "seed" not in row or row["seed"] is None:
-                continue
-            try:
-                seed_val = int(row["seed"])
-            except Exception:
-                continue
-            if seed_val < lo or seed_val > hi:
-                bad_seeds.append(seed_val)
-                if len(bad_seeds) >= 5:
-                    break
-    if bad_seeds:
-        raise ShardExecutionError(
-            f"Shard {shard_idx} on {vm_name} returned out-of-range seeds {bad_seeds} "
-            f"(expected {lo}..{hi})",
-            returncode=1,
-            shard_idx=shard_idx,
-            vm_name=vm_name,
+    """Reconcile one dispatched stage before its rows can influence any gate."""
+    arms = ("challenger", "champion") if paired else ("challenger",)
+    seats = (0, 1) if mirror_seats and not fishtest else (0,)
+    games = [(diff, arm, seat) for diff in difficulties for arm in arms for seat in seats]
+    if fishtest and not skip_h2h:
+        games.extend([("h2h", "h2h_challenger", 0), ("h2h", "h2h_champion", 0)])
+    pending = {
+        (seed, fc_eval.assign_map_for_seed(seed, maps, global_seed_start), diff, arm, seat)
+        for seed in range(seed_start, seed_start + n_seeds)
+        for diff, arm, seat in games
+    }
+
+    def invalid(reason: str) -> ShardExecutionError:
+        return ShardExecutionError(
+            f"Shard {shard_idx} on {vm_name}: {reason}",
+            returncode=1, shard_idx=shard_idx, vm_name=vm_name,
         )
+
+    if not pending or not local_jsonl.is_file():
+        raise invalid("missing shard or empty schedule")
+    with local_jsonl.open(encoding="utf-8") as fp:
+        for lineno, line in enumerate(fp, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+                key = (row["seed"], row["map"], row["difficulty"], row["arm"], row["seat"])
+                if type(row["seed"]) is not int or type(row["seat"]) is not int:
+                    raise ValueError("seed and seat must be integers")
+                if key not in pending:
+                    raise invalid(f"unexpected or duplicate game at line {lineno}: {key!r}")
+                pending.remove(key)
+            except (ValueError, KeyError, TypeError) as exc:
+                raise invalid(f"invalid game at line {lineno}: {exc}") from exc
+    if pending:
+        raise invalid(f"missing {len(pending)} scheduled games, e.g. {min(pending)!r}")
 
 
 def record_spot_event(
@@ -2730,6 +2740,13 @@ def _run_shard(
         n_seeds=n_seeds,
         shard_idx=shard_idx,
         vm_name=str(vm["name"]),
+        global_seed_start=global_seed_start,
+        maps=[m.strip() for m in args.maps.split(",") if m.strip()] or fc_eval.MAPS_DEFAULT,
+        difficulties=lpt_diffs.split(",") if lpt_diffs else [],
+        paired=bool(champion_name),
+        mirror_seats=args.mirror_seats,
+        fishtest=args.mode == "fishtest",
+        skip_h2h=skip_h2h,
     )
     print(
         f"[fleet] shard {shard_idx}{suffix} ({vm['name']}, workers={eff_workers}, seeds {seed_start}..{seed_start + n_seeds - 1}) "

@@ -2,6 +2,7 @@
 """Tests for Eval Fleet 2.5x-4.5x zero-bias speedups (`scripts/fc_eval.py` & `scripts/fc_eval_fleet.py`)."""
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import subprocess
@@ -819,7 +820,11 @@ def test_dev_ladder_cli_wiring_fc_eval_and_fc_eval_fleet(
     monkeypatch.setattr(
         fleet,
         "_scp_from",
-        lambda ip, rem, loc, **kw: loc.write_text("", encoding="utf-8"),
+        lambda ip, rem, loc, **kw: loc.write_text("\n".join(
+            json.dumps(_make_game_row(arm=arm, difficulty=diff, seed=seed))
+            for seed in range(899501, 899507)
+            for arm in ("champion", "challenger") for diff in ("prince", "king")
+        ), encoding="utf-8"),
     )
     shard_args = type(
         "NS",
@@ -1415,7 +1420,12 @@ def test_eval_fleet_v25_engine_env_forwarding_and_dry_run(
         fleet,
         "_scp_from",
         lambda ip, rp, lp, **kw: lp.write_text(
-            json.dumps({**_make_game_row(arm="challenger", difficulty="prince", seed=912401, official_win=True), "engine_env": v25_env}) + "\n",
+            "\n".join(
+                json.dumps(dict(_make_game_row(arm=arm, difficulty=diff, seed=912401 + i,
+                                               map_name=fleet.fc_eval.MAPS_DEFAULT[i % 3], official_win=True),
+                                engine_env=v25_env))
+                for i in range(9) for arm in ("champion", "challenger") for diff in ("prince", "king")
+            ),
             encoding="utf-8",
         ),
     )
@@ -1977,3 +1987,70 @@ def test_bug309_eval_speedups_isolates_warm_vms_and_registry_db(tmp_path: Path) 
     assert fleet.load_warm_vms() == {}
 
 
+@pytest.mark.parametrize("damage", ["empty", "drop", "duplicate", "map", "seat", "difficulty", "arm", "bad_seed", "bad_json"])
+def test_download_rejects_incomplete_game_matrix(tmp_path, monkeypatch, damage):
+    """A successful SCP and even an unchanged row count cannot establish complete pairs."""
+    args = argparse.Namespace(
+        mode="sealed", binary="bin", db_path="db", lua_root="lua", tag="matrix",
+        difficulties="king", maps="Pangaea,Continents", seed_start=1310001,
+        turns=330, temp=0., feat_schema=2, workers_per_vm=4, mirror_seats=True,
+        fast=True, sealed=False,
+    )
+    vm = dict(name="worker", ip="localhost", remote_root="/tmp/fixture")
+    monkeypatch.setattr(fleet.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess([], 0))
+    rows = [
+        dict(seed=seed, map=mp, arm=arm, seat=seat, difficulty=diff)
+        for seed, mp in [(1310002, "Continents"), (1310003, "Pangaea")]
+        for arm in ("champion", "challenger")
+        for diff in ("deity", "immortal")
+        for seat in (0, 1)
+    ]
+    lines = list(map(json.dumps, reversed(rows)))
+    monkeypatch.setattr(fleet, "_scp_from", lambda ip, src, dst, **kw: dst.write_text("\n".join(lines)))
+
+    def download():
+        return fleet._run_shard(
+            vm, shard_idx=2, seed_start=1310002, n_seeds=2, args=args,
+            checkpoint_name="cand.cvfc", champion_name="base.cvfc", out_dir=tmp_path,
+            difficulties_override="immortal,deity", stage_label="wave2",
+        )
+
+    assert download().is_file()
+    if damage == "empty":
+        lines.clear()
+    elif damage == "drop":
+        lines.pop()
+    elif damage == "duplicate":
+        lines[-1] = lines[0]
+    elif damage == "bad_json":
+        lines[-1] = "{"
+    elif damage == "bad_seed":
+        lines[-1] = json.dumps(dict(rows[0], seed=1310002.5))
+    else:
+        replacements = {"map": "Pangaea", "seat": 1, "difficulty": "immortal", "arm": "challenger"}
+        lines[-1] = json.dumps({**rows[0], damage: replacements[damage]})
+    with pytest.raises(fleet.ShardExecutionError) as err:
+        download()
+    assert not err.value.is_spot_preemption
+
+
+@pytest.mark.parametrize("skip_h2h", [True, False])
+def test_fishtest_download_requires_h2h_only_on_first_stage(tmp_path, skip_h2h):
+    path = tmp_path / "stage.jsonl"
+    rows = [
+        dict(seed=31, map="Pangaea", arm=arm, seat=0, difficulty="king")
+        for arm in ("champion", "challenger")
+    ]
+    h2h = [dict(row, arm="h2h_" + row["arm"], difficulty="h2h") for row in rows]
+
+    def validate(games):
+        path.write_text("\n".join(map(json.dumps, games)))
+        fleet._validate_shard_jsonl_seeds(
+            path, seed_start=31, n_seeds=1, shard_idx=0, vm_name="worker",
+            global_seed_start=31, maps=["Pangaea"], difficulties=["king"],
+            paired=True, mirror_seats=True, fishtest=True, skip_h2h=skip_h2h,
+        )
+
+    validate(rows if skip_h2h else rows + h2h)
+    with pytest.raises(fleet.ShardExecutionError):
+        validate(rows + h2h[:1])

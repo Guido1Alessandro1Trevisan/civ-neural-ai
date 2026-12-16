@@ -44,10 +44,14 @@ def test_matched_panel_identity():
 def test_paired_remote_paths(monkeypatch, tmp_path):
     run = Mock(return_value=Mock(returncode=0, stdout=''))
     monkeypatch.setattr(fleet.subprocess, 'run', run)
-    monkeypatch.setattr(fleet, '_scp_from', Mock())
+    monkeypatch.setattr(fleet, '_scp_from', lambda ip, src, dst, **kw: dst.write_text("\n".join(
+        json.dumps(dict(seed=s, map='Pangaea', difficulty='king', seat=0, arm=a))
+        for s in range(10, 13) for a in ('champion', 'challenger')
+    )))
     fleet._run_shard(dict(ip='mock', name='worker', remote_root='/run'),
                      shard_idx=0, seed_start=10, n_seeds=3,
-                     args=Mock(workers_per_vm=1, difficulties='king', seed_start=10),
+                     args=Mock(workers_per_vm=1, difficulties='king', seed_start=10,
+                               maps='Pangaea', mirror_seats=False, mode='sealed'),
                      checkpoint_name='pi.cvfc', champion_name='pi.cvfc', out_dir=tmp_path)
     cmd = run.call_args.args[0][-1].split()
     assert cmd[cmd.index('--checkpoint')+1] != cmd[cmd.index('--champion')+1]
