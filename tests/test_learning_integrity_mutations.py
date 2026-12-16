@@ -2537,3 +2537,16 @@ def test_mutation_quota_splits_held_crn_group(monkeypatch):
     monkeypatch.setattr(online_rl, "merge_and_validate_npz_shards", episode_only)
     report = gate.run_gate()
     assert "reference_gae_truncation_parity" in report["failed_checks"]
+
+
+def test_prewar_forecast_rejects_missing_terminal_outcomes(monkeypatch):
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "experiments"))
+    from arb1312_prewar import compare
+
+    rows = [dict(seed=1412001+i, map=("Pangaea", "Continents", "Archipelago")[i//12],
+                 days=[int(i % 12 < 2)] * 20, met=[1] * 20, risk=0, war=30,
+                 loss100=i % 12 < 2) for i in range(36)]
+    assert compare(rows)["verdict"] == "PASS"
+    for bad in (None, "false", 2):
+        with pytest.raises(ValueError, match="loss100"):
+            compare([r if r["loss100"] else dict(r, loss100=bad) for r in rows])

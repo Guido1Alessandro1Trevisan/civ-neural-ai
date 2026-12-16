@@ -1940,3 +1940,136 @@ def test_council_reports_consumed_episodes_by_actor_difficulty(tmp_path: Path) -
     assert report["episodes_by_diff"] == {"immortal": 2, "deity": 1}
     assert report["positive_outcome_episode_share"] == 0.3333
     assert report["positive_outcome_row_share"] == 0.6
+
+
+def test_council_shared_deadline_even_for_short_remainders(tmp_path, monkeypatch):
+    clock = [0.]
+    attempts = []
+
+    class Hung:
+        pid = 99999
+
+        def communicate(self, timeout):
+            if self.killed:
+                return "", ""
+            attempts.append(timeout)
+            clock[0] += timeout
+            raise council.subprocess.TimeoutExpired("hung", timeout)
+
+        killed = False
+
+    agents = []
+
+    def launch(*a, **kw):
+        agents.append(Hung())
+        return agents[-1]
+
+    monkeypatch.setattr(council.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(council.shutil, "which", lambda name: name)
+    monkeypatch.setattr(council.subprocess, "Popen", launch)
+    monkeypatch.setattr(council.os, "killpg", lambda *a: setattr(agents[-1], "killed", True))
+    ok, _, _ = council.default_council_agent_runner("codex", "audit", tmp_path, 8)
+    assert not ok and attempts and sum(attempts) <= 8
+
+
+def test_council_timeout_then_empty_agy_recovers_under_deadline(tmp_path, monkeypatch):
+    seen = []
+    clock = [0.]
+
+    class Provider:
+        pid = 99999
+        returncode = 0
+
+        def __init__(self, cmd, **kwargs):
+            self.cmd = cmd
+            self.killed = False
+            seen.append(cmd)
+
+        def communicate(self, timeout):
+            if self.cmd[0] == "codex" and not self.killed:
+                clock[0] += timeout
+                raise council.subprocess.TimeoutExpired("codex", timeout)
+            if self.cmd[0] == "agy":
+                clock[0] += 2
+                return '{"status":"SUCCESS","response":""}', ""
+            return "RESEARCH_HYPOTHESIS: test on paired seeds", ""
+
+    monkeypatch.setattr(council.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(council.shutil, "which", lambda name: name)
+    monkeypatch.setattr(council.os, "killpg", lambda *a: setattr(agents[0], "killed", True))
+    agents = []
+
+    def launch(cmd, **kwargs):
+        agents.append(Provider(cmd, **kwargs))
+        return agents[-1]
+
+    monkeypatch.setattr(council.subprocess, "Popen", launch)
+    ok, used, report = council.default_council_agent_runner("codex", "audit", tmp_path, 150)
+    assert ok and used.startswith("claude") and report.startswith("RESEARCH_HYPOTHESIS")
+    assert "--output-format" in seen[1] and "json" in seen[1]
+    assert agents[0].killed and clock[0] < 150
+
+
+def test_council_failed_cross_exam_degrades_health(tmp_path):
+    cfg = _make_cfg(tmp_path)
+
+    def runner(provider, prompt, cwd, timeout):
+        if provider == "codex" and "Stage-2 Cross-Examiner" in prompt:
+            return False, provider, "COUNCIL_AGENT_FAILED: timeout:codex"
+        return True, provider, "report"
+
+    data = council.run_two_stage_council(
+        kind="scientific_research", repo_dir=tmp_path, runs_dir=cfg.runs_dir,
+        registry_db=cfg.registry_db, cycle_idx=1, context_summary="test", agent_runner=runner)
+    health = data["council_health"]
+    assert health["degraded"] and health["seats_ok"] == 2 and health["cross_exams_ok"] == 1
+    assert "timeout:codex" in health["failed_providers"][0]
+
+
+def test_primary_metric_ignores_successful_nonpromotion(tmp_path):
+    cfg = _make_cfg(tmp_path)
+    rows = [dict(event="RESOLVE", pred_id=str(i), actual_cost_usd=cost, succeeded=True,
+                 live_eval=True, verdict=v)
+            for i, (cost, v) in enumerate([(9, "PROMOTE"), (5, "NO-PROMOTE"), (2, "NO-PROMOTE")])]
+    (cfg.runs_dir / "research_predictions.jsonl").write_text("".join(json.dumps(x)+"\n" for x in rows))
+    prompt = sup.build_director_prompt(cfg, reasons=[], active_waves=[], newly_finished=[],
+                                       new_bugs=[], audit_surface=None, budget_state={})
+    primary = next(line for line in prompt.splitlines() if line.startswith("PRIMARY OPERATIONAL"))
+    assert "logged_spend_since_last_promo=$7.0" in primary
+
+
+def test_deity_cadence_requires_scored_valid_development_eval(tmp_path):
+    cfg = _make_cfg(tmp_path)
+    for tag, rate, status, options in [
+        ("deity_complete", 0., "NO-PROMOTE", {}),
+        ("deity_training", None, "COMPLETED", {}),
+        ("deity_failed", 3., "CONFOUNDED", {}),
+        ("deity_leak", 3., "TESTED", {"cp_leak": 1}),
+        ("deity_sealed", 3., "TESTED", {"sealed": True}),
+        ("deity_pending", 0., "RUNNING", {}),
+    ]:
+        mem.record_experiment(tag=tag, win_rate_pct=rate, verdict=status, db_path=cfg.registry_db,
+                              config={"difficulties": ["deity"], "total_games": 36, **options})
+    result = sup.summarize_progress_self_awareness(cfg.registry_db)
+    assert result["last_dev_deity_tag"] == "deity_complete"
+    assert result["exps_since_dev_deity"] == 5
+
+
+def test_promotion_clock_uses_registry_timestamp_and_rejects_conflicts(tmp_path):
+    cfg = _make_cfg(tmp_path)
+    for tag, verdict in [("valid", "PROMOTE"), ("conflict", "NO-PROMOTE")]:
+        mem.record_experiment(tag=tag, verdict="PROMOTE", config={"verdict": verdict},
+                              ts_utc="2026-01-01T00:00:00Z", db_path=cfg.registry_db)
+    stats = sup.summarize_lab_efficiency_telemetry(cfg.runs_dir, now_ts=1767229200)
+    assert stats["last_promotion_tag"] == "valid"
+    assert stats["hours_since_last_promotion"] == 1
+
+
+def test_method_spend_includes_unclassified_resolutions(tmp_path):
+    rows = [dict(event="RESOLVE", pred_id="a", tag="new_method", actual_cost_usd=5.5),
+            dict(event="RESOLVE", pred_id="b", tag="critic_search", actual_cost_usd=1.25)]
+    (tmp_path / "research_predictions.jsonl").write_text("".join(json.dumps(r)+"\n" for r in rows))
+    roi = council.compute_method_roi_ledger(tmp_path)
+    assert roi["total_resolved"] == 2 and roi["total_spend_usd"] == 6.75
+    assert roi["unclassified_spend_usd"] == 5.5
+    assert roi["families"]["critic_search"]["total_spend_usd"] == 1.25

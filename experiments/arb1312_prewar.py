@@ -36,6 +36,12 @@ def measures(row):
 def compare(rows):
     assert len(rows) == len({x["seed"] for x in rows}) == 36
     assert Counter(x["map"] for x in rows) == dict(Pangaea=12, Continents=12, Archipelago=12)
+    for row in rows:
+        if type(row.get("loss100")) is not bool:
+            raise ValueError("loss100 must be an observed boolean for every opening")
+        if "war" not in row or (row["war"] is not None and
+                                (type(row["war"]) is not int or row["war"] < 0)):
+            raise ValueError("war must be a nonnegative turn or null")
     values = [measures(x) for x in rows]
     pairs = [(i, j) for i, x in enumerate(rows) for j, y in enumerate(rows)
              if x["map"] == y["map"] and x["loss100"] and not y["loss100"]]

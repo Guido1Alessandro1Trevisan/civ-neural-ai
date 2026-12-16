@@ -256,7 +256,7 @@ def compute_method_roi_ledger(runs_dir: Path, *, discount_gamma: float = 0.85) -
         }
         for fam in METHOD_ROI_FAMILIES
     }
-    total_spend_all = 0.0
+    total_spend_all = unclassified_spend = 0.0
     n_res_total = len(resolves)
     for idx, r in enumerate(resolves):
         pid = str(r.get("pred_id") or "")
@@ -264,17 +264,18 @@ def compute_method_roi_ledger(runs_dir: Path, *, discount_gamma: float = 0.85) -
         tag = str(r.get("tag") or pred.get("tag") or "")
         hyp = str(pred.get("hypothesis") or r.get("hypothesis") or "")
         fam = classify_method_family(tag, hyp)
+        cost = max(0.0, float(r.get("actual_cost_usd") or 0.0))
+        total_spend_all += cost
         if fam not in acc:
+            unclassified_spend += cost
             continue
         bucket = acc[fam]
         age = max(0, (n_res_total - 1) - idx)
         w = gamma ** age
         bucket["n_runs"] += 1
         bucket["disc_runs"] += w
-        cost = max(0.0, float(r.get("actual_cost_usd") or 0.0))
         bucket["total_spend_usd"] += cost
         bucket["disc_spend"] += w * cost
-        total_spend_all += cost
         if r.get("confounded") is True:
             bucket["n_confounded"] += 1
         elif r.get("succeeded") is True:
@@ -367,6 +368,7 @@ def compute_method_roi_ledger(runs_dir: Path, *, discount_gamma: float = 0.85) -
     return {
         "total_resolved": len(resolves),
         "total_spend_usd": round(total_spend_all, 2),
+        "unclassified_spend_usd": round(unclassified_spend, 2),
         "families": families_out,
         "ranked_families": ranked,
         "top_recommended_families": ranked[:3],
@@ -384,7 +386,7 @@ def format_method_roi_and_hyperband_block(
     lines = [
         "=== EMPIRICAL METHOD-ROI ALLOCATOR & HYPERBAND RUNG PROTOCOL ===",
         f"Ledger: n={roi_ledger.get('total_resolved', 0)}, spend=${roi_ledger.get('total_spend_usd', 0.0)}, "
-        f"top_ucb={list(roi_ledger.get('top_recommended_families') or ranked[:3])}",
+        f"unclassified=${roi_ledger.get('unclassified_spend_usd', 0.0)}, top_ucb={list(roi_ledger.get('top_recommended_families') or ranked[:3])}",
     ]
     for fam in ranked:
         m = fams.get(fam)
@@ -594,6 +596,7 @@ def _resolve_readonly_cmd(provider: str, prompt: str, *, timeout_sec: int) -> Op
         return [
             exe,
             "exec",
+            "--ephemeral",
             "-c",
             'model_reasoning_effort="medium"',
             "--sandbox",
@@ -602,8 +605,8 @@ def _resolve_readonly_cmd(provider: str, prompt: str, *, timeout_sec: int) -> Op
             prompt,
         ] if exe else None
     if p == "agy":
-        exe = shutil.which("agy") or ("/home/guido/.local/bin/agy" if Path("/home/guido/.local/bin/agy").is_file() else None)
-        return [exe, "-p", prompt, "--mode", "plan", "--effort", "medium", "--sandbox", "--print-timeout", f"{int(timeout_sec)}s"] if exe else None
+        exe = shutil.which("agy") or shutil.which(str(Path.home() / ".local/bin/agy"))
+        return [exe, "-p", prompt, "--mode", "plan", "--effort", "medium", "--sandbox", "--output-format", "json", "--print-timeout", f"{int(timeout_sec)}s"] if exe else None
     return None
 
 
@@ -625,14 +628,18 @@ def default_council_agent_runner(
     if local_bin not in env.get("PATH", ""):
         env["PATH"] = f"{local_bin}:{env.get('PATH', '/usr/local/bin:/usr/bin:/bin')}"
 
-    deadline = time.monotonic() + max(15.0, float(timeout_sec))
+    deadline = time.monotonic() + timeout_sec
     for idx, cand in enumerate(fallbacks):
         rem_total = deadline - time.monotonic()
-        if rem_total < 10.0:
+        if rem_total < 1.0:
             break
-        # Cap first attempt so a hung primary leaves time for a healthy fallback within the single deadline
-        per_try = int(rem_total) if idx == len(fallbacks) - 1 else max(25, int(min(rem_total, max(90.0, float(timeout_sec) * 0.60))))
-        cmd = _resolve_readonly_cmd(cand, prompt, timeout_sec=per_try)
+        # Reserve a quarter for a short independent fallback. Charge process
+        # startup and every retry to the same deadline, even for tiny budgets.
+        per_try = max(1, int(min(rem_total, timeout_sec * .75 if idx == 0 else rem_total)))
+        brief = ("Use the supplied evidence only, no tool calls. Respond in <=250 words."
+                 if idx or "Stage-2 Cross-Examiner" in prompt else
+                 "Use the inline digest. Limit additional checks to two targeted reads. Respond in <=450 words.")
+        cmd = _resolve_readonly_cmd(cand, prompt + "\n" + brief, timeout_sec=per_try)
         if not cmd:
             err_trace.append(f"missing:{cand}")
             continue
@@ -648,7 +655,7 @@ def default_council_agent_runner(
                 text=True,
                 start_new_session=True,
             )
-            out, err = proc.communicate(timeout=per_try)
+            out, err = proc.communicate(timeout=max(0., min(per_try, deadline - time.monotonic())))
             rc = proc.returncode
         except subprocess.TimeoutExpired:
             if proc is not None:
@@ -657,15 +664,25 @@ def default_council_agent_runner(
                 except OSError:
                     proc.kill()
                 try:
-                    proc.communicate(timeout=5)
-                except Exception:
-                    pass
+                    proc.communicate(timeout=max(0., min(5., deadline - time.monotonic())))
+                except subprocess.TimeoutExpired:
+                    proc.wait()
             err_trace.append(f"timeout:{cand}:{per_try}s")
             continue
         except OSError as exc:
             err_trace.append(f"os_error:{cand}:{exc}")
             continue
         text = (out or "").strip()
+        if cand == "agy" and rc == 0 and text:
+            try:
+                result = json.loads(text)
+            except json.JSONDecodeError:
+                result = None
+            if not isinstance(result, dict) or result.get("status") != "SUCCESS":
+                err_trace.append("provider_error:agy:invalid_or_failed_result")
+                continue
+            response = result.get("response")
+            text = response.strip() if isinstance(response, str) else ""
         err_marker = _text_looks_like_provider_error(text)
         if rc == 0 and text and err_marker is None:
             return True, cand, text[:12000]
@@ -919,21 +936,23 @@ def run_two_stage_council(
         ok1, used1, rep1 = f1.result()
         ok2, used2, rep2 = f2.result()
 
-    # Stage 2: adversarial cross-examination (only if at least one Stage-1 report succeeded)
+    # A single report still warrants adversarial review. Never treat a failure as evidence.
     x1 = x2 = ""
     x_ok1 = x_ok2 = False
+    cross1 = cross2 = None
     if ok1 or ok2:
+        missing = "No report available. Critique the sole available report and flag missing evidence."
         xp1 = _build_stage2_cross_exam_prompt(
-            kind=kind, my_role=role1, peer_role=role2, my_report=rep1, peer_report=rep2
+            kind=kind, my_role=role1, peer_role=role2, my_report=rep1 if ok1 else missing, peer_report=rep2 if ok2 else missing
         )
         xp2 = _build_stage2_cross_exam_prompt(
-            kind=kind, my_role=role2, peer_role=role1, my_report=rep2, peer_report=rep1
+            kind=kind, my_role=role2, peer_role=role1, my_report=rep2 if ok2 else missing, peer_report=rep1 if ok1 else missing
         )
         with ThreadPoolExecutor(max_workers=2) as ex:
             fx1 = ex.submit(runner, used1, xp1, repo_dir, stage2_timeout_sec)
             fx2 = ex.submit(runner, used2, xp2, repo_dir, stage2_timeout_sec)
-            x_ok1, _, x1 = fx1.result()
-            x_ok2, _, x2 = fx2.result()
+            x_ok1, cross1, x1 = fx1.result()
+            x_ok2, cross2, x2 = fx2.result()
 
     out_dir = runs_dir / "council_reports"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -945,9 +964,15 @@ def run_two_stage_council(
         failed_providers.append(f"seat1:{prov1}:{str(rep1)[:120]}")
     if not ok2:
         failed_providers.append(f"seat2:{prov2}:{str(rep2)[:120]}")
+    if ok1 or ok2:
+        if not x_ok1:
+            failed_providers.append(f"seat1:stage2:{used1}:{str(x1)[:120]}")
+        if not x_ok2:
+            failed_providers.append(f"seat2:stage2:{used2}:{str(x2)[:120]}")
     council_health = {
         "seats_ok": seats_ok,
-        "degraded": seats_ok < 2,
+        "cross_exams_ok": int(x_ok1) + int(x_ok2),
+        "degraded": bool(failed_providers),
         "failed_providers": failed_providers,
     }
     dossier = {
@@ -961,8 +986,8 @@ def run_two_stage_council(
         "council_health": council_health,
         "wall_s": round(time.time() - t0, 1),
         "seats": [
-            {"seat": 1, "role": role1, "requested_provider": prov1, "used_provider": used1, "stage1_ok": ok1, "stage2_ok": x_ok1},
-            {"seat": 2, "role": role2, "requested_provider": prov2, "used_provider": used2, "stage1_ok": ok2, "stage2_ok": x_ok2},
+            {"seat": 1, "role": role1, "requested_provider": prov1, "used_provider": used1, "stage1_ok": ok1, "stage2_ok": x_ok1, "stage2_provider": cross1},
+            {"seat": 2, "role": role2, "requested_provider": prov2, "used_provider": used2, "stage1_ok": ok2, "stage2_ok": x_ok2, "stage2_provider": cross2},
         ],
         "stage1_reports": {role1: rep1, role2: rep2},
         "stage2_cross_exam": {role1: x1, role2: x2},

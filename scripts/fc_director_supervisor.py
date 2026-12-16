@@ -1004,13 +1004,17 @@ def summarize_progress_self_awareness(registry_db: Path) -> Dict[str, Any]:
             total_exps = int(total_row["n"]) if total_row is not None else 0
             diff_sel = ", difficulty" if "difficulty" in cols else ""
             recent_exps = conn.execute(
-                f"SELECT id, tag, config_json, notes{diff_sel} FROM experiments ORDER BY id DESC LIMIT 200"
+                f"SELECT id, tag, config_json, notes, win_rate_pct, verdict{diff_sel} FROM experiments ORDER BY id DESC LIMIT 200"
             ).fetchall()
             exps_since_deity = 0
             last_deity_tag: Optional[str] = None
             for er in recent_exps:
                 erd = dict(er)
-                if _experiment_mentions_deity(erd):
+                if (lab_mem._is_comparable_production_wave(erd)
+                        and str(erd.get("verdict") or "").upper() not in
+                        {"", "PENDING", "QUEUED", "RUNNING", "TERMINATED", "FAILED", "ABORTED"}
+                        and not lab_mem._parse_exp_config(erd).get("sealed")
+                        and _experiment_mentions_deity(erd)):
                     last_deity_tag = str(erd.get("tag") or "") or None
                     break
                 exps_since_deity += 1
@@ -1190,13 +1194,16 @@ def summarize_lab_efficiency_telemetry(
             conn = sqlite3.connect(str(db_p), timeout=3.0)
             conn.row_factory = sqlite3.Row
             try:
-                row = conn.execute(
-                    "SELECT tag, created_at FROM experiments WHERE UPPER(COALESCE(verdict, '')) = 'PROMOTE' "
-                    "ORDER BY id DESC LIMIT 1"
-                ).fetchone()
+                rows = conn.execute(
+                    "SELECT tag, ts_utc, config_json FROM experiments "
+                    "WHERE UPPER(COALESCE(verdict, '')) = 'PROMOTE' ORDER BY id DESC"
+                )
+                # An edited board verdict can contradict the recorded evaluation.
+                row = next((r for r in rows if str(lab_mem._parse_exp_config(dict(r)).get(
+                    "verdict", "PROMOTE")).upper() == "PROMOTE"), None)
                 if row is not None:
                     last_promo_tag = str(row["tag"] or "")
-                    ts_raw = row["created_at"]
+                    ts_raw = row["ts_utc"]
                     if isinstance(ts_raw, (int, float)) and float(ts_raw) > 0:
                         hours_since_last_promotion = round(max(0.0, (now - float(ts_raw)) / 3600.0), 2)
                     elif isinstance(ts_raw, str) and ts_raw.strip():
@@ -1212,6 +1219,11 @@ def summarize_lab_efficiency_telemetry(
                 conn.close()
         except sqlite3.Error:
             pass
+    spend_since_promotion = 0.0
+    for r in reversed(resolves):
+        if _is_live_promotion_resolution(r):
+            break
+        spend_since_promotion += float(r.get("actual_cost_usd") or 0.0)
     spend_since_last_success_usd = 0.0
     for r in reversed(resolves):
         if r.get("succeeded") is True:
@@ -1241,6 +1253,7 @@ def summarize_lab_efficiency_telemetry(
         "last_promotion_tag": last_promo_tag,
         "hours_since_last_promotion": hours_since_last_promotion,
         "spend_since_last_success_usd": spend_since_last_success_usd,
+        "spend_since_last_live_promote_usd": round(spend_since_promotion, 2),
     }
 
 
@@ -1748,7 +1761,7 @@ def build_director_prompt(
         "Track TWO benchmarks separately: (1) strongest unrestricted legitimate agent (hybrid/search/planning/ES/RL all authorized) "
         "and (2) strongest search-free neural agent (PureCivFormer).",
         f"PRIMARY OPERATIONAL METRIC: time & dollars per verified playing-strength improvement "
-        f"(hours_since_last_promo={le.get('hours_since_last_promotion')}, spend_since_last_success=${le.get('spend_since_last_success_usd', pt.get('spend_since_last_success_usd', 0.0))}). "
+        f"(hours_since_last_promo={le.get('hours_since_last_promotion')}, logged_spend_since_last_promo=${pt.get('spend_since_last_live_promote_usd', le.get('spend_since_last_live_promote_usd', 'unknown'))}). "
         "Every experiment and process must justify itself against this metric.",
         "FULL STRATEGIC AUTONOMY (Director-Owned): Abandon stagnant configs, replace algorithms/architectures/curricula, challenge prior methods via controlled experiments, "
         "and invest in high-leverage paradigms (Continuous Expert Iteration, FoW-safe ISMCTS/planning, credit-assignment RL, Guided ES, non-Space victories). "
