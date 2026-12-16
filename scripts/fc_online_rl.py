@@ -5289,10 +5289,9 @@ def build_gpu_learner_command(
     script_path: Optional[str] = None,
 ) -> List[str]:
     """Build moving-anchor or dual-anchor online RL update command."""
-    # SMDP advantages consume critic estimates even when value loss is off.
-    # Keep explicit PLAN ablations possible, but do not add one by default.
+    # Current FCT1 actors record PLAN mixtures, never categorical draws.
     if plan_pg_coef is None:
-        plan_pg_coef = 0.0 if vf_coef == 0.0 and crn_grpo_weight == 1.0 else 0.06
+        plan_pg_coef = 0.0
     eff_bptt_len = int(bptt_len)
     eff_bptt_burn_in = int(bptt_burn_in)
     if eff_bptt_len < 1:
@@ -5885,6 +5884,15 @@ def run_local_gpu_learner_step(
 # ============================================================================
 # Continuous Async Online RL Engine (`OnlineRLLineage`)
 # ============================================================================
+
+def validate_actor_plan_pg(coef: Optional[float]) -> None:
+    """Reject incompatible online objectives before acquiring any workers."""
+    if coef is not None and coef != 0.0:
+        raise ValueError(
+            "--plan-pg-coef must be zero for online FCT1 actors. They log mixtures "
+            "without sampled_plan_idx and plan_behavior_logp."
+        )
+
 
 @dataclasses.dataclass
 class OnlineRLConfig:
@@ -10644,6 +10652,7 @@ class OnlineRLLineage:
 
     def run(self) -> Dict[str, Any]:
         """Run the continuous async online RL loop with hard signal, budget, and `finally:` VM safety."""
+        validate_actor_plan_pg(self.config.plan_pg_coef)
         apply_worker_oom_score_adj()
         self.work_dir.mkdir(parents=True, exist_ok=True)
         self.checkpoints_dir.mkdir(parents=True, exist_ok=True)
@@ -10992,7 +11001,7 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         "--plan-pg-coef",
         type=float,
         default=None,
-        help="Requested discrete SMDP PLAN weight (requires logged samples and behavior log-probabilities)",
+        help="Discrete PLAN weight (only zero supported by current online FCT1 actors)",
     )
     parser.add_argument(
         "--plan-pg-ent-coef",
@@ -11379,6 +11388,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(json.dumps(read_lineage_status(cfg), indent=2))
         return 0
     if args.cmd == "run":
+        try:
+            validate_actor_plan_pg(cfg.plan_pg_coef)
+        except ValueError as exc:
+            print(f"[online_rl] {exc}", file=sys.stderr)
+            return 2
         if not cfg.dry_run and not bool(getattr(args, "skip_integrity_gate", False)):
             try:
                 import fc_learning_integrity_gate as _lig  # type: ignore

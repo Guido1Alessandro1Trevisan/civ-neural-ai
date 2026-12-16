@@ -1586,7 +1586,7 @@ def test_concurrent_collect_scp_staging_and_metrics_parsing_both_backends(
             "--prev-cvfc",
             "--crn-grpo",
             "--plan-pg-smdp",
-            "--plan-pg-coef 0.06",
+            "--plan-pg-coef 0 ",
             "--plan-aux-coef 0.08",
             "--sub12-kl-mult 4",
             "--threat-kl-peace-mult 1",

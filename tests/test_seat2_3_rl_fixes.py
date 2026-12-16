@@ -37,6 +37,32 @@ def test_plan_requires_an_actual_sample_and_behavior_logp():
     assert lp.tolist() == [-2., 0.]
 
 
+def test_online_plan_pg_rejected_before_fleet_even_in_dry_run(monkeypatch, capsys):
+    monkeypatch.setattr(online, "OnlineRLLineage", lambda *_: pytest.fail("created lineage"))
+    for coef in (".2", "-.2", "nan", "inf"):
+        assert online.main(["run", "--dry-run", "--engine-profile", "v26_plan_macro_r6",
+                            "--plan-pg-coef", coef]) == 2
+        assert "plan-pg-coef" in capsys.readouterr().err
+
+
+def test_explicit_plan_pg_cannot_export_mixture_only_update(tmp_path):
+    model = bm.PureCivFormer(world_layers=1, action_layers=1)
+    initial, out, metrics = (tmp_path / name for name in ("init.cvfc", "out.cvfc", "metrics.json"))
+    bm.export_cvfc_binary(model, initial)
+    batch = _make_tiny_varlen_batch(tmp_path, model, n_seeds=4, turns_per_ep=4)
+    with np.load(batch) as f:
+        rows = dict(f)
+    rows["plan_probs"] = np.full((len(rows["turn"]), bm.N_PLANS), 1 / bm.N_PLANS, dtype=np.float32)
+    np.savez(batch, **rows)
+    with pytest.raises(ValueError, match="sampled_plan_idx"):
+        rl.main([
+            "train", "--init-cvfc", str(initial), "--rl-batch", str(batch),
+            "--out-cvfc", str(out), "--metrics-json", str(metrics), "--epochs", "1",
+            "--plan-pg-coef", ".2", "--plan-pg-smdp",
+        ])
+    assert not out.exists() and not metrics.exists()
+
+
 @pytest.mark.parametrize("bad_replay", [False, True])
 def test_online_learner_plan_mixture_and_pre_optimizer_quarantine(tmp_path, monkeypatch, bad_replay):
     torch.manual_seed(42)
@@ -64,7 +90,7 @@ def test_online_learner_plan_mixture_and_pre_optimizer_quarantine(tmp_path, monk
     assert rl.main([
         "train", "--init-cvfc", str(initial), "--rl-batch", str(batch),
         "--out-cvfc", str(out), "--metrics-json", str(metrics), "--epochs", "1",
-        "--bptt-len", "1", "--plan-pg-coef", ".1", "--plan-pg-smdp",
+        "--bptt-len", "1", "--plan-pg-coef", "0", "--plan-pg-smdp",
         "--require-replay-parity", "--use-behavior-logp",
     ]) == 0
     report = json.loads(metrics.read_text())
@@ -75,13 +101,14 @@ def test_online_learner_plan_mixture_and_pre_optimizer_quarantine(tmp_path, monk
         assert not out.exists()
     else:
         assert report["plan_pg_active"] is False
-        assert report["plan_pg_coef"] == 0 and "sampled_plan" in report["plan_pg_disabled_reason"]
+        assert report["plan_pg_coef"] == 0 and report["plan_pg_disabled_reason"] is None
         assert report["plan_probs_override_frac"] == 1
         assert not referee.ppo_step0_mismatch(online.parse_real_bnw_rl_metrics(report))
         assert out.is_file()
 
 
-def test_sampled_smdp_uses_logged_draws_at_midturn_revisions(tmp_path, monkeypatch):
+@pytest.mark.parametrize("repeat", [False, True])
+def test_sampled_smdp_uses_logged_draws_at_midturn_revisions(tmp_path, monkeypatch, repeat):
     torch.manual_seed(123)
     model = bm.PureCivFormer(world_layers=1, action_layers=1)
     initial = tmp_path / "init.cvfc"
@@ -93,7 +120,10 @@ def test_sampled_smdp_uses_logged_draws_at_midturn_revisions(tmp_path, monkeypat
     mixtures = np.zeros((2, bm.N_PLANS), dtype=np.float32)
     mixtures[:, :2] = [[.8, .2], [.2, .8]]
     rows["plan_probs"] = mixtures[np.tile([0, 0, 1, 1], 4)]
-    rows["sampled_plan_idx"] = np.tile([1, -1, 0, -1], 4)
+    if repeat:
+        # The sampler draws the same option from the same mixture twice.
+        rows["plan_probs"][:] = mixtures[0]
+    rows["sampled_plan_idx"] = np.tile([1, -1, int(repeat), -1], 4)
     rows["plan_behavior_logp"] = np.tile([np.log(.2), np.nan, np.log(.2), np.nan], 4)
     np.savez(batch, **rows)
     seen = []
@@ -111,7 +141,7 @@ def test_sampled_smdp_uses_logged_draws_at_midturn_revisions(tmp_path, monkeypat
         "--out-cvfc", str(tmp_path / "out.cvfc"), "--epochs", "1",
         "--plan-pg-coef", ".1", "--plan-pg-smdp", "--val-frac", "0",
     ]) == 0
-    assert sorted(seen) == [0] * 4 + [1] * 4
+    assert sorted(seen) == [int(repeat)] * 4 + [1] * 4
 
 
 @pytest.mark.parametrize("arg,expected", [(None, .08), ("0", 0.), ("0.0", 0.), (".03", .03)])

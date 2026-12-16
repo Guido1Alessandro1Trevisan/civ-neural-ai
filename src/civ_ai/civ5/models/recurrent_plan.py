@@ -777,6 +777,7 @@ def compute_smdp_plan_advantages(
     dones: ArrayLike,
     episode_ids: Optional[ArrayLike] = None,
     *,
+    sampled_revisions: Optional[ArrayLike] = None,
     plan_probs: Optional[ArrayLike] = None,
     world_feat_emp: Optional[ArrayLike] = None,
     commit_interval: int = 10,
@@ -793,7 +794,9 @@ def compute_smdp_plan_advantages(
 
     Groups per-decision records into chronologically sorted `(episode_id, turn)` buckets
     (matching `compute_decision_level_turn_gae`), detects `[PLAN]` revision boundaries:
-      - Primary (when valid `plan_probs [N, P]` is provided and non-start unchanged turn
+      - An explicit boolean sampled_revisions mask overrides all heuristics.
+        Repeated draws count even when neither option nor mixture changes.
+      - Otherwise (when valid `plan_probs [N, P]` is provided and non-start unchanged turn
         fraction within the episode >= `persist_unchanged_min_frac` (0.25)):
             Split turns at each observed change between adjacent decision rows
             (maximum absolute probability difference above plan_change_tol).
@@ -942,7 +945,16 @@ def compute_smdp_plan_advantages(
     revisions = np.zeros(n, dtype=bool)
     revisions[ep_rows] = True
     persistent = np.zeros(len(episodes), dtype=bool)
-    if pp_np is not None:
+    if sampled_revisions is not None:
+        draws = (sampled_revisions.detach().cpu().numpy()
+                 if _is_torch_tensor(sampled_revisions) else np.asarray(sampled_revisions))
+        if draws.shape != (n,) or draws.dtype.kind != "b":
+            raise ValueError("sampled_revisions must be a boolean mask aligned with decisions")
+        revisions = draws[sort_idx]
+        # A filtered or truncated prefix can start with a held option. Give
+        # credit only to logged draws, never to a synthetic episode start.
+        persistent[:] = True
+    elif pp_np is not None:
         # Classify persistence using the original turn starts only. Repeated
         # rows within a turn must not make an EMA episode look persistent.
         plans = pp_np[sort_idx]

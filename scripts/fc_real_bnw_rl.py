@@ -5751,6 +5751,8 @@ def cmd_train(args: argparse.Namespace) -> int:
             )
 
     requested_plan_pg_coef = float(getattr(args, "plan_pg_coef", 0.0))
+    if not math.isfinite(requested_plan_pg_coef) or requested_plan_pg_coef < 0:
+        raise ValueError("--plan-pg-coef must be finite and nonnegative")
     plan_pg_disabled_reason = None
     commitments = None
     if requested_plan_pg_coef > 0:
@@ -5763,7 +5765,7 @@ def cmd_train(args: argparse.Namespace) -> int:
             if commitments is None:
                 plan_pg_disabled_reason = "missing_or_invalid_sampled_plan_idx_or_plan_behavior_logp"
     if plan_pg_disabled_reason:
-        print(f"[bnw-rl-train] discrete PLAN PG disabled: {plan_pg_disabled_reason}", flush=True)
+        raise ValueError(f"Cannot apply --plan-pg-coef: {plan_pg_disabled_reason}")
     old_plan_idx, old_plan_lp = commitments if commitments is not None else (None, None)
     plan_pg_active = commitments is not None
     plan_pg_coef = requested_plan_pg_coef if plan_pg_active else 0.0
@@ -6315,8 +6317,9 @@ def cmd_train(args: argparse.Namespace) -> int:
             smdp_turns,
             smdp_dones,
             ep_ids_all_np,
-            plan_probs=batch_plan_probs_np,
-            world_feat_emp=emp_wf0_np,
+            # Use every draw to end its predecessor, including draws later
+            # excluded from the optimizer by validation or dynamic sampling.
+            sampled_revisions=old_plan_idx >= 0,
             commit_interval=plan_commit_interval,
             gamma=gamma_turn_eff,
             lam_opt=plan_smdp_lambda,
@@ -6333,6 +6336,9 @@ def cmd_train(args: argparse.Namespace) -> int:
             "lam_opt": plan_smdp_lambda,
         }
         print(f"[bnw-rl-train] plan_pg_smdp={plan_smdp_stats}", flush=True)
+
+    if plan_pg_active and not plan_rev_mask[train_idx_t].any():
+        raise ValueError("Cannot apply --plan-pg-coef: no eligible training revisions")
 
     # Counterfactual outcome scores & group IDs for optional `--cf-rank-coef > 0`
     cf_score_key = next((k for k in ("cf_score", "outcome_score", "branch_score") if k in data), None)

@@ -2149,6 +2149,7 @@ def test_highbatch_gate_rejects_batch_duplication(monkeypatch):
 
 @pytest.mark.parametrize("mutation,expected", [
     ("midturn", "mid-turn PLAN"), ("gap", "PLAN gap"), ("mask", "held-out PLAN"), ("plan", "critic-free"),
+    ("unsampled", "without sampled draws"), ("repeat_draw", "repeated sampled PLAN"),
     ("scenario", "scenario validation"), ("cutoff", "CRN opening"),
     ("reward", "tech milestone"), ("clamp", "corrective gradient"),
 ])
@@ -2174,6 +2175,16 @@ def test_credit_boundary_mutations(monkeypatch, mutation, expected):
         original = online_rl.build_gpu_learner_command
         monkeypatch.setattr(online_rl, "build_gpu_learner_command",
                             lambda **kw: original(**kw, plan_pg_coef=.06))
+    elif mutation == "repeat_draw":
+        original = recurrent_plan.compute_smdp_plan_advantages
+
+        def infer_draws(*args, **kwargs):
+            kwargs.pop("sampled_revisions", None)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(recurrent_plan, "compute_smdp_plan_advantages", infer_draws)
+    elif mutation == "unsampled":
+        monkeypatch.setattr(online_rl, "validate_actor_plan_pg", lambda coef: None)
     elif mutation == "scenario":
         monkeypatch.setattr(gate.bnw_rl, "validation_openings", lambda data, n: data["seed"])
     elif mutation == "cutoff":

@@ -2226,6 +2226,11 @@ def check_credit_boundaries() -> Dict[str, Any]:
                         plan_probs=np.array([[.9, .1]] * 2 + [[.1, .9]] * 2), gamma=.5)
     if not np.array_equal(mask, [1, 0, 1, 0]) or not np.allclose(ret, [2., 0., 8., 0.]):
         reasons.append("mid-turn PLAN revision credit")
+    _, ret, mask = plan([1., 2., 4., 8.], [0.] * 4, [0, 1, 1, 2], [0, 0, 0, 1],
+                        plan_probs=np.array([[.9, .1]] * 4), gamma=.5,
+                        sampled_revisions=[True, False, True, False])
+    if not np.array_equal(mask, [1, 0, 1, 0]) or not np.allclose(ret, [2., 0., 8., 0.]):
+        reasons.append("repeated sampled PLAN draw lost")
     masks = []
     for q in (.8, .1):
         _, _, mask = plan([0.] * 4, [0.] * 4, [1, 2, 1, 2], [0, 1, 0, 1], [10, 10, 20, 20],
@@ -2238,6 +2243,17 @@ def check_credit_boundaries() -> Dict[str, Any]:
                                                out_cvfc="d", metrics_json="e", vf_coef=0., crn_grpo_weight=1.)
     if float(cmd[cmd.index("--plan-pg-coef") + 1]) != 0.:
         reasons.append("critic-free default enables critic PLAN loss")
+
+    default_cmd = online_rl.build_gpu_learner_command(init_cvfc="a", anchor_cvfc="b", rl_batch="c",
+                                                       out_cvfc="d", metrics_json="e")
+    if float(default_cmd[default_cmd.index("--plan-pg-coef") + 1]) != 0.:
+        reasons.append("online default requests unsupported discrete PLAN credit")
+    try:
+        online_rl.validate_actor_plan_pg(.2)
+    except ValueError:
+        pass
+    else:
+        reasons.append("online FCT1 accepts discrete PLAN credit without sampled draws")
 
     bank = [dict(load_save=f"save{i}", bank_seed=3000000+i, horizon_turns=30) for i in range(8)]
     jobs = worker.build_jobs_from_mix_spec({}, total_games=64, group_k=2, seed_start=1700000,
