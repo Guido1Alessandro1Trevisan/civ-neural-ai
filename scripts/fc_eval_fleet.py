@@ -2867,6 +2867,9 @@ def merge_and_summarize(
         if explicit_min_pairs is not None
         else (fc_eval.DEFAULT_MIN_PAIRED_GAMES if dev_ladder else 100)
     )
+    # The final fixed-sample test and the interim confidence sequence cover
+    # the same family. --sequential-alpha only tunes the interim bounds.
+    seq_n_hyp = max(1, int(getattr(args, "n_hypotheses", 1) or 1))
     gate = fc_eval.evaluate_promotion_gate(
         cand_cp_rows,
         champ_cp_rows if champ_cp_rows else None,
@@ -2875,6 +2878,7 @@ def merge_and_summarize(
         max_fair_drop_pp=getattr(args, "max_fair_drop_pp", None),
         max_bankrupt_delta_turns=getattr(args, "max_bankrupt_delta_turns", 15.0),
         min_paired_games=fleet_min_paired_games,
+        max_mcnemar_p=0.05 / seq_n_hyp,
         dev_ladder=dev_ladder,
     )
     if futility_report is not None and futility_report.get("early_stop"):
@@ -2892,7 +2896,6 @@ def merge_and_summarize(
         gate["reasons"] = gate_reasons
 
     # Anytime-valid sequential confidence sequence & multiple-testing stats for paired evals
-    seq_n_hyp = max(1, int(getattr(args, "n_hypotheses", 1) or 1))
     seq_alpha = float(getattr(args, "sequential_alpha", 0.05) or 0.05)
     seq_min_pairs = max(1, int(getattr(args, "min_futility_pairs", 180) or 180))
     seq_min_imp = float(getattr(args, "sequential_min_improvement_pp", 0.0) or 0.0)
@@ -3194,7 +3197,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "--n-hypotheses",
         type=int,
         default=1,
-        help="Number of simultaneously tested hypotheses/arms for Bonferroni/Holm multiple-testing adjustment (default 1)",
+        help="Number of arms for Bonferroni correction of interim bounds and final McNemar threshold (default 1)",
     )
     ap.add_argument(
         "--sequential-alpha",

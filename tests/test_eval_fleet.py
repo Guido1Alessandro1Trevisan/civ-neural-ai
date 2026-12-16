@@ -190,6 +190,33 @@ def _make_eval_row(arm: str, seed: int, map_name: str, win: bool, diff: str = "e
     }
 
 
+@pytest.mark.parametrize("k,gains,expected", [
+    (1, 6, "PROMOTE"), (2, 6, "NO-PROMOTE"), (2, 7, "PROMOTE"),
+])
+def test_fleet_final_mcnemar_controls_family_error(tmp_path: Path, k: int, gains: int, expected: str) -> None:
+    """Six unanimous gains have exact p=.03125, seven have p=.015625."""
+    maps = ("Pangaea.lua", "Continents.lua", "Archipelago.lua")
+    rows = [
+        _make_eval_row(arm, 1500001 + i, maps[i % 3], arm == "challenger" and i < gains)
+        for i in range(108) for arm in ("champion", "challenger")
+    ]
+    shard = tmp_path / "shard.jsonl"
+    shard.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    args = argparse.Namespace(mode="sealed", tag="family", gate_metric="official_win",
+                              target_difficulty="emperor", n_hypotheses=k, checkpoint="test.cvfc")
+    result = fleet.merge_and_summarize(
+        [shard], out_dir=tmp_path, args=args, wall_s=1, fleet_used=[], engine_env={},
+        experiment_ledger_path=tmp_path / "ledger.jsonl", registry_db_path=tmp_path / "reg.db",
+    )
+    gate = result["promotion_gate"]
+    assert gate["mcnemar_p"] == 2 ** (1 - gains)
+    assert gate["paired_ci"]["ci_lo"] > 0
+    assert gate["verdict"] == expected
+    assert gate["checks"]["max_mcnemar_p"] == pytest.approx(.05 / k)
+    assert gate["checks"]["mcnemar_p_met"] == (expected == "PROMOTE")
+    assert json.loads((tmp_path / "eval_summary.json").read_text())["promotion_gate"] == gate
+
+
 def test_merge_and_summarize_emits_sequential_stats_and_respects_futility_early_stop(tmp_path: Path) -> None:
     """Paired merge_and_summarize emits `sequential_stats` and enforces NO-PROMOTE on sequential futility stop."""
     maps = ("Pangaea.lua", "Continents.lua", "Archipelago.lua")
@@ -615,3 +642,33 @@ def test_quarantined_engine_rejected_before_claims(tmp_path, monkeypatch, digest
     monkeypatch.setattr(fleet.fc_eval, "sha256_file", lambda path: digest)
     with pytest.raises(ValueError, match="FoW quarantine"):
         fleet.main(["--binary", str(binary), "--checkpoint", "test.cvfc", "--out-dir", str(tmp_path)])
+
+
+@pytest.mark.parametrize("treatment", [
+    {"CIV5_FC_VARLEN_WORLD": "0"}, {}, None,
+])
+def test_promotion_rejects_unmatched_engine_settings(treatment) -> None:
+    control = {"CIV5_FC_VARLEN_WORLD": "1"}
+    a = [dict(_make_eval_row("challenger", i, "Pangaea", i < 12), engine_env=control)
+         for i in range(108)]
+    b = [dict(_make_eval_row("champion", i, "Pangaea", False), engine_env=control)
+         for i in range(108)]
+    assert fleet.fc_eval.evaluate_promotion_gate(a, b)["verdict"] == "PROMOTE"
+    a[-1]["engine_env"] = treatment
+    assert fleet.fc_eval.evaluate_promotion_gate(a, b)["verdict"] == "NO-PROMOTE"
+
+
+def test_declared_policy_treatment_still_checks_shared_settings() -> None:
+    control = {"CIV5_FC_VARLEN_WORLD": "1"}
+    a = [dict(_make_eval_row("challenger", i, "Pangaea", i < 12),
+              engine_env=dict(control, CIV5_FC_ENSEMBLE_SHA256="weights")) for i in range(108)]
+    b = [dict(_make_eval_row("champion", i, "Pangaea", False), engine_env=control)
+         for i in range(108)]
+    def verdict():
+        return fleet.fc_eval.evaluate_promotion_gate(
+            a, b, treatment_env_keys=("CIV5_FC_ENSEMBLE_SHA256",)
+        )["verdict"]
+
+    assert verdict() == "PROMOTE"
+    a[-1]["engine_env"]["CIV5_FC_VARLEN_WORLD"] = "0"
+    assert verdict() == "NO-PROMOTE"

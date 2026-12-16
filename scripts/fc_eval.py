@@ -2275,8 +2275,12 @@ def evaluate_promotion_gate(
     rng_seed: int = 42,
     dev_ladder: bool = False,
     require_sealed_seeds_for_cert: bool = True,
+    treatment_env_keys: Sequence[str] = (),
 ) -> Dict[str, Any]:
     """Evaluate the hardened Council-approved automatic `PROMOTE` / `NO-PROMOTE` gate.
+
+    By default each pair must have identical runtime flags. For an intentional
+    policy intervention, declare its environment keys before comparing arms.
 
     Rules:
       1. `cp_leak == 0` mandatory across ALL attempted games in both arms (fail on any leak or missing audit).
@@ -2393,8 +2397,16 @@ def evaluate_promotion_gate(
 
     # Validate both full arms before slicing. Prince and bankruptcy guards also use
     # outcomes outside the target difficulty.
-    complete = (_complete_official_panel(c_valid) and _complete_official_panel(h_valid)
-                and bool(_pair_rows_by_key(c_valid, h_valid)))
+    full_pairs = _pair_rows_by_key(c_valid, h_valid)
+    allowed = set(treatment_env_keys)
+    checks["treatment_env_keys"] = sorted(allowed)
+    env_match = bool(full_pairs) and all(
+        _paired_engine_env_matches(c, h, allowed) for c, h in full_pairs
+    )
+    checks["matched_engine_env"] = env_match
+    if full_pairs and not env_match:
+        reasons.append("UNMATCHED_ENGINE_ENV")
+    complete = _complete_official_panel(c_valid) and _complete_official_panel(h_valid) and env_match
     checks["complete_matched_panel"] = complete
     if not complete:
         reasons.append("INVALID_OR_UNMATCHED_PANEL")
@@ -2635,6 +2647,18 @@ def evaluate_promotion_gate(
 
 _PAIR_CONTEXT = ("map", "engine_hash", "db_hash", "lua_hash", "major_civs",
                  "major_leaders", "seat_civ", "seat_leader")
+
+
+def _paired_engine_env_matches(a: Mapping[str, Any], b: Mapping[str, Any], allowed: set[str]) -> bool:
+    # Legacy panels may omit the field on both arms. A one-sided omission
+    # cannot establish equivalence, even if the other environment is empty.
+    if "engine_env" not in a or "engine_env" not in b:
+        return "engine_env" not in a and "engine_env" not in b
+    left, right = a["engine_env"], b["engine_env"]
+    if not isinstance(left, Mapping) or not isinstance(right, Mapping):
+        return False
+    return ({k: v for k, v in left.items() if k not in allowed}
+            == {k: v for k, v in right.items() if k not in allowed})
 
 
 def _row_horizon_ended(row: Mapping[str, Any], allow_truncated_horizon_turns: Optional[int] = None) -> bool:
