@@ -1,0 +1,36 @@
+{"seed": 1392001, "turn": null}
+{"seed": 1392002, "turn": null}
+{"seed": 1392003, "turn": null}
+{"seed": 1392004, "turn": 44, "prefix": 504, "sham": {"target": [44, 0, 10, -1, "OP_DEFEND_CITY", 1, 1255, 27, 16], "orders": [[44, 0, 11, 1433, "RANGE_STRIKE_UNIT", 0, 1376, 27, 11], [44, 0, 11, 1499, "MOVE_TACTICAL", 6, 1499, 25, 14], [44, 0, 11, 1094, "UNIT_SKIP", 11, 1094, 23, 25]]}, "cap": {"target": [44, 0, 10, -1, "OP_DEFEND_CITY", 1, 1055, 24, 11], "orders": [[44, 0, 11, 1433, "RANGE_STRIKE_UNIT", 0, 1376, 27, 11], [44, 0, 11, 1499, "UNIT_FORTIFY", 10, 1499, 24, 11], [44, 0, 11, 1094, "UNIT_SKIP", 11, 1094, 23, 25]]}}
+{"seed": 1392005, "turn": null}
+{"seed": 1392006, "turn": null}
+{"seed": 1392007, "turn": null}
+{"seed": 1392008, "turn": null}
+{"seed": 1392009, "turn": null}
+{"seed": 1392010, "turn": 49, "prefix": 578, "sham": {"target": [49, 0, 10, -1, "OP_DEFEND_CITY", 1, 1293, 50, 31], "orders": [[49, 0, 11, 1540, "RANGE_STRIKE_UNIT", 0, 1114, 52, 27], [49, 0, 11, 1532, "UNIT_SKIP", 11, 1532, 54, 30], [49, 0, 11, 1574, "UNIT_FORTIFY", 10, 1574, 55, 26]]}, "cap": {"target": [49, 0, 10, -1, "OP_DEFEND_CITY", 1, 1055, 54, 30], "orders": [[49, 0, 11, 1540, "RANGE_STRIKE_UNIT", 0, 1114, 52, 27], [49, 0, 11, 1532, "UNIT_SKIP", 11, 1532, 54, 30], [49, 0, 11, 1574, "UNIT_FORTIFY", 10, 1574, 55, 26]]}}
+{"seed": 1392011, "turn": null}
+{"seed": 1392012, "turn": null}
+{"seed": 1392013, "turn": null}
+{"seed": 1392014, "turn": null}
+{"seed": 1392015, "turn": null}
+{"seed": 1392016, "turn": null}
+{"seed": 1392017, "turn": null}
+{"seed": 1392018, "turn": null}
+{"seed": 1392019, "turn": 44, "prefix": 427, "sham": {"target": [44, 0, 10, -1, "OP_DEFEND_CITY", 1, 1223, 19, 16], "orders": [[44, 0, 11, 1492, "RANGE_STRIKE_UNIT", 0, 1325, 23, 14], [44, 0, 11, 1090, "MOVE_TACTICAL", 6, 1090, 18, 24]]}, "cap": {"target": [44, 0, 10, -1, "OP_DEFEND_CITY", 1, 1055, 22, 14], "orders": [[44, 0, 11, 1492, "RANGE_STRIKE_UNIT", 0, 1325, 23, 14], [44, 0, 11, 1090, "MOVE_TACTICAL", 6, 1090, 18, 24]]}}
+{"seed": 1392020, "turn": null}
+{"seed": 1392021, "turn": 42, "prefix": 357, "sham": {"target": [42, 0, 10, -1, "OP_DEFEND_CITY", 1, 1273, 44, 21], "orders": [[42, 0, 11, 1085, "MOVE_TACTICAL", 6, 1085, 45, 23], [42, 0, 11, 1284, "MOVE_TACTICAL", 6, 1284, 43, 24], [42, 0, 11, 1284, "MOVE_TACTICAL", 6, 1284, 43, 23], [42, 0, 11, 1305, "MOVE_TACTICAL", 6, 1305, 45, 22], [42, 0, 11, 1305, "UNIT_SKIP", 11, 1305, 45, 22], [42, 0, 11, 1337, "MOVE_TACTICAL", 6, 1337, 44, 25], [42, 0, 11, 1337, "UNIT_SKIP", 11, 1337, 44, 25]]}, "cap": {"target": [42, 0, 10, -1, "OP_DEFEND_CITY", 1, 1055, 44, 25], "orders": [[42, 0, 11, 1085, "MOVE_TACTICAL", 6, 1085, 45, 23], [42, 0, 11, 1284, "MOVE_TACTICAL", 6, 1284, 44, 25], [42, 0, 11, 1284, "UNIT_SKIP", 11, 1284, 44, 25], [42, 0, 11, 1305, "MOVE_TACTICAL", 6, 1305, 45, 22], [42, 0, 11, 1305, "UNIT_SKIP", 11, 1305, 45, 22], [42, 0, 11, 1337, "MOVE_TACTICAL", 6, 1337, 45, 26], [42, 0, 11, 1337, "UNIT_SKIP", 11, 1337, 45, 26]]}}
+{"seed": 1392022, "turn": null}
+{"seed": 1392023, "turn": null}
+{"seed": 1392024, "turn": null}
+{"seed": 1392025, "turn": 38, "prefix": 380, "sham": {"target": [38, 0, 10, -1, "OP_DEFEND_CITY", 1, 1456, 49, 17], "orders": [[38, 0, 11, 1266, "MOVE_TACTICAL", 6, 1266, 49, 20], [38, 0, 11, 1227, "MOVE_TACTICAL", 6, 1227, 32, 12]]}, "cap": {"target": [38, 0, 10, -1, "OP_DEFEND_CITY", 1, 1055, 46, 18], "orders": [[38, 0, 11, 1266, "MOVE_TACTICAL", 6, 1266, 49, 18], [38, 0, 11, 1227, "MOVE_TACTICAL", 6, 1227, 32, 12]]}}
+{"seed": 1392026, "turn": null}
+{"seed": 1392027, "turn": null}
+{"seed": 1392028, "turn": null}
+{"seed": 1392029, "turn": null}
+{"seed": 1392030, "turn": null}
+{"seed": 1392031, "turn": null}
+{"seed": 1392032, "turn": 34, "prefix": 357, "sham": {"target": [34, 0, 10, -1, "OP_DEFEND_CITY", 1, 1245, 57, 19], "orders": [[34, 0, 11, 1330, "RANGE_STRIKE_UNIT", 0, 1255, 60, 21]]}, "cap": {"target": [34, 0, 10, -1, "OP_DEFEND_CITY", 1, 1055, 60, 22], "orders": [[34, 0, 11, 1330, "RANGE_STRIKE_UNIT", 0, 1255, 60, 21]]}}
+{"seed": 1392033, "turn": 42, "prefix": 398, "sham": {"target": [42, 0, 10, -1, "OP_DEFEND_CITY", 1, 1200, 56, 23], "orders": []}, "cap": {"target": [42, 0, 10, -1, "OP_DEFEND_CITY", 1, 1055, 59, 26], "orders": []}}
+{"seed": 1392034, "turn": null}
+{"seed": 1392035, "turn": null}
+{"seed": 1392036, "turn": null}

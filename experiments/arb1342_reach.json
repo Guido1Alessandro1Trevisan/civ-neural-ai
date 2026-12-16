@@ -1,0 +1,114 @@
+{
+  "rows": {
+    "1392004": {
+      "error": 8.106231689453125e-06,
+      "reached": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+      ]
+    },
+    "1392010": {
+      "error": 7.3909759521484375e-06,
+      "reached": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+      ]
+    },
+    "1392019": {
+      "error": 3.814697265625e-06,
+      "reached": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+      ]
+    },
+    "1392021": {
+      "error": 7.62939453125e-06,
+      "reached": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+      ]
+    },
+    "1392025": {
+      "error": 7.62939453125e-06,
+      "reached": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+      ]
+    },
+    "1392032": {
+      "error": 9.5367431640625e-06,
+      "reached": [
+        true,
+        true,
+        true,
+        true,
+        true,
+        false,
+        false,
+        false,
+        false,
+        true
+      ]
+    },
+    "1392033": {
+      "error": 1.239776611328125e-05,
+      "reached": [
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false,
+        false
+      ]
+    }
+  },
+  "reached": [
+    1392032
+  ],
+  "max_error": 1.239776611328125e-05,
+  "passed": false
+}
