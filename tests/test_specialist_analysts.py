@@ -183,6 +183,28 @@ def test_deity_playbook_macro_curves_and_top3_non_combat_gaps(tmp_path: Path) ->
     assert all(g["metric"] not in ("cap_lost_pct", "embarked_loss_ratio") for g in top3)
 
 
+def test_apollo_gap_uses_parts_per_program(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    path = _write_sample_eval(runs)
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for programs, parts in [(8, 4), (8, 3), (8, 5), (0, 0)]:
+        for i, row in enumerate(rows):
+            row.update(apollo_done_turn=240 if i < programs else None, ss_parts_added=int(i < parts))
+        _write_jsonl(path, rows)
+        report = spec.digest_deity_playbook_macro(tmp_path, runs)
+        health = report["health"]
+        assert health["apollo_to_ss_delivery_rate"] == (round(parts / (6 * programs), 4) if programs else None)
+        alerts = [a for a in report["alerts"] if a["metric"] in
+                  ("ss_parts_per_apollo", "apollo_to_ss_delivery_rate")]
+        if programs and parts / programs < 0.5:
+            assert len(alerts) == 1
+            assert alerts[0]["metric"] == "ss_parts_per_apollo"
+            assert alerts[0]["observed"] == parts / programs
+            assert alerts[0]["target"] == 0.5
+        else:
+            assert not alerts
+
+
 def test_subsystem_obs_action_scout_paralysis_starvation_and_sha_change(tmp_path: Path) -> None:
     runs = tmp_path / "runs"
     _write_sample_batch_and_metrics(runs, wave="wave_a", sha="1111aaaa2222bbbb")

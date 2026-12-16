@@ -91,7 +91,7 @@ QUICK_SPEED_MACRO_TARGETS: Dict[str, Any] = {
         "bankrupt_turns_max": 8.0,
         "unhappy_turns_max": 15.0,
         "cap_lost_pct_max": 25.0,
-        "apollo_to_ss_delivery_rate_min": 0.50,
+        "ss_parts_per_apollo_min": 0.50,
         "embarked_loss_ratio_max": 0.12,
     },
 }
@@ -626,12 +626,14 @@ def digest_deity_playbook_macro(repo_dir: Path, runs_dir: Path) -> Dict[str, Any
         "unhappy_turns", health["unhappy_turns_mean"], float(h_tgt["unhappy_turns_max"]), non_combat=True,
         detail=f"Mean unhappy_turns={health['unhappy_turns_mean']}T exceeds <={h_tgt['unhappy_turns_max']}T",
     )
+    # The routing threshold is measured in parts per Apollo. Keep the fraction
+    # of a full six-part ship as a separate descriptive metric in health.
     _add_gap_below(
-        "apollo_to_ss_delivery_rate", apollo_to_ss_delivery_rate, float(h_tgt["apollo_to_ss_delivery_rate_min"]),
-        non_combat=True,
+        "ss_parts_per_apollo", ss_parts_total / apollo_games if apollo_games else None,
+        float(h_tgt["ss_parts_per_apollo_min"]), non_combat=True,
         detail=(
-            f"Apollo->SS delivery rate={apollo_to_ss_delivery_rate} "
-            f"({ss_parts_total} parts across {apollo_games} Apollo games) vs >={h_tgt['apollo_to_ss_delivery_rate_min']}"
+            f"SS parts per Apollo={ss_parts_per_apollo} "
+            f"({ss_parts_total} parts across {apollo_games} Apollo games) vs >={h_tgt['ss_parts_per_apollo_min']}"
         ),
     )
     _add_gap_above(
@@ -1874,7 +1876,7 @@ def _format_one_specialist_line(name: str, dossier: Mapping[str, Any]) -> str:
         div_txt = (" " + " ".join(div_parts)) if div_parts else ""
         summary = (
             f"n={h.get('n_valid_games', 0)} cap_lost={h.get('cap_lost_pct')}% "
-            f"kd={h.get('pooled_kd')} apollo_ss_rate={h.get('apollo_to_ss_delivery_rate')}"
+            f"kd={h.get('pooled_kd')} ss_parts_per_apollo={h.get('ss_parts_per_apollo')} ship_fraction={h.get('apollo_to_ss_delivery_rate')}"
             f"{div_txt} "
             f"top3_non_combat_gaps=[{gaps_txt}]"
         )

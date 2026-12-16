@@ -936,15 +936,16 @@ def test_naval_trade_destinations_ignore_hidden_city_mutations(header, tmp_path)
     subprocess.run([str(exe)], check=True)
 
 
-def test_v17_peacetime_move_refreshes_world_before_next_menu(tmp_path):
-    """Replay the v17 movement hook and cache with empty hostile lists and no threat delta."""
+@pytest.mark.parametrize("stage_name", ["wave17-bm1-criticrouter", "wave18-multi-victory"])
+def test_peacetime_move_refreshes_world_before_next_menu(tmp_path, stage_name):
+    """Replay the staged movement hook and cache with empty hostile lists and no threat delta."""
     import shutil
     import subprocess
 
     compiler = shutil.which("c++")
     if not compiler:
         pytest.skip("C++ compiler unavailable")
-    stage = REPO_ROOT / "cpp/path2_staged/wave17-bm1-criticrouter"
+    stage = REPO_ROOT / "cpp/path2_staged" / stage_name
     src = (stage / "CivFullControlUnits.h").read_text()
     start = src.index("const CvUnit* pMovedU", src.index("const CombatAction eDoneAct"))
     stop = src.index(";", src.index("NotifyWorldUnitMoved(", start)) + 1
