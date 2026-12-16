@@ -1243,6 +1243,7 @@ bool CommitDeal(int,int,CvDeal&) {
     if (accepted && activated) kMyTeam.war=false;
     return accepted;
 }
+PeaceDealProposal FindPeaceDeal(int,int,int,int,PeaceDealProposal p) { return p; }
 PeaceDealProposal offer() {
     PeaceDealProposal best;
 """ + menu + r"""
@@ -1253,8 +1254,10 @@ int run(int kind) {
     constexpr int DIPLO_PROPOSE_PEACE=1, SUB_DIPLOMACY_PROACTIVE=12;
     int iSeat=0, iOther=1, iTurn=30, actionsExecuted=0;
     struct { int last_peace_prop_turn[1][2]; } cd{};
-    struct { int id; } chosen{DIPLO_PROPOSE_PEACE};
-    PeaceDealProposal peaceProp;
+    struct { int id, x; } chosen{DIPLO_PROPOSE_PEACE,kind==1};
+    int kPlayer=0, kOther=1;
+    PeaceDealProposal peaceRequests[2];
+    auto& peaceProp=peaceRequests[chosen.x];
     peaceProp.valid=true;
     peaceProp.is_paid=kind==1;
     peaceProp.is_extract=kind==2;
@@ -1382,3 +1385,224 @@ int main() {
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++11", str(src), "-o", str(exe)], check=True)
     rows = subprocess.check_output([exe], text=True).splitlines()
     assert rows == ["31 0 5 0 0", "31 0 5 5 5"] + ["0 0 0 0 0"] * 4
+
+
+@pytest.mark.parametrize("tree", ["policy", "path2_staged/wave17-bm1-criticrouter",
+                                  "path2_staged/wave18-multi-victory"])
+def test_priced_offers_hide_private_response(tree, tmp_path):
+    """Legal quotes must not encode a rival's reservation price."""
+    import subprocess
+
+    header = (REPO_ROOT / "cpp" / tree / "CivFullControlDiplo.h").read_text()
+
+    def block(start, end):
+        i = header.index(start)
+        return header[i:header.index(end, i)]
+
+    helpers = block("struct LuxuryTradeProposal", "inline void FindOurSpareTradeables")
+    helpers += block("struct WarBribeProposal", "inline bool CanProposeMutualOpenBorders")
+    actions = ["DIPLO_PROPOSE_LUXURY_SWAP", "DIPLO_BRIBE_WAR"]
+    calls = ["FindSurplusLuxuryTrade(me,other)", "FindWarBribeDeal(me,other,20)"]
+    props = ["luxProp", "bribeProp"]
+    amounts = ["their_gpt", "our_gpt"]
+    if tree == "policy":
+        helpers += block("struct SellAccessDealProposal", "} // namespace diplo_detail")
+        actions += ["DIPLO_SELL_EMBASSY", "DIPLO_SELL_OPEN_BORDERS"]
+        calls += ["FindSellEmbassyDeal(me,other,20)", "FindSellOpenBordersDeal(me,other,20)"]
+        props += ["sellEmbProp", "sellObProp"]
+        amounts += ["their_gpt", "their_gpt"]
+    execute = ""
+    for action in actions:
+        start = header.index("else if (chosen.id == " + action + ")")
+        execute += header[start:header.index("\n        }", start) + 10] + "\n"
+    select = "\n".join(f"auto {var} = diplo_detail::{call};" for var, call in zip(props, calls))
+    show = "\n".join(f'printf("%d ", {var}.valid ? {var}.{amount} : 0);'
+                     for var, amount in zip(props, amounts))
+    src = tmp_path / "terms.cpp"
+    src.write_text(r"""
+#include <cstdio>
+#include <algorithm>
+#include <vector>
+using PlayerTypes=int; using TeamTypes=int; using ResourceTypes=int;
+using TechTypes=int; using ResourceUsageTypes=int;
+enum { NO_PLAYER=-1, NO_TEAM=-1, NO_RESOURCE=-1, NO_TECH=-1, MAX_MAJOR_CIVS=3,
+       RESOURCEUSAGE_LUXURY, RESOURCEUSAGE_STRATEGIC, TRADE_ITEM_RESOURCES,
+       TRADE_ITEM_THIRD_PARTY_WAR, TRADE_ITEM_GOLD_PER_TURN, TRADE_ITEM_GOLD,
+       TRADE_ITEM_ALLOW_EMBASSY, TRADE_ITEM_OPEN_BORDERS, SUB_DIPLOMACY_PROACTIVE };
+enum Action { """ + ", ".join(actions) + r""" };
+int turn, limit, illegal, reads, commits;
+struct CvResourceInfo { int getResourceUsage() const { return RESOURCEUSAGE_LUXURY; } } res;
+struct Game {
+    Game& getGame() { return *this; }
+    int getGameTurn() { return turn; }
+    Game& getGameSpeedInfo() { return *this; }
+    int GetDealDuration() { return 20; }
+    int getNumResourceInfos() { return 1; }
+    CvResourceInfo* getResourceInfo(int) { return &res; }
+} GC;
+struct CvTreasury { int GetGold() { return 0; } } treasury;
+struct CvPlayer {
+    int id;
+    int GetID() const { return id; }
+    int getTeam() const { return id; }
+    bool isMajorCiv() const { return true; }
+    bool isAlive() const { return true; }
+    int GetMilitaryMight() const { return 10; }
+    int GetScore() const { return 100; }
+    int getNumResourceAvailable(int,bool) const { return id ? 0 : 2; }
+    int calculateGoldRate() const { return 10; }
+    int GetExcessHappiness() const { return 8; }
+    CvTreasury* GetTreasury() const { return &treasury; }
+} players[3]={{0},{1},{2}};
+CvPlayer& GET_PLAYER(int i) { return players[i]; }
+struct CvTeamTechs { bool HasTech(int) const { return false; } };
+struct CvTeam {
+    int id;
+    CvTeamTechs* GetTeamTechs() { return nullptr; }
+    bool isHasMet(int) const { return true; }
+    bool isAtWar(int i) const { return id==0 && i==2; }
+    bool canDeclareWar(int,int) { return true; }
+    bool isOpenBordersTradingAllowedWithTeam(int) const { return true; }
+    bool IsAllowsOpenBordersToTeam(int) const { return false; }
+} teams[3]={{0},{1},{2}};
+CvTeam& GET_TEAM(int i) { return teams[i]; }
+struct CvDeal {
+    int price=0;
+    CvDeal(int,int) {}
+    void ClearItems() {}
+    void SetFromPlayer(int) {}
+    void SetToPlayer(int) {}
+    void SetDuration(int) {}
+    bool IsPossibleToTradeItem(int from,int,int,...) { return from != illegal; }
+    void AddThirdPartyWar(int,int) {}
+    void AddOpenBorders(int,int) {}
+    void AddAllowEmbassy(int) {}
+    void AddGoldTrade(int,int) {}
+    void AddGoldPerTurnTrade(int,int p,int) { price=p; }
+    void AddResourceTrade(int,int,int,int) {}
+};
+namespace diplo_detail {
+enum { DIPLO_CD_RESOURCE, DIPLO_CD_BRIBE, DIPLO_CD_EMBASSY, DIPLO_CD_OPEN_BORDERS };
+bool IsV26SpaceConvEnabled() { return false; }
+int GetAluminumResourceType() { return -1; }
+int GetElectricityTechType() { return -1; }
+float CoarseMilitaryAdvisorRatio(int,int) { return 1.f; }
+void FindOurSpareTradeables(const CvPlayer&,const CvPlayer&,int,int&,int&,int&) {}
+bool RivalAcceptsTradeDeal(int,CvDeal& d,int) { ++reads; return d.price<=limit; }
+bool CommitDeal(int,int,CvDeal&) { ++commits; return true; }
+""" + helpers + r"""
+}
+struct Audit { void RecordOrderExecution(int,int,const char*,bool,int) {} } audit;
+struct Cooldown {
+    int last_trade_prop_turn[1][2] = {};
+    void RecordCategory(int,int,int,int) {}
+} cd;
+int main() {
+    int iSeat=0, eMyPlayer=0, iOther=1, eOther=1, iDealDur=20;
+    auto me=players[0], other=players[1];
+    auto traceCommitFail=[](int,const char*) {};
+    for (illegal=-1; illegal<2; ++illegal) for (turn=0; turn<5; ++turn)
+    for (int bound : {10, 4, 0}) {
+        int iTurn=turn, actionsExecuted=0;
+        reads=commits=0; limit=bound;
+""" + select + show + r"""
+        int pre=reads;
+        for (int i=0; i<""" + str(len(actions)) + r"""; ++i) {
+            struct { int id; } chosen{i};
+            if (false) {}
+""" + execute + r"""
+        }
+        printf("%d %d %d %d\n",pre,reads-pre,commits,actionsExecuted);
+    }
+}
+""")
+    exe = tmp_path / "terms"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++11", str(src), "-o", str(exe)], check=True)
+    rows = [list(map(int, line.split())) for line in subprocess.check_output([exe], text=True).splitlines()]
+    assert len(rows) == 45
+    for i, row in enumerate(rows):
+        prices = row[:-4]
+        assert prices == rows[i-i % 3][:-4], rows[:3]
+        if i >= 15:
+            assert not any(row)
+            continue
+        assert all(p > 0 for p in prices)
+        accepted = sum(p <= (10, 4, 0)[i % 3] for p in prices)
+        assert row[-4:] == [0, len(actions), accepted, accepted], rows[:3]
+    assert {r[0] for r in rows[:15]} == ({7, 5, 4, 3, 2} if tree == "policy" else {7, 5, 3})
+    assert {r[1] for r in rows[:15]} == {4, 8}
+    if tree == "policy":
+        assert all({r[j] for r in rows[:15]} == {1, 2} for j in (2, 3))
+
+
+@pytest.mark.parametrize("tree", ["policy", "path2_staged/wave17-bm1-criticrouter",
+                                  "path2_staged/wave18-multi-victory"])
+def test_peace_request_precedes_rival_reply(tree, tmp_path):
+    """Probe the actual menu and commit branches with a controlled rival reply."""
+    import subprocess
+
+    header = (REPO_ROOT / "cpp" / tree / "CivFullControlDiplo.h").read_text()
+    start = header.index("// 1. DIPLO_PROPOSE_PEACE")
+    menu = header[start:header.index("// 2. DIPLO_DECLARE_WAR", start)]
+    start = header.index("if (chosen.id == DIPLO_PROPOSE_PEACE)")
+    execution = header[start:header.index("else if (chosen.id == DIPLO_DECLARE_WAR)", start)]
+    src = tmp_path / "request.cpp"
+    src.write_text(r"""
+#include <algorithm>
+#include <cstdio>
+#include <vector>
+enum { DIPLO_PROPOSE_PEACE, SUB_DIPLOMACY_PROACTIVE, NO_RESOURCE=-1,
+       FC_DIPLO_MIN_WAR_TURNS_FOR_PEACE=5, FC_DIPLO_PEACE_PROP_COOLDOWN_TURNS=3 };
+int willing, reads, paid, commits;
+struct CvDeal { CvDeal(int,int) {} };
+struct Team {
+    bool war=true;
+    bool canChangeWarPeace(int) { return true; }
+    bool isPermanentWarPeace(int) { return false; }
+    bool isAtWar(int) { return war; }
+} kMyTeam;
+struct Audit { void RecordOrderExecution(int,int,const char*,bool,int) {} } audit;
+namespace diplo_detail {
+float ClampF(float a,float b,float c) { return std::min(c,std::max(a,b)); }
+struct PeaceDealProposal {
+    bool valid=false, is_paid=false, is_extract=false;
+    int cost_score=0, their_city_id=-1, their_lux=-1, their_gpt=0, their_gold=0;
+};
+PeaceDealProposal FindPeaceDeal(int,int,int,int,PeaceDealProposal p=PeaceDealProposal()) {
+    ++reads; p.valid=willing; return p;
+}
+bool BuildPeaceDeal(int,int,int,int,PeaceDealProposal p,CvDeal&) { paid=p.is_paid; return true; }
+PeaceDealProposal PublicPaidPeace(int,int,int,int) {
+    PeaceDealProposal p; p.valid=p.is_paid=true; p.cost_score=2; return p;
+}
+bool CommitDeal(int,int,CvDeal&) { ++commits; kMyTeam.war=false; return true; }
+}
+struct Candidate { int id,x,y; float feat[16]; };
+Candidate MakeCandidate(int id,int,int x,int y,const char*,float) { return {id,x,y,{}}; }
+int main() {
+    int iSeat=0, iTurn=50, iOther=1, eMyPlayer=0, eOther=1, eOtherTeam=1;
+    int iWarTurns=15, iMyWars=1, iMyHap=1, iDealDur=20, iPeaceDur=10, kPlayer=0, kOther=1;
+    bool bAtWar=true, bPropExists=false;
+    float fMilRatio=.6f;
+    auto fillSharedRivalFeats=[](Candidate&) {};
+    auto traceCommitFail=[](int,const char*) {};
+    for (willing=0; willing<=1; ++willing) {
+        struct { int last_peace_prop_turn[1][2]; } cd{};
+        std::vector<Candidate> cands;
+        reads=commits=0;
+""" + menu + r"""
+        printf("%zu %d", cands.size(), reads);
+        for (auto chosen : cands) {
+            int actionsExecuted=0;
+            kMyTeam.war=true; paid=-1;
+""" + execution + r"""
+            printf(" %d %d %d %d", chosen.x, chosen.y, actionsExecuted, paid);
+        }
+        printf(" %d %d\n", reads, commits);
+    }
+}
+""")
+    exe = tmp_path / "request"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++11", str(src), "-o", str(exe)], check=True)
+    rows = subprocess.check_output([exe], text=True).splitlines()
+    assert rows == ["2 0 0 0 0 -1 1 2 0 -1 2 0", "2 0 0 0 1 0 1 2 1 1 2 2"]

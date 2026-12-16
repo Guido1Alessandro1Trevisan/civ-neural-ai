@@ -489,6 +489,16 @@ struct LuxuryTradeProposal {
           deal_duration(30) {}
 };
 
+// One public quote per action, with no private valuation or extra save state.
+// Cycle through legal terms so a rejected opening price cannot permanently
+// hide lower bids. Only the displayed terms may be submitted for acceptance.
+template <typename Proposal>
+inline Proposal PublicTradeQuote(const std::vector<Proposal>& terms) {
+    if (terms.empty()) return Proposal();
+    const size_t turn = static_cast<size_t>(GC.getGame().getGameTurn());
+    return terms[turn % terms.size()];
+}
+
 // Populate a CvDeal from a LuxuryTradeProposal.
 inline bool BuildLuxuryDeal(PlayerTypes eMyPlayer,
                             PlayerTypes eOther,
@@ -557,17 +567,17 @@ inline bool BuildLuxuryDeal(PlayerTypes eMyPlayer,
     return false;
 }
 
-// Find a legal, rival-acceptable surplus luxury swap (preferred) or surplus luxury sale for GPT/gold.
+// Find a legal surplus luxury swap (preferred) or surplus luxury sale for GPT/gold.
 inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const CvPlayer& kOther) {
-    LuxuryTradeProposal best;
+    std::vector<LuxuryTradeProposal> terms;
     const PlayerTypes eMyPlayer = kPlayer.GetID();
     const PlayerTypes eOther    = kOther.GetID();
     const int iDealDur = GC.getGame().getGameSpeedInfo().GetDealDuration();
-    best.deal_duration = (iDealDur > 0) ? iDealDur : 30;
+    const int duration = (iDealDur > 0) ? iDealDur : 30;
 
     const int iNumRes = GC.getNumResourceInfos();
     if (iNumRes <= 0) {
-        return best;
+        return PublicTradeQuote(terms);
     }
 
     // Single pass over resources: collect our surplus luxuries that rival lacks,
@@ -580,7 +590,7 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
     std::vector<ResourceTypes> theirSurplus;
     std::vector<StratCand>     ourStratCand;
     CvDeal kProbe(eMyPlayer, eOther);
-    kProbe.SetDuration(best.deal_duration);
+    kProbe.SetDuration(duration);
 
     const bool v26SpaceConv = IsV26SpaceConvEnabled();
     const ResourceTypes eAlumRes = v26SpaceConv ? GetAluminumResourceType() : NO_RESOURCE;
@@ -661,12 +671,11 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
                                 cand.their_lux     = eAlumRes;
                                 cand.their_res_qty = q;
                                 cand.our_gpt       = gptTiers[t];
-                                cand.deal_duration = best.deal_duration;
+                                cand.deal_duration = duration;
                                 CvDeal kDeal(eMyPlayer, eOther);
-                                if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
-                                    RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
+                                if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal)) {
                                     cand.valid = true;
-                                    return cand;
+                                    terms.push_back(cand);
                                 }
                             }
                         }
@@ -679,12 +688,11 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
                                 cand.their_lux     = eAlumRes;
                                 cand.their_res_qty = q;
                                 cand.our_gold      = goldTiers[t];
-                                cand.deal_duration = best.deal_duration;
+                                cand.deal_duration = duration;
                                 CvDeal kDeal(eMyPlayer, eOther);
-                                if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
-                                    RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
+                                if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal)) {
                                     cand.valid = true;
-                                    return cand;
+                                    terms.push_back(cand);
                                 }
                             }
                         }
@@ -696,7 +704,7 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
 
     // Early short-circuit when neither side has surplus luxuries (skip Priorities 1-4; return immediately if no spare strategics).
     if (ourSurplus.empty() && theirSurplus.empty() && ourStratCand.empty()) {
-        return best;
+        return PublicTradeQuote(terms);
     }
 
     if (!(ourSurplus.empty() && theirSurplus.empty())) {
@@ -706,12 +714,11 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
                 LuxuryTradeProposal cand;
                 cand.our_lux       = ourSurplus[i];
                 cand.their_lux     = theirSurplus[j];
-                cand.deal_duration = best.deal_duration;
+                cand.deal_duration = duration;
                 CvDeal kDeal(eMyPlayer, eOther);
-                if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
-                    RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
+                if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal)) {
                     cand.valid = true;
-                    return cand;
+                    terms.push_back(cand);
                 }
             }
         }
@@ -728,12 +735,11 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
                         LuxuryTradeProposal cand;
                         cand.their_lux     = theirSurplus[j];
                         cand.our_gpt       = kBuyGptTiers[t];
-                        cand.deal_duration = best.deal_duration;
+                        cand.deal_duration = duration;
                         CvDeal kDeal(eMyPlayer, eOther);
-                        if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
-                            RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
+                        if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal)) {
                             cand.valid = true;
-                            return cand;
+                            terms.push_back(cand);
                         }
                     }
                 }
@@ -749,12 +755,11 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
                     cand.our_lux       = ourSurplus[i];
                     cand.our_res_qty   = 1;
                     cand.their_gpt     = kGptTiers[t];
-                    cand.deal_duration = best.deal_duration;
+                    cand.deal_duration = duration;
                     CvDeal kDeal(eMyPlayer, eOther);
-                    if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
-                        RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
+                    if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal)) {
                         cand.valid = true;
-                        return cand;
+                        terms.push_back(cand);
                     }
                 }
             }
@@ -772,12 +777,11 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
                     cand.our_lux       = ourSurplus[i];
                     cand.our_res_qty   = 1;
                     cand.their_gold    = kGoldTiers[t];
-                    cand.deal_duration = best.deal_duration;
+                    cand.deal_duration = duration;
                     CvDeal kDeal(eMyPlayer, eOther);
-                    if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
-                        RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
+                    if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal)) {
                         cand.valid = true;
-                        return cand;
+                        terms.push_back(cand);
                     }
                 }
             }
@@ -785,7 +789,7 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
     }
 
     if (ourStratCand.empty()) {
-        return best;
+        return PublicTradeQuote(terms);
     }
 
     // Priority 5: Sell spare strategic resources (Horses/Iron/Coal/Oil/Alum) for rival GPT or lump gold.
@@ -818,12 +822,11 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
             cand.our_lux       = eRes;
             cand.our_res_qty   = iQty;
             cand.their_gpt     = stratGptTiers[t];
-            cand.deal_duration = best.deal_duration;
+            cand.deal_duration = duration;
             CvDeal kDeal(eMyPlayer, eOther);
-            if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
-                RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
+            if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal)) {
                 cand.valid = true;
-                return cand;
+                terms.push_back(cand);
             }
         }
         // Fallback: lump gold (40/unit, then 25/unit)
@@ -836,17 +839,16 @@ inline LuxuryTradeProposal FindSurplusLuxuryTrade(const CvPlayer& kPlayer, const
             cand.our_lux       = eRes;
             cand.our_res_qty   = iQty;
             cand.their_gold    = stratGoldTiers[t];
-            cand.deal_duration = best.deal_duration;
+            cand.deal_duration = duration;
             CvDeal kDeal(eMyPlayer, eOther);
-            if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal) &&
-                RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
+            if (BuildLuxuryDeal(eMyPlayer, eOther, cand, kDeal)) {
                 cand.valid = true;
-                return cand;
+                terms.push_back(cand);
             }
         }
     }
 
-    return best;
+    return PublicTradeQuote(terms);
 }
 
 // Helper: find one tradeable spare luxury (avail > 1) and one spare strategic (avail >= 2) we can offer in deals.
@@ -986,10 +988,58 @@ inline bool BuildPeaceDeal(PlayerTypes eMyPlayer,
     return true;
 }
 
+// Candidate construction may check item legality, never the rival's reply.
+inline PeaceDealProposal PublicPaidPeace(const CvPlayer& kPlayer,
+                                         const CvPlayer& kOther,
+                                         int iDealDur,
+                                         int iPeaceDur) {
+    const PlayerTypes eMyPlayer = kPlayer.GetID();
+    const PlayerTypes eOther = kOther.GetID();
+    std::vector<PeaceDealProposal> terms;
+    const int iMyGold  = (kPlayer.GetTreasury() != NULL) ? kPlayer.GetTreasury()->GetGold() : 0;
+    const int iMyGpt   = kPlayer.calculateGoldRate();
+
+    ResourceTypes eSpareLux = NO_RESOURCE;
+    ResourceTypes eSpareStrat = NO_RESOURCE;
+    int iSpareStratQty = 0;
+    FindOurSpareTradeables(kPlayer, kOther, iDealDur, eSpareLux, eSpareStrat, iSpareStratQty);
+
+    // Ascending affordable concession tiers: GPT only -> spare resource -> resource + GPT -> gold + GPT
+    struct Tier { int gpt; int gold; ResourceTypes res; int qty; int cost; };
+    std::vector<Tier> tiers;
+    if (iMyGpt >= 1)  tiers.push_back({std::min(3, iMyGpt), 0, NO_RESOURCE, 0, 1});
+    if (eSpareStrat != NO_RESOURCE) tiers.push_back({0, 0, eSpareStrat, iSpareStratQty, 1});
+    if (iMyGpt >= 4)  tiers.push_back({6, 0, NO_RESOURCE, 0, 2});
+    if (eSpareLux != NO_RESOURCE) tiers.push_back({0, 0, eSpareLux, 1, 2});
+    if (eSpareStrat != NO_RESOURCE && iMyGpt >= 2) tiers.push_back({4, 0, eSpareStrat, iSpareStratQty, 2});
+    if (iMyGpt >= 8)  tiers.push_back({10, 0, NO_RESOURCE, 0, 3});
+    if (eSpareLux != NO_RESOURCE && iMyGpt >= 3) tiers.push_back({5, 0, eSpareLux, 1, 3});
+    if (iMyGold >= 40) tiers.push_back({std::max(0, std::min(6, iMyGpt)), std::min(iMyGold, 150), eSpareLux, (eSpareLux != NO_RESOURCE ? 1 : 0), 4});
+
+    for (size_t i = 0; i < tiers.size(); ++i) {
+        PeaceDealProposal cand;
+        cand.is_paid     = true;
+        cand.our_gpt     = tiers[i].gpt;
+        cand.our_gold    = tiers[i].gold;
+        cand.our_res     = tiers[i].res;
+        cand.our_res_qty = tiers[i].qty;
+        cand.cost_score  = tiers[i].cost;
+        CvDeal kDeal(eMyPlayer, eOther);
+        if (BuildPeaceDeal(eMyPlayer, eOther, iDealDur, iPeaceDur, cand, kDeal)) {
+            cand.valid = true;
+            terms.push_back(cand);
+        }
+    }
+    return PublicTradeQuote(terms);
+}
+
+// Execution only. Never substitute a payment for a free request, or bid
+// against private valuations until a different set of terms is accepted.
 inline PeaceDealProposal FindPeaceDeal(const CvPlayer& kPlayer,
                                        const CvPlayer& kOther,
                                        int iDealDur,
-                                       int iPeaceDur) {
+                                       int iPeaceDur,
+                                       const PeaceDealProposal& request) {
     PeaceDealProposal best;
     const PlayerTypes eMyPlayer = kPlayer.GetID();
     const PlayerTypes eOther    = kOther.GetID();
@@ -1053,55 +1103,22 @@ inline PeaceDealProposal FindPeaceDeal(const CvPlayer& kPlayer,
     }
 
     // 2. Paid peace when rival is open to concessions (up to PEACE_TREATY_SUBMISSION; never cities!)
+    if (!request.is_paid || !request.valid) return best;
     const PeaceTreatyTypes eAccept = pRivalDiplo->GetTreatyWillingToAccept(eMyPlayer);
     if (eAccept <= PEACE_TREATY_WHITE_PEACE || eAccept > PEACE_TREATY_SUBMISSION) {
         return best;
     }
 
-    // Pure-Neural Paid Peace: offer any legal affordable deal the rival ACTUALLY accepts (iVal >= 0)
-    // instead of a hardcoded iWarLoss*12 gate — let the model freely decide whether to accept or reject!
-    const int iMyGold  = (kPlayer.GetTreasury() != NULL) ? kPlayer.GetTreasury()->GetGold() : 0;
-    const int iMyGpt   = kPlayer.calculateGoldRate();
-
-    ResourceTypes eSpareLux = NO_RESOURCE;
-    ResourceTypes eSpareStrat = NO_RESOURCE;
-    int iSpareStratQty = 0;
-    FindOurSpareTradeables(kPlayer, kOther, iDealDur, eSpareLux, eSpareStrat, iSpareStratQty);
-
-    // Ascending affordable concession tiers: GPT only -> spare resource -> resource + GPT -> gold + GPT
-    struct Tier { int gpt; int gold; ResourceTypes res; int qty; int cost; };
-    std::vector<Tier> tiers;
-    if (iMyGpt >= 1)  tiers.push_back({std::min(3, iMyGpt), 0, NO_RESOURCE, 0, 1});
-    if (eSpareStrat != NO_RESOURCE) tiers.push_back({0, 0, eSpareStrat, iSpareStratQty, 1});
-    if (iMyGpt >= 4)  tiers.push_back({6, 0, NO_RESOURCE, 0, 2});
-    if (eSpareLux != NO_RESOURCE) tiers.push_back({0, 0, eSpareLux, 1, 2});
-    if (eSpareStrat != NO_RESOURCE && iMyGpt >= 2) tiers.push_back({4, 0, eSpareStrat, iSpareStratQty, 2});
-    if (iMyGpt >= 8)  tiers.push_back({10, 0, NO_RESOURCE, 0, 3});
-    if (eSpareLux != NO_RESOURCE && iMyGpt >= 3) tiers.push_back({5, 0, eSpareLux, 1, 3});
-    if (iMyGold >= 40) tiers.push_back({std::max(0, std::min(6, iMyGpt)), std::min(iMyGold, 150), eSpareLux, (eSpareLux != NO_RESOURCE ? 1 : 0), 4});
-
-    for (size_t i = 0; i < tiers.size(); ++i) {
-        PeaceDealProposal cand;
-        cand.is_paid     = true;
-        cand.our_gpt     = tiers[i].gpt;
-        cand.our_gold    = tiers[i].gold;
-        cand.our_res     = tiers[i].res;
-        cand.our_res_qty = tiers[i].qty;
-        cand.cost_score  = tiers[i].cost;
-        CvDeal kDeal(eMyPlayer, eOther);
-        if (!BuildPeaceDeal(eMyPlayer, eOther, iDealDur, iPeaceDur, cand, kDeal)) {
-            continue;
-        }
-        const int iVal = pRivalDealAI->GetDealValue(&kDeal);
-        if (iVal != INT_MAX && iVal != -INT_MAX && iVal >= 0) {
-            cand.valid = true;
-            return cand;
-        }
+    CvDeal kDeal(eMyPlayer, eOther);
+    if (!BuildPeaceDeal(eMyPlayer, eOther, iDealDur, iPeaceDur, request, kDeal)) {
+        return best;
     }
+    const int iVal = pRivalDealAI->GetDealValue(&kDeal);
+    if (iVal != INT_MAX && iVal != -INT_MAX && iVal >= 0) return request;
     return best;
 }
 
-// Find a legal, rival-acceptable Third-Party War Bribe deal (pay kOther to declare war on a dangerous eTarget).
+// Find a legal Third-Party War Bribe deal (pay kOther to declare war on a dangerous eTarget).
 struct WarBribeProposal {
     bool          valid;
     PlayerTypes   target_player;
@@ -1158,6 +1175,7 @@ inline WarBribeProposal FindWarBribeDeal(const CvPlayer& kPlayer,
                                          const CvPlayer& kOther,
                                          int iDealDur) {
     WarBribeProposal best;
+    std::vector<WarBribeProposal> terms;
     const PlayerTypes eMyPlayer  = kPlayer.GetID();
     const PlayerTypes eOther     = kOther.GetID();
     const TeamTypes   eMyTeam    = kPlayer.getTeam();
@@ -1229,13 +1247,12 @@ inline WarBribeProposal FindWarBribeDeal(const CvPlayer& kPlayer,
         cand.our_res_qty           = tiers[i].qty;
         cand.cost_score            = tiers[i].cost;
         CvDeal kDeal(eMyPlayer, eOther);
-        if (BuildWarBribeDeal(eMyPlayer, eOther, iDealDur, cand, kDeal) &&
-            RivalAcceptsTradeDeal(eOther, kDeal, eMyPlayer)) {
+        if (BuildWarBribeDeal(eMyPlayer, eOther, iDealDur, cand, kDeal)) {
             cand.valid = true;
-            return cand;
+            terms.push_back(cand);
         }
     }
-    return best;
+    return PublicTradeQuote(terms);
 }
 
 // Only item legality is public. Ask the rival after selecting the offer.
@@ -1378,15 +1395,19 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
         }
 
         // 1. DIPLO_PROPOSE_PEACE (White Peace or affordable Paid Peace when losing / multi-war)
-        diplo_detail::PeaceDealProposal peaceProp;
+        diplo_detail::PeaceDealProposal peaceRequests[2];
         if (bAtWar &&
             kMyTeam.canChangeWarPeace(eOtherTeam) &&
             !kMyTeam.isPermanentWarPeace(eOtherTeam) &&
             iWarTurns >= FC_DIPLO_MIN_WAR_TURNS_FOR_PEACE &&
             !bPropExists &&
             (iTurn - cd.last_peace_prop_turn[iSeat][iOther] >= FC_DIPLO_PEACE_PROP_COOLDOWN_TURNS)) {
-            peaceProp = diplo_detail::FindPeaceDeal(kPlayer, kOther, iDealDur, iPeaceDur);
-            if (peaceProp.valid) {
+            CvDeal white(eMyPlayer, eOther);
+            peaceRequests[0].valid = diplo_detail::BuildPeaceDeal(
+                eMyPlayer, eOther, iDealDur, iPeaceDur, peaceRequests[0], white);
+            peaceRequests[1] = diplo_detail::PublicPaidPeace(kPlayer, kOther, iDealDur, iPeaceDur);
+            for (const auto& peaceProp : peaceRequests) {
+                if (!peaceProp.valid) continue;
                 const float fExhaust = diplo_detail::ClampF(static_cast<float>(iWarTurns) / 25.0f, 0.0f, 1.5f);
                 const float fUnderdog = (fMilRatio < 0.85f) ? (1.0f - fMilRatio) : 0.0f;
                 const float fMultiWar = (iMyWars >= 2) ? 0.50f : 0.0f;
@@ -1766,6 +1787,9 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
 
         if (chosen.id == DIPLO_PROPOSE_PEACE) {
             cd.last_peace_prop_turn[iSeat][iOther] = iTurn;
+            const auto& request = peaceRequests[chosen.x == 1 ? 1 : 0];
+            const auto peaceProp = diplo_detail::FindPeaceDeal(
+                kPlayer, kOther, iDealDur, iPeaceDur, request);
             bool bPeaceMade = false;
             if (peaceProp.valid) {
                 CvDeal kDeal(eMyPlayer, eOther);
@@ -1780,7 +1804,7 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
                 }
             }
             audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE,
-                                       peaceProp.is_paid ? "FC::Diplo::ProposePaidPeace" : "FC::Diplo::ProposePeace",
+                                       request.is_paid ? "FC::Diplo::ProposePaidPeace" : "FC::Diplo::ProposePeace",
                                        bPeaceMade, iTurn);
             if (bPeaceMade) {
                 ++actionsExecuted;

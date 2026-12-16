@@ -137,7 +137,7 @@ def test_sell_embassy_and_open_borders_for_gpt_exposed_and_executed() -> None:
     assert re.search(r"DIPLO_SELL_EMBASSY\s*=\s*12", src)
     assert re.search(r"DIPLO_SELL_OPEN_BORDERS\s*=\s*13", src)
 
-    # Helper builders & finders exist and check RivalAcceptsTradeDeal
+    # Finders advertise legal terms. Acceptance belongs to execution.
     for fn_sig in (
         r"\binline\s+bool\s+BuildSellEmbassyDeal\s*\(",
         r"\binline\s+SellAccessDealProposal\s+FindSellEmbassyDeal\s*\(",
@@ -149,8 +149,8 @@ def test_sell_embassy_and_open_borders_for_gpt_exposed_and_executed() -> None:
 
     emb_finder = _extract_cpp_function(src, r"\binline\s+SellAccessDealProposal\s+FindSellEmbassyDeal\s*\(")
     ob_finder = _extract_cpp_function(src, r"\binline\s+SellAccessDealProposal\s+FindSellOpenBordersDeal\s*\(")
-    assert "RivalAcceptsTradeDeal(" in emb_finder and "their_gpt" in emb_finder
-    assert "RivalAcceptsTradeDeal(" in ob_finder and "their_gpt" in ob_finder
+    assert "RivalAcceptsTradeDeal(" not in emb_finder and "their_gpt" in emb_finder
+    assert "RivalAcceptsTradeDeal(" not in ob_finder and "their_gpt" in ob_finder
 
     # Both are enumerated and executed inside RunProactiveDiplomacy
     pro_fn = _extract_cpp_function(src, r"\binline\s+int\s+RunProactiveDiplomacy\s*\(")
