@@ -4387,3 +4387,9 @@ Retire these configurations. Arb1188 Gen 4 failed certification. Arb1196 rolled 
 
 - **Implemented, BM1 H556.** The prior H508 controls offered Writing at median T6 over 36 starts. Among 33 choosing it through T51 the median first pick was T42. Test a [two-stage macro action](https://arxiv.org/abs/1606.04615) on 36 matched arb1349 Dev-Deity starts. Pick Writing when offered on T14–30, then Library on T25–44. Require both stages on 18 starts and 10% more T50 science while retaining cities, military units and capital survival in aggregate. Check control snapshots against the prior fleet records and audit the first changed menu.
 - **Implemented, BM2 H557.** Fit one PLAN vector for both heads on H508. Test on the 36 arb1349 control traces against a training-selected native category and a random-label fit. Include later Library offers through T51 to measure representation. No new worker costs or terminal comparison. Frozen champion for both benchmarks.
+
+### 2026-12-16 · arb1352 · Matched opening results
+
+- **Tested locally, BM1 H556 FALSIFIED.** Both stages on 34/36 starts. T50 science 378 to 423 (20 higher, 10 lower), cities 81 to 70, military units 101 to 79, capital losses 2 to 1. Control snapshots matched arb1349. Zero recorded leaks. No complete teacher certificate or terminal comparison.
+- **Tested offline, BM2 H557 FALSIFIED.** Learned PLAN matched Writing on 2/35 and Library on 10/23 control menus. Balanced accuracy 24.60% vs native category 3 at 4.35% and random labels at 2.17%. Per-menu best of ten native options 6.52%. Max held-out logit error 1.29e-05. No trigger trained.
+- **NO-PROMOTE.** Independent recount matched both. All local verification receipts passed. See runs/arb1352/end.log and experiments/arb1352_summary.json. Both retain tight_awr_perm. No cloud jobs, new worker cost or protected panels. Do not resettle.

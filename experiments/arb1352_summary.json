@@ -1,0 +1,301 @@
+{
+  "stage": "Tested locally",
+  "verdict": "NO-PROMOTE",
+  "code_sha": "7d92cb6322a5931d48c25f4e837f62c4e7ebbc96",
+  "library": {
+    "totals": {
+      "policies": [
+        135,
+        140
+      ],
+      "cities": [
+        81,
+        70
+      ],
+      "population": [
+        235,
+        202
+      ],
+      "workers": [
+        71,
+        52
+      ],
+      "improved_plots": [
+        206,
+        194
+      ],
+      "science": [
+        378,
+        423
+      ],
+      "military_units": [
+        101,
+        79
+      ],
+      "capital_lost": [
+        2,
+        1
+      ],
+      "techs": [
+        436,
+        451
+      ],
+      "happiness": [
+        116,
+        185
+      ],
+      "production": [
+        573,
+        461
+      ]
+    },
+    "science_up": 20,
+    "science_down": 10,
+    "both": 34,
+    "passed": false,
+    "maps": {
+      "Pangaea": {
+        "totals": {
+          "policies": [
+            43,
+            46
+          ],
+          "cities": [
+            29,
+            25
+          ],
+          "population": [
+            79,
+            66
+          ],
+          "workers": [
+            21,
+            12
+          ],
+          "improved_plots": [
+            60,
+            53
+          ],
+          "science": [
+            115,
+            129
+          ],
+          "military_units": [
+            31,
+            28
+          ],
+          "capital_lost": [
+            1,
+            0
+          ],
+          "techs": [
+            149,
+            150
+          ],
+          "happiness": [
+            42,
+            50
+          ],
+          "production": [
+            199,
+            153
+          ]
+        },
+        "science_up": 6,
+        "science_down": 2,
+        "both": 11
+      },
+      "Continents": {
+        "totals": {
+          "policies": [
+            45,
+            46
+          ],
+          "cities": [
+            25,
+            22
+          ],
+          "population": [
+            78,
+            72
+          ],
+          "workers": [
+            20,
+            14
+          ],
+          "improved_plots": [
+            62,
+            56
+          ],
+          "science": [
+            131,
+            140
+          ],
+          "military_units": [
+            33,
+            18
+          ],
+          "capital_lost": [
+            1,
+            1
+          ],
+          "techs": [
+            149,
+            153
+          ],
+          "happiness": [
+            37,
+            60
+          ],
+          "production": [
+            172,
+            150
+          ]
+        },
+        "science_up": 7,
+        "science_down": 5,
+        "both": 12
+      },
+      "Archipelago": {
+        "totals": {
+          "policies": [
+            47,
+            48
+          ],
+          "cities": [
+            27,
+            23
+          ],
+          "population": [
+            78,
+            64
+          ],
+          "workers": [
+            30,
+            26
+          ],
+          "improved_plots": [
+            84,
+            85
+          ],
+          "science": [
+            132,
+            154
+          ],
+          "military_units": [
+            37,
+            33
+          ],
+          "capital_lost": [
+            0,
+            0
+          ],
+          "techs": [
+            138,
+            148
+          ],
+          "happiness": [
+            37,
+            75
+          ],
+          "production": [
+            202,
+            158
+          ]
+        },
+        "science_up": 7,
+        "science_down": 3,
+        "both": 11
+      }
+    }
+  },
+  "basis": {
+    "n": [
+      35,
+      23
+    ],
+    "best": 3,
+    "scores": {
+      "champion": {
+        "writing": 0,
+        "library": 0.08695652173913043,
+        "balanced": 0.043478260869565216
+      },
+      "learned": {
+        "writing": 0.05714285714285714,
+        "library": 0.43478260869565216,
+        "balanced": 0.24596273291925466
+      },
+      "null": {
+        "writing": 0,
+        "library": 0.043478260869565216,
+        "balanced": 0.021739130434782608
+      },
+      "shared": {
+        "writing": 0,
+        "library": 0.08695652173913043,
+        "balanced": 0.043478260869565216
+      },
+      "any_native": {
+        "writing": 0,
+        "library": 0.13043478260869565,
+        "balanced": 0.06521739130434782
+      }
+    },
+    "passed": false,
+    "parity": 1.2874603271484375e-05
+  },
+  "independent": {
+    "library": {
+      "science": 45,
+      "cities": -11,
+      "military_units": -22,
+      "capital_lost": -1
+    },
+    "both": 34,
+    "passed": false,
+    "basis": {
+      "best": 3,
+      "n": [
+        35,
+        23
+      ],
+      "hits": {
+        "champion": [
+          0,
+          2
+        ],
+        "learned": [
+          2,
+          10
+        ],
+        "null": [
+          0,
+          1
+        ],
+        "shared": [
+          0,
+          2
+        ]
+      },
+      "passed": false
+    }
+  },
+  "checks": {
+    "router": "0",
+    "frontier_plan": "0",
+    "reader": "0",
+    "basis": "0",
+    "focused": "0",
+    "plan": "0",
+    "verified": "0",
+    "staged": "0",
+    "gate1": "0",
+    "roll": "0",
+    "independent": "0",
+    "library": "0",
+    "gate0": "0",
+    "parity": "0"
+  },
+  "new_worker_usd": 0
+}
