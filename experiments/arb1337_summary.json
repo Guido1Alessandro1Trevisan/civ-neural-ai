@@ -1,0 +1,181 @@
+{
+  "replay": {
+    "n": 36,
+    "lag7": 36,
+    "decisions": 2567,
+    "median_by_lag": [
+      0.7134864032268524,
+      0.08899324014782906,
+      0.03636922128498554,
+      0.024464374408125877,
+      0.014214109163731337,
+      0.010063782799988985,
+      0.007314771180972457,
+      0.007096168352290988
+    ],
+    "max_error": 2.765655517578125e-05
+  },
+  "cut": {
+    "eligible": 36,
+    "hits": 36
+  },
+  "boundaries": {
+    "deity": {
+      "full": 963,
+      "affected": 0,
+      "two_phase_turns": 7656,
+      "boundaries": 0
+    },
+    "prince": {
+      "full": 115,
+      "affected": 0,
+      "two_phase_turns": 917,
+      "boundaries": 0
+    }
+  },
+  "exposure": {
+    "0": {
+      "train": 7942,
+      "valid": 7942,
+      "val": 5316,
+      "deity": 7007,
+      "openings": 6,
+      "change": 0.0031092620296666587
+    },
+    "1": {
+      "train": 12680,
+      "valid": 12680,
+      "val": 7736,
+      "deity": 11657,
+      "openings": 6,
+      "change": 0.0023484815490996485
+    },
+    "2": {
+      "train": 19082,
+      "valid": 19082,
+      "val": 13711,
+      "deity": 17236,
+      "openings": 6,
+      "change": 0.0027142313684341605
+    },
+    "3": {
+      "train": 7389,
+      "valid": 7389,
+      "val": 4808,
+      "deity": 6194,
+      "openings": 6,
+      "change": 0.0034382459930487664
+    },
+    "4": {
+      "train": 718,
+      "valid": 718,
+      "val": 737,
+      "deity": 703,
+      "openings": 6,
+      "change": 0.006233180792065282
+    },
+    "5": {
+      "train": 0,
+      "valid": 0,
+      "val": 0,
+      "deity": 0,
+      "openings": 0,
+      "change": 0.0
+    },
+    "6": {
+      "train": 927,
+      "valid": 927,
+      "val": 720,
+      "deity": 830,
+      "openings": 6,
+      "change": 0.004198934363187838
+    },
+    "7": {
+      "train": 21,
+      "valid": 21,
+      "val": 14,
+      "deity": 6,
+      "openings": 4,
+      "change": 0.003937070253997006
+    },
+    "8": {
+      "train": 734,
+      "valid": 734,
+      "val": 540,
+      "deity": 621,
+      "openings": 6,
+      "change": 0.0047326186201632585
+    },
+    "9": {
+      "train": 11659,
+      "valid": 11659,
+      "val": 9557,
+      "deity": 10893,
+      "openings": 6,
+      "change": 0.005578032272000603
+    },
+    "10": {
+      "train": 2163,
+      "valid": 2163,
+      "val": 1391,
+      "deity": 1890,
+      "openings": 6,
+      "change": 0.0045291836737818445
+    },
+    "11": {
+      "train": 54823,
+      "valid": 54823,
+      "val": 52134,
+      "deity": 47564,
+      "openings": 6,
+      "change": 0.003437496162538751
+    },
+    "12": {
+      "train": 26957,
+      "valid": 26957,
+      "val": 17889,
+      "deity": 24049,
+      "openings": 6,
+      "change": 0.003704043445156077
+    },
+    "13": {
+      "train": 1218,
+      "valid": 1218,
+      "val": 813,
+      "deity": 1020,
+      "openings": 6,
+      "change": 0.0042597198574995014
+    },
+    "14": {
+      "train": 1733,
+      "valid": 1733,
+      "val": 1264,
+      "deity": 1181,
+      "openings": 6,
+      "change": 0.003111587530888933
+    }
+  },
+  "deltas": {
+    "plan_basis": 0.005895658396184444,
+    "plan_fc1.weight": 0.0,
+    "plan_fc1.bias": 0.0,
+    "plan_fc2.weight": 0.0,
+    "plan_fc2.bias": 0.0,
+    "mem_gru.weight_ih": 0.016462525352835655,
+    "mem_gru.weight_hh": 0.007183645386248827,
+    "mem_gru.bias_ih": 0.000831606681458652,
+    "mem_gru.bias_hh": 0.0008389706490561366
+  },
+  "probe": {
+    "recorded": {
+      "n": 42,
+      "selector_live": 0,
+      "max_error": 0.045752763748168945
+    },
+    "fresh": {
+      "n": 42,
+      "selector_live": 41,
+      "max_error": 0.4832596778869629
+    }
+  }
+}
