@@ -116,6 +116,7 @@ def test_stream_retains_underfilled_merge(tmp_path,monkeypatch):
     config = rl.OnlineRLConfig(actor_mode='stream',work_dir=tmp_path,dry_run=False,
         min_decisions_per_update=9,max_decisions_per_update=10,claims_dir=tmp_path/'locks')
     ctrl = rl.OnlineRLLineage(config)
+    ctrl.engine_sha256 = 'a' * 64
     ctrl.fleet.active_cpu_vms={'vm':dict(ip='mock')}
     monkeypatch.setattr(ctrl,'_start_streaming_actors',Mock())
     monkeypatch.setattr(ctrl,"_push_hot_reload_to_actors",Mock(return_value={}))
@@ -124,7 +125,7 @@ def test_stream_retains_underfilled_merge(tmp_path,monkeypatch):
     def stage(i,n):
         np.savez(d/f'chunk_{i}.npz',episode_id=np.full(n,i),decision_id=i*100+np.arange(n))
         (d/f'chunk_{i}.json').write_text(json.dumps(dict(vm_name='vm',policy_iter=0,
-            decisions=n,cp_leak=0,games_completed=1)))
+            engine_sha256=ctrl.engine_sha256,decisions=n,cp_leak=0,games_completed=1)))
     stage(1,6)
     stage(2,6)
     def collect():
