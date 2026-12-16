@@ -1334,6 +1334,10 @@ def test_live_signal_health_guard_quarantines_corrupted_batch_before_train(
         ok_train_calls["n"] += 1
         oc.parent.mkdir(parents=True, exist_ok=True)
         oc.write_bytes(b"CVFC_UPDATED" + b"\x01" * 2048)
+        # A live candidate cannot advance without all three replay diagnostics.
+        tel.extra["train_metrics"] = {
+            "step0_approx_kl": .001, "step0_bptt_approx_kl": .002, "mean_ema_kl": .003,
+        }
         return oc, tel
 
     lineage_ok = online_rl.OnlineRLLineage(

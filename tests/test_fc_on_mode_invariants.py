@@ -871,6 +871,7 @@ def test_settler_site_spacing_ignores_hidden_city_mutations(header, tmp_path):
         bool isVisible(int) const { return visible; }
         bool isCity() const { return city; }
     };
+    bool CityProbeHasCity(const Plot *plot, int) { return plot->isCity(); }
     bool blocked(Plot plot) {
         Plot *pNbr = &plot;
         int eTeam = 0;
@@ -913,6 +914,10 @@ def test_naval_trade_destinations_ignore_hidden_city_mutations(header, tmp_path)
         int getX() const { return 5; }
         int getY() const { return 0; }
     };
+    bool CityProbeHasCity(const City *, int) { return true; }
+    namespace CivFCNet { namespace engine_detail {
+        bool RevealedCoastalFoW(const City *city, int) { return city->isCoastal(); }
+    } }
     int plotDistance(int, int, int x, int) { return x; }
     int destinations(bool exists, bool visible) {
         City city{visible};

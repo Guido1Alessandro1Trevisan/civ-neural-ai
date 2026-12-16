@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Identity-Initialized +1 Transformer Block Depth-Expansion Prep (Width d_model=128 Fixed).
+"""Identity-Initialized +1 Transformer Block Depth-Expansion Prep (Preserves Checkpoint Width).
 
 Prep-only tooling for Priority 3: safely test depth expansion (+1 Transformer block at fixed
-width d_model=128) without touching C++ or triggering premature compute spend.
+checkpoint width) without touching C++ or triggering premature compute spend.
 
 Verified `.cvfc v1` & C++ `CivFullControlNet.h` dynamic layer support (ZERO C++ recompile):
   - `world_layers` (CVFCHeader[5]): dynamic in [1, MAX_WORLD_LAYERS=8] (base=4 -> expanded=5)
@@ -15,7 +15,7 @@ Verified `.cvfc v1` & C++ `CivFullControlNet.h` dynamic layer support (ZERO C++ 
 
 Capabilities:
   1. Exact Identity Warm-Start Expander (`expand_model_add_one_block`,
-     `expand_cvfc_add_one_block`): keeps `d_model=128` unchanged, inserts +1 Transformer block
+     `expand_cvfc_add_one_block`): keeps `d_model` unchanged, inserts +1 Transformer block
      whose residual outputs (`out_proj` / `sa_out` / `ca_out` and `ffn.w_down`) are strictly
      zero-initialized while RMSNorm scales are 1.0 and attention Q/K/V + FFN gate/up projections
      use non-zero initialization for immediate step-1 gradient flow without NaNs.
@@ -73,6 +73,7 @@ from civ_ai.civ5.models.pure_civformer import (  # noqa: E402
     D_MEM,
     D_MODEL,
     D_WORLD_IN,
+    SUPPORTED_D_WORLD_IN,
     L_WORLD,
     N_DIR_BUCKETS,
     N_DIST_BUCKETS,
@@ -279,8 +280,8 @@ def validate_cpp_cvfc_header(header: Dict[str, int]) -> Tuple[bool, List[str]]:
         errors.append(f"d_ffn_action={header.get('d_ffn_action')} outside C++ [1, {CPP_MAX_D_FFN}]")
     if header.get("l_world") != L_WORLD:
         errors.append(f"l_world={header.get('l_world')} != {L_WORLD}")
-    if header.get("d_world_in") != D_WORLD_IN:
-        errors.append(f"d_world_in={header.get('d_world_in')} != {D_WORLD_IN}")
+    if header.get("d_world_in") not in SUPPORTED_D_WORLD_IN:
+        errors.append(f"d_world_in={header.get('d_world_in')} outside {SUPPORTED_D_WORLD_IN}")
     if not (1 <= header.get("d_mem", 0) <= CPP_MAX_D_MEM):
         errors.append(f"d_mem={header.get('d_mem')} outside C++ [1, {CPP_MAX_D_MEM}]")
     if header.get("n_plans") != N_PLANS:
@@ -542,10 +543,10 @@ def expand_cvfc_add_one_block(
     target_stack: str = DEFAULT_TARGET_STACK,
     insert_position: Union[str, int] = "end",
     init_seed: int = 0,
-    expected_d_model: Optional[int] = DEFAULT_D_MODEL,
+    expected_d_model: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Load a `.cvfc v1` checkpoint, add +1 identity-initialized Transformer block at fixed
-    `d_model=128`, and export a C++-compatible `.cvfc v1` checkpoint.
+    checkpoint width, and export a C++-compatible `.cvfc v1` checkpoint.
     """
     base_path = Path(base_cvfc_path)
     out_path = Path(out_cvfc_path)
@@ -596,13 +597,14 @@ def _make_synthetic_subsystem_batch(
     k_cands: int,
     map_w: int,
     seed: int,
+    d_world_in: int = D_WORLD_IN,
 ) -> Dict[str, Any]:
     """Create a deterministic batch covering ALL 15 subsystems (`sub_id = 0..14`)."""
     rng = np.random.default_rng(seed)
     B = N_SUBSYSTEMS
     K = int(k_cands)
 
-    world_feat = rng.uniform(-1.0, 1.0, size=(B, L_WORLD, D_WORLD_IN)).astype(np.float32)
+    world_feat = rng.uniform(-1.0, 1.0, size=(B, L_WORLD, d_world_in)).astype(np.float32)
     world_type = np.zeros((B, L_WORLD), dtype=np.int64)
     for t_id, s, e in WORLD_TYPE_RANGES:
         world_type[:, s:e] = t_id
@@ -837,7 +839,7 @@ def verify_python_action_prob_parity(
     exp_model.eval()
 
     batches: List[Dict[str, Any]] = [
-        _make_synthetic_subsystem_batch(k_cands=k, map_w=mw, seed=sd)
+        _make_synthetic_subsystem_batch(k_cands=k, map_w=mw, seed=sd, d_world_in=base_model.d_world_in)
         for (k, mw, sd) in synthetic_configs
     ]
     real_sources: List[str] = []
@@ -1656,7 +1658,7 @@ def _cmd_compare_plan(args: argparse.Namespace) -> int:
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Identity-initialized +1 Transformer block depth-expansion prep (d_model=128 fixed)."
+        description="Identity-initialized +1 Transformer block depth-expansion prep (preserves checkpoint width)."
     )
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -1679,8 +1681,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_exp.add_argument(
         "--expected-d-model",
         type=int,
-        default=DEFAULT_D_MODEL,
-        help="Enforced fixed width d_model (default: 128)",
+        default=None,
+        help="Optional width check (default: inherit checkpoint width)",
     )
     p_exp.add_argument("--json-out", default="", help="Optional path to write JSON report")
     p_exp.set_defaults(func=_cmd_expand)

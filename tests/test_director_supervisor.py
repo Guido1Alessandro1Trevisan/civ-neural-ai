@@ -638,7 +638,7 @@ def test_exp_queue_deterministic_dispatch_and_reserve_guard(tmp_path: Path) -> N
     dep_rc = runs / "prev.rc"
     qpath = runs / "exp_queue.jsonl"
     jobs = [
-        {"id": "j1", "pred_id": "pred_0099", "cmd": "echo hi", "depends_on": ["runs/prev.rc"], "status": "queued"},
+        {"id": "j1", "est_cost_usd": 0, "pred_id": "pred_0099", "cmd": "echo hi", "depends_on": ["runs/prev.rc"], "status": "queued"},
         {"id": "j_bad", "pred_id": "", "cmd": "echo no_pred", "status": "queued"},
     ]
     qpath.write_text("\n".join(json.dumps(j) for j in jobs) + "\n", encoding="utf-8")
@@ -669,7 +669,7 @@ def test_queue_observes_early_exit_without_relaunch(tmp_path):
     runs = tmp_path / "runs"
     runs.mkdir()
     q = runs / "exp_queue.jsonl"
-    jobs = [{"id": "gate", "pred_id": "p", "cmd": "set -e; false; echo 0 > runs/gate.rc"},
+    jobs = [{"id": "gate", "est_cost_usd": 0, "pred_id": "p", "cmd": "set -e; false; echo 0 > runs/gate.rc"},
             {"id": "eval", "pred_id": "p", "cmd": "true", "depends_on": ["runs/gate.rc"]}]
     q.write_text("".join(json.dumps(j) + "\n" for j in jobs))
 
@@ -873,7 +873,7 @@ def test_plateau_telemetry_and_anti_plateau_pivot_prompt_injection(tmp_path: Pat
     assert pt["total_resolved_predictions"] == 5
     assert pt["pending_predictions"] == 1
     assert pt["predictions_since_last_success"] == 4
-    assert pt["runs_since_last_promotion"] == 4
+    assert pt["runs_since_last_promotion"] == 5  # hypothesis success alone did not promote
     assert pt["recent_confounded_streak"] == 1
     assert pt["spend_since_last_success_usd"] == 62.5
     assert pt["dominant_paradigm"] == "es"
@@ -1039,6 +1039,7 @@ def test_run_cycle_auto_dispatches_ready_queue_job_without_false_idle_turn(tmp_p
     dep_rc.write_text("0\n", encoding="utf-8")
     (cfg.runs_dir / "exp_queue.jsonl").write_text(json.dumps({
         "id": "ready_eval_job",
+        "est_cost_usd": 0,
         "pred_id": "pred_0172",
         "cmd": "true",
         "depends_on": ["runs/prev.rc"],
@@ -1699,7 +1700,7 @@ def test_unlocked_reserve_floor_and_async_council_nonblocking(tmp_path: Path, mo
     # Queue dispatches cleanly at remaining=$150 (above $20 floor) and blocks at remaining=$19
     qpath = cfg.runs_dir / "exp_queue.jsonl"
     qpath.write_text(
-        json.dumps({"id": "q_low", "pred_id": "p1", "cmd": "echo hi", "status": "queued"}) + "\n",
+        json.dumps({"id": "q_low", "est_cost_usd": 0, "pred_id": "p1", "cmd": "echo hi", "status": "queued"}) + "\n",
         encoding="utf-8",
     )
     blocked = sup.dispatch_ready_queue_jobs(
@@ -1880,8 +1881,8 @@ def test_anti_plateau_basin_retirement_leap_quota_o2_breaker_and_discounted_ucb(
         {"id": f"e{i}", "pred_id": f"p{i}", "tier": "EXPLOIT", "cmd": "echo tweak", "status": "completed"}
         for i in range(3)
     ] + [
-        {"id": "e4", "pred_id": "p4", "tier": "EXPLOIT", "cmd": "echo tweak4", "status": "queued"},
-        {"id": "leap1", "pred_id": "p5", "tier": "LEAP", "cmd": "echo d192 fresh_init", "status": "queued"},
+        {"id": "e4", "pred_id": "p4", "est_cost_usd": 1, "tier": "EXPLOIT", "cmd": "echo tweak4", "status": "queued"},
+        {"id": "leap1", "pred_id": "p5", "est_cost_usd": 2, "tier": "LEAP", "cmd": "echo d192 fresh_init", "status": "queued"},
     ]
     q2.write_text("\n".join(json.dumps(j) for j in q2_jobs) + "\n", encoding="utf-8")
     launched2 = sup.dispatch_ready_queue_jobs(

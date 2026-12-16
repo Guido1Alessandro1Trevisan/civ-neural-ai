@@ -289,6 +289,7 @@ WORKER_BUNDLE_FILES: Tuple[Tuple[str, str], ...] = (
 
 GPU_CODE_SYNC_FILES: Tuple[str, ...] = (
     "scripts/fc_real_bnw_rl.py",
+    "scripts/fc_referee_audit.py",
     "scripts/fc_gpu_batch_triage.py",
     "scripts/fc_build_preserve_bank.py",
     "scripts/fc_eval.py",
@@ -5331,6 +5332,7 @@ def build_gpu_learner_command(
         "--loss",
         eff_loss,
         "--crn-grpo",
+        "--require-replay-parity",
         "--plan-pg-smdp",
         "--plan-pg-coef",
         f"{float(plan_pg_coef):.6g}",
@@ -5523,6 +5525,9 @@ def parse_real_bnw_rl_metrics(
             )
         ),
         **ppo_step0_check(metrics_data),
+        "replay_quarantined": bool(metrics_data.get("replay_quarantined")),
+        "plan_pg_active": metrics_data.get("plan_pg_active"),
+        "plan_pg_disabled_reason": metrics_data.get("plan_pg_disabled_reason"),
         "out_critic_sidecar": str(metrics_data.get("out_critic_sidecar") or "").strip(),
         "rolled_back_to_epoch": rolled_back_to_epoch,
         "val_armd_sub_kl_1": _coerce_finite_float(
@@ -5553,6 +5558,8 @@ def parse_fast_triage_metrics(
     stdout_data: Optional[Mapping[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Extract top exported survivor path + exact val KL / entropy / loss from `triage_leaderboard.json`."""
+    from fc_referee_audit import ppo_step0_check
+
     fb = stdout_data or {}
     survivors = leaderboard_data.get("exported_survivors")
     if not isinstance(survivors, list):
@@ -5621,6 +5628,7 @@ def parse_fast_triage_metrics(
 
     out: Dict[str, Any] = {
         "out_cvfc": out_cvfc,
+        **ppo_step0_check(tr_stats),
         "winner_name": winner_name,
         "n_exported": len(survivors),
         "val_max_sub_kl": val_max_sub_kl,
@@ -6261,6 +6269,7 @@ class OnlineRLLineage:
             else (init_path if config.anchor_mode == "dual_anchor" else None)
         )
         self.prev_cvfc: Optional[Path] = None
+        self.prev_ref_state: Optional[Dict[str, Any]] = None
 
         self.iteration: int = 0
         self.accepted_steps: int = 0
@@ -6412,6 +6421,7 @@ class OnlineRLLineage:
             self.frozen_ref_cvfc = Path(str(data["frozen_ref_cvfc"]))
         if data.get("prev_cvfc"):
             self.prev_cvfc = Path(str(data["prev_cvfc"]))
+        self.prev_ref_state = data.get("prev_ref_state")
         self.ref_resets_count = int(data.get("ref_resets_count", 0) or 0)
         self.last_ref_reset_step = int(data.get("last_ref_reset_step", 0) or 0)
         if isinstance(data.get("curriculum_state"), Mapping):
@@ -6560,6 +6570,7 @@ class OnlineRLLineage:
             "frozen_ref_cvfc": str(self.frozen_ref_cvfc) if self.frozen_ref_cvfc is not None else None,
             "ref_resets_count": self.ref_resets_count,
             "last_ref_reset_step": self.last_ref_reset_step,
+            "prev_ref_state": self.prev_ref_state,
             "prev_cvfc": str(self.prev_cvfc) if self.prev_cvfc is not None else None,
             "engine_profile": self.config.engine_profile,
             "engine_binary": self.config.binary,
@@ -9762,6 +9773,11 @@ class OnlineRLLineage:
                         raw_metrics_file = {}
                 parsed = parse_real_bnw_rl_metrics(raw_metrics_file, fallback_stdout=stdout_parsed)
                 remote_produced = str(parsed.get("out_cvfc") or remote_out_cvfc)
+                if parsed["replay_quarantined"]:
+                    # No candidate or sidecar exists. Retain the local batch for diagnosis.
+                    extra = dict(telemetry.extra, train_backend=config.trainer_backend,
+                                 gpu_vm=gpu_name, train_metrics=parsed)
+                    return init_cvfc, dataclasses.replace(telemetry, extra=extra)
                 if self._enable_remote_staging:
                     _scp_from_vm(
                         gpu_ip,
@@ -10112,8 +10128,14 @@ class OnlineRLLineage:
         # Apply the same P0 check before changing any checkpoint pointer or accepted count.
         from fc_referee_audit import ppo_step0_mismatch
 
-        metrics = post_tel.extra.get("train_metrics") or {}
-        if ppo_step0_mismatch(metrics):
+        # Dry-run simulations can have no learner. Any supplied metrics must pass.
+        extra = post_tel.extra if isinstance(post_tel.extra, Mapping) else {}
+        metrics = extra.get("train_metrics")
+        if not isinstance(metrics, Mapping):
+            metrics = {}
+        if (not self.config.dry_run or "train_metrics" in extra) and (
+            metrics.get("replay_quarantined") or ppo_step0_mismatch(metrics)
+        ):
             return self._quarantine_iteration(next_iter, post_tel, {
                 "ok": False, "reasons": ["PPO_STEP0_MISMATCH"], "metrics": metrics,
             })
@@ -10287,6 +10309,19 @@ class OnlineRLLineage:
             ):
                 rejected_cvfc = step_init_cvfc
                 rejected_sha = sha256_file_full(rejected_cvfc) if rejected_cvfc.is_file() else ""
+                # Revert the same accepted step's frozen anchor and reset cadence,
+                # including when a controller restart intervened.
+                if self.prev_ref_state is not None:
+                    ref = self.prev_ref_state["frozen_ref_cvfc"]
+                    self.frozen_ref_cvfc = Path(ref) if ref else None
+                    self.ref_resets_count = self.prev_ref_state["ref_resets_count"]
+                    self.last_ref_reset_step = self.prev_ref_state["last_ref_reset_step"]
+                    self.prev_ref_state = None
+                elif self.last_ref_reset_step == self.accepted_steps and self.accepted_steps > 0:
+                    # Legacy manifests lack the snapshot. Never retain the rejected reference.
+                    self.frozen_ref_cvfc = Path(self.config.frozen_ref_cvfc or self.init_cvfc)
+                    self.ref_resets_count = 0
+                    self.last_ref_reset_step = 0
                 self.current_cvfc = Path(self.prev_cvfc)
                 self.anchor_cvfc = Path(self.prev_cvfc)
                 self.prev_cvfc = self.current_cvfc
@@ -10361,6 +10396,11 @@ class OnlineRLLineage:
             # Moving-anchor inner advancement: pi_{k-1} -> pi_k, next anchor = pi_k
             self.consecutive_rollbacks = 0
             self.last_rollback_info = None
+            self.prev_ref_state = {
+                "frozen_ref_cvfc": str(self.frozen_ref_cvfc) if self.frozen_ref_cvfc else None,
+                "ref_resets_count": self.ref_resets_count,
+                "last_ref_reset_step": self.last_ref_reset_step,
+            }
             self.prev_cvfc = step_init_cvfc
             self.current_cvfc = Path(produced_cvfc)
             self.anchor_cvfc = Path(produced_cvfc)
@@ -10952,7 +10992,7 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         "--plan-pg-coef",
         type=float,
         default=None,
-        help="Optional SMDP [PLAN] policy-gradient weight (default None -> 0.06 when critic active)",
+        help="Requested discrete SMDP PLAN weight (requires logged samples and behavior log-probabilities)",
     )
     parser.add_argument(
         "--plan-pg-ent-coef",
@@ -10994,7 +11034,7 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--pbrs-critic-pt", default="", help="Optional frozen PureCivFormerValueCritic .pt for clipped policy-invariant PBRS")
     parser.add_argument("--pbrs-critic-base", default="", help="Optional base .cvfc backbone for --pbrs-critic-pt")
     parser.add_argument("--pbrs-coef", type=float, default=0.0, help="Clipped PBRS potential scale coefficient (0.0 disables; e.g. 0.15)")
-    parser.add_argument("--pbrs-clip", type=float, default=0.08, help="Per-turn PBRS shaping clip bound (default 0.08)")
+    parser.add_argument("--pbrs-clip", type=float, default=0.08, help="Bound PBRS potentials to half this magnitude (0 disables bounding, default 0.08)")
     parser.add_argument("--pbrs-cap50-lambda", type=float, default=0.80, help="Weight on cap_risk_50t in PBRS potential (default 0.80)")
     parser.add_argument("--pbrs-cap20-lambda", type=float, default=0.40, help="Weight on cap_risk_20t in PBRS potential (default 0.40)")
     parser.add_argument("--epochs", type=int, default=3, help="Epochs per online RL update (default 3)")
@@ -11240,7 +11280,7 @@ def _config_from_args(args: argparse.Namespace) -> OnlineRLConfig:
         pbrs_critic_pt=str(getattr(args, "pbrs_critic_pt", "") or ""),
         pbrs_critic_base=str(getattr(args, "pbrs_critic_base", "") or ""),
         pbrs_coef=float(getattr(args, "pbrs_coef", 0.0) or 0.0),
-        pbrs_clip=float(getattr(args, "pbrs_clip", 0.08) or 0.08),
+        pbrs_clip=float(getattr(args, "pbrs_clip", 0.08)),
         pbrs_cap50_lambda=float(getattr(args, "pbrs_cap50_lambda", 0.80) or 0.80),
         pbrs_cap20_lambda=float(getattr(args, "pbrs_cap20_lambda", 0.40) or 0.40),
         epochs=int(getattr(args, "epochs", 3)),

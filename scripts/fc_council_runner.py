@@ -175,18 +175,26 @@ def _is_offline_proxy_only_event(record: Mapping[str, Any]) -> bool:
 
 
 def _is_live_promotion_event(record: Mapping[str, Any]) -> bool:
-    """Return True ONLY when a resolved prediction reflects an actual live closed-loop PROMOTE."""
-    if record.get("promoted") is True or record.get("live_promoted") is True:
+    """Only affirmative decisions count. Tags, plans and lessons are not verdicts."""
+    flags = (record.get("live_promoted"), record.get("promoted"))
+    if (record.get("confounded") or record.get("succeeded") is False
+            or record.get("live_eval") is False or any(f is False for f in flags)):
+        return False
+    verdicts = [str(record[k]).strip().upper() for k in ("verdict", "outcome") if record.get(k)]
+    observed = str(record.get("observed_metric") or "").strip().upper()
+    positive = {"PROMOTE", "PROMOTED", "NEW CHAMPION"}
+    if any(v not in positive for v in verdicts):
+        return False
+    if re.search(r"\b(?:NO|NOT|NEVER|DIDN'T)[ _-]+(?:PROMOT|NEW CHAMPION)", observed):
+        return False
+    if any(f is True for f in flags):
         return True
-    if record.get("succeeded") is not True or record.get("confounded") is True:
+    if record.get("succeeded") is not True:
         return False
-    if _is_offline_proxy_only_event(record):
+    if record.get("live_eval") is not True and _is_offline_proxy_only_event(record):
         return False
-    blob = " ".join(
-        str(record.get(k) or "")
-        for k in ("observed_metric", "lesson", "tag", "verdict", "outcome")
-    ).lower()
-    return ("promote" in blob) or ("new champion" in blob)
+    # Older RESOLVE rows carry only an observed_metric, without a verdict field.
+    return bool(verdicts) or observed in positive
 
 
 def compute_method_roi_ledger(runs_dir: Path, *, discount_gamma: float = 0.85) -> Dict[str, Any]:
@@ -238,6 +246,8 @@ def compute_method_roi_ledger(runs_dir: Path, *, discount_gamma: float = 0.85) -
             "n_confounded": 0,
             "live_promotions": 0,
             "total_spend_usd": 0.0,
+            "disc_runs": 0.0,
+            "disc_promotions": 0.0,
             "disc_clean": 0.0,
             "disc_reward": 0.0,
             "disc_fals": 0.0,
@@ -259,6 +269,7 @@ def compute_method_roi_ledger(runs_dir: Path, *, discount_gamma: float = 0.85) -
         age = max(0, (n_res_total - 1) - idx)
         w = gamma ** age
         bucket["n_runs"] += 1
+        bucket["disc_runs"] += w
         cost = max(0.0, float(r.get("actual_cost_usd") or 0.0))
         bucket["total_spend_usd"] += cost
         bucket["disc_spend"] += w * cost
@@ -270,6 +281,7 @@ def compute_method_roi_ledger(runs_dir: Path, *, discount_gamma: float = 0.85) -
             bucket["disc_clean"] += w
             if _is_live_promotion_event(r):
                 bucket["live_promotions"] += 1
+                bucket["disc_promotions"] += w
                 bucket["disc_reward"] += w * 1.15
             elif _is_offline_proxy_only_event(r):
                 # Offline proxy / screen-only passes get heavily discounted credit so they
@@ -305,10 +317,13 @@ def compute_method_roi_ledger(runs_dir: Path, *, discount_gamma: float = 0.85) -
         d_rew = float(b["disc_reward"])
         d_fals = float(b["disc_fals"])
         d_spend = float(b["disc_spend"])
-        eff_cost = avg_cost if n_runs > 0 else 5.0
+        # Spend includes confounded attempts, so its denominator must include them too.
+        d_runs = float(b["disc_runs"])
+        d_promo = float(b["disc_promotions"])
+        eff_cost = d_spend / d_runs if d_runs else 5.0
         mu = float(d_rew + 0.75) / float(d_clean + 2.5)
         cost_norm = 1.0 / (1.0 + 0.5 * math.log(1.0 + max(0.0, eff_cost) / 8.0))
-        roi_term = mu * cost_norm + 0.30 * min(1.0, (float(n_live_promo) + 0.35 * d_rew) / max(1.0, d_spend / 6.0))
+        roi_term = mu * cost_norm + 0.30 * min(1.0, (d_promo + 0.35 * d_rew) / max(1.0, d_spend / 6.0))
         explore_term = 0.35 * math.sqrt(math.log(total_disc_runs + math.e) / (d_clean + 1.0))
         dud_penalty = (
             0.35
@@ -319,9 +334,9 @@ def compute_method_roi_ledger(runs_dir: Path, *, discount_gamma: float = 0.85) -
 
         if n_clean == 0:
             status_hint = "unexplored"
-        elif (n_live_promo > 0 or success_rate >= 0.35) and avg_cost <= 12.0:
+        elif (d_promo >= 0.5 or (d_clean and 1 - d_fals / d_clean >= 0.35)) and eff_cost <= 12.0:
             status_hint = "high_roi"
-        elif n_fals >= 3 and success_rate < 0.20 and avg_cost >= 8.0:
+        elif n_fals >= 3 and d_clean and 1 - d_fals / d_clean < 0.20 and eff_cost >= 8.0:
             status_hint = "diminishing_returns_retire_failed_configs"
         else:
             status_hint = "active"
@@ -335,6 +350,8 @@ def compute_method_roi_ledger(runs_dir: Path, *, discount_gamma: float = 0.85) -
             "n_confounded": n_conf,
             "live_promotions": n_live_promo,
             "discounted_n_clean": round(d_clean, 3),
+            "discounted_live_promotions": round(d_promo, 6),
+            "discounted_avg_cost_usd": round(eff_cost, 4) if d_runs else 0.0,
             "total_spend_usd": tot_spend,
             "success_rate": success_rate,
             "avg_cost_usd": avg_cost,
@@ -344,7 +361,7 @@ def compute_method_roi_ledger(runs_dir: Path, *, discount_gamma: float = 0.85) -
 
     ranked = sorted(
         METHOD_ROI_FAMILIES,
-        key=lambda f: (-families_out[f]["ucb_priority_score"], families_out[f]["avg_cost_usd"], f),
+        key=lambda f: (-families_out[f]["ucb_priority_score"], families_out[f]["discounted_avg_cost_usd"], f),
     )
     return {
         "total_resolved": len(resolves),

@@ -5820,7 +5820,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                   return a->getPopulation() > b->getPopulation();
               });
 
-    // Revealed/Visible Enemy Cities (STRICT FoW)
+    // Visible Enemy Cities (STRICT FoW)
     // Prioritize wartime Major cities & capitals over City-States so CS allies never crowd out enemy Major capitals!
     struct VisEnemyCity {
         const CvCity* city;
@@ -5843,7 +5843,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         int cLoop = 0;
         for (const CvCity* pC = kOther.firstCity(&cLoop); pC != NULL; pC = kOther.nextCity(&cLoop)) {
             const CvPlot* pPlot = pC->plot();
-            if (pPlot == NULL || !pPlot->isRevealed(eTeam)) continue; // STRICT FoW!
+            if (pPlot == NULL || !pPlot->isVisible(eTeam)) continue;
             int minDist = 99;
             for (size_t oi = 0; oi < ownCities.size(); ++oi) {
                 const int d = engine_detail::SafePlotDist(pPlot, ownCities[oi]->plot());
@@ -6127,13 +6127,13 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                     CvPlot* pPlot = kMap.plotByIndexUnchecked(idx);
                     if (pPlot == NULL || !pPlot->isRevealed(eTeam)) continue; // STRICT FoW!
                     if (pPlot->isWater() || pPlot->isMountain() || pPlot->IsNaturalWonder() ||
-                        pPlot->isImpassable(eTeam) || pPlot->isCity() ||
-                        (pPlot->isOwned() && pPlot->getOwner() != ePlayer)) continue;
+                        pPlot->isImpassable(eTeam) || (pPlot->isVisible(eTeam) && pPlot->isCity()) ||
+                        (pPlot->getRevealedOwner(eTeam) != NO_PLAYER && pPlot->getRevealedOwner(eTeam) != ePlayer)) continue;
                     const int dCap = plotDistance(capX, capY, pPlot->getX(), pPlot->getY());
                     if (dCap < 4 || dCap > 26) continue;
-                    // Strict revealed-only Ring 1-3 scan: checks min city distance AND scores all 36 Ring 1-3 workable hexes!
+                    // Terrain stays known under fog. Live cities, yields and exact legality require sight.
                     bool tooCloseRev = false;
-                    bool allRing3Rev = true;
+                    bool allRing3Visible = pPlot->isVisible(eTeam);
                     float food = 0.0f, prod = 0.0f;
                     int lux = 0, uniqueLux = 0, dupLux = 0, strat = 0;
                     bool adjMountain = false, hasNatWonder = false;
@@ -6146,11 +6146,10 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                             if (pNbr == NULL) continue;
                             const int nd = plotDistance(pPlot->getX(), pPlot->getY(), pNbr->getX(), pNbr->getY());
                             if (nd <= 0 || nd > 3) continue;
-                            if (!pNbr->isRevealed(eTeam)) {
-                                allRing3Rev = false;
-                                continue;
-                            }
-                            if (pNbr->isCity()) {
+                            const bool visible = pNbr->isVisible(eTeam);
+                            if (!visible) allRing3Visible = false;
+                            if (!pNbr->isRevealed(eTeam)) continue;
+                            if (visible && pNbr->isCity()) {
                                 const int minDist = (pNbr->getArea() == plotArea) ? 3 : 2;
                                 if (nd <= minDist) {
                                     tooCloseRev = true;
@@ -6161,11 +6160,11 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                             if (nd == 1 && pNbr->isMountain() && !pNbr->IsNaturalWonder()) {
                                 adjMountain = true;
                             }
-                            if (pNbr->isOwned() && pNbr->getOwner() != ePlayer) continue;
+                            if (pNbr->getRevealedOwner(eTeam) != NO_PLAYER && pNbr->getRevealedOwner(eTeam) != ePlayer) continue;
                             if (pNbr->IsNaturalWonder()) {
                                 hasNatWonder = true;
                             }
-                            if (!pNbr->isMountain() || pNbr->IsNaturalWonder()) {
+                            if (visible && (!pNbr->isMountain() || pNbr->IsNaturalWonder())) {
                                 const float ringW = (nd == 1) ? 1.0f : ((nd == 2) ? 0.65f : 0.35f);
                                 food += ringW * static_cast<float>(pNbr->getYield(YIELD_FOOD));
                                 prod += ringW * static_cast<float>(pNbr->getYield(YIELD_PRODUCTION));
@@ -6195,7 +6194,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                         }
                     }
                     if (tooCloseRev) continue;
-                    if (allRing3Rev && !kPlayer.canFoundCity(pPlot->getX(), pPlot->getY())) continue;
+                    if (allRing3Visible && !kPlayer.canFoundCity(pPlot->getX(), pPlot->getY())) continue;
 
                     const CivFC::KnownWater water = CivFC::RevealedWater(pPlot, eTeam);
                     const bool fresh = water.fresh;
@@ -6406,7 +6405,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         capF[23] = rivalObs4[3];
     }
 
-    // Write Revealed/Visible Enemy Cities (STRICT FoW)
+    // Write Visible Enemy Cities (STRICT FoW)
     for (int i = 0; i < layout.n_enemy_city; ++i) {
         const VisEnemyCity& ec = enemyCities[static_cast<size_t>(i)];
         const CvCity* pC       = ec.city;
@@ -6429,7 +6428,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         f[1]  = isVisNow ? detail::Log1pNorm(static_cast<float>(pC->getPopulation()), 3.5f) : 0.0f;
         f[2]  = hpRatio;
         f[3]  = isVisNow ? detail::Log1pNorm(static_cast<float>(std::max(0, pC->getStrengthValue() / 100)), 5.0f) : 0.0f;
-        f[4]  = pC->isCapital() ? 1.0f : 0.0f;
+        f[4]  = ec.is_capital ? 1.0f : 0.0f;
         f[5]  = ec.at_war ? 1.0f : 0.0f;
         f[6]  = detail::ClampF(static_cast<float>(ec.dist_own) / 30.0f, 0.0f, 2.0f);
         f[7]  = engine_detail::RevealedCoastalFoW(pC, eTeam) ? 1.0f : 0.0f; // Bug #192

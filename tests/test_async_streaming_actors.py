@@ -682,6 +682,11 @@ def test_lineage_streaming_harvester_lag_filter_hot_reload_and_teardown(tmp_path
             trained_batches.append((iteration, b_path, n_rows))
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_bytes(f"CVFC_TRAINED_ITER_{iteration}_BYTES".encode("utf-8") * 100)
+        tel.extra["train_metrics"] = {
+            "step0_approx_kl": 1e-6,
+            "step0_bptt_approx_kl": 1e-6,
+            "mean_ema_kl": 0.01,
+        }
         return out_p, dataclasses.replace(tel, val_max_sub_kl=0.02, policy_entropy=0.85)
 
     lineage = online_rl.OnlineRLLineage(
@@ -859,6 +864,11 @@ def test_collect_batch_accumulates_partial_waves_without_discard(tmp_path: Path)
             trained_n.append(int(z["decision_id"].shape[0]))
         op.parent.mkdir(parents=True, exist_ok=True)
         op.write_bytes(b"TRAINED_AFTER_2_WAVES" * 100)
+        tel.extra["train_metrics"] = {
+            "step0_approx_kl": 1e-6,
+            "step0_bptt_approx_kl": 1e-6,
+            "mean_ema_kl": 0.01,
+        }
         return op, dataclasses.replace(tel, val_max_sub_kl=0.02, policy_entropy=0.8)
 
     lineage = online_rl.OnlineRLLineage(

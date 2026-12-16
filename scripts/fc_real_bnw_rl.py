@@ -267,13 +267,19 @@ def compute_awr_pg_row(
     awr_beta: float,
     vtrace_rho: Optional[Any] = None,
     behavior_temp: Optional[Any] = None,
+    active: Optional[Any] = None,
 ) -> Any:
     """Compute temperature-invariant, behavior-consistent AWR surrogate per row."""
     import torch
 
     awr_adv = (adv_eff * vtrace_rho.detach()) if vtrace_rho is not None else adv_eff
     w_awr = torch.exp((awr_adv.detach() * float(awr_beta)).clamp(-4.0, 3.0))
-    w_awr = w_awr / w_awr.mean().clamp(min=1e-6)
+    if active is not None:
+        w_awr = w_awr.masked_fill(~active, 0.)
+        mean_weight = w_awr.sum() / active.sum().clamp_min(1)
+    else:
+        mean_weight = w_awr.mean()
+    w_awr = w_awr / mean_weight.clamp(min=1e-6)
     pg_row = -(w_awr * new_lp_beh)
     if behavior_temp is not None:
         bt_scale = behavior_temp.detach().to(device=pg_row.device, dtype=pg_row.dtype).clamp(min=1e-3)
@@ -369,6 +375,39 @@ def compute_shrunk_max_sub_kl(
     return round(float(shrunk[max_sid]), 6), int(max_sid), shrunk
 
 
+def reduce_pg_rows(pg_row, weights=None, active=None):
+    """Only dynamic sampling changes the reduction. Preserve genuine zero advantages."""
+    if active is None:
+        return pg_row.mean() if weights is None else (pg_row * weights).mean()
+    retained = active.to(pg_row.dtype)
+    if weights is not None:
+        retained = retained * weights
+    return (pg_row * retained).sum() / retained.sum().clamp_min(1e-8)
+
+
+def logged_plan_commitments(data, n, n_plans, device):
+    """Only explicit sampled decisions can support categorical PPO.
+
+    Current FCT1 stores a continuous mixture, never a draw. A sampler must
+    supply both aligned columns, with -1 for rows holding an earlier choice.
+    """
+    import torch
+
+    if "sampled_plan_idx" not in data or "plan_behavior_logp" not in data:
+        return None
+    idx = np.asarray(data["sampled_plan_idx"])
+    lp = np.asarray(data["plan_behavior_logp"])
+    if (idx.shape != (n,) or lp.shape != (n,) or idx.dtype.kind not in "iu"
+            or lp.dtype.kind != "f" or np.any(idx < -1) or np.any(idx >= n_plans)):
+        return None
+    sampled = idx >= 0
+    lp = lp.astype(np.float32, copy=False)
+    if not sampled.any() or not np.isfinite(lp[sampled]).all() or np.any(lp[sampled] > 0):
+        return None
+    return (torch.as_tensor(idx, dtype=torch.long, device=device),
+            torch.as_tensor(np.where(sampled, lp, 0.), device=device))
+
+
 def normalize_training_advantages(train_idx: Any, raw_adv: Any, ret: Any, diff_id: Any,
                                   seed_t: Any, episode_id_t: Any, **options: Any) -> Tuple[Any, Dict[str, Any]]:
     """Compute statistics and CRN groups on the training partition only."""
@@ -378,6 +417,8 @@ def normalize_training_advantages(train_idx: Any, raw_adv: Any, ret: Any, diff_i
     subset = [x[train_idx] if x is not None else None for x in args]
     kwargs = {k: v[train_idx] if k.endswith("_t") and v is not None else v for k, v in options.items()}
     train_adv, stats = compute_normalized_advantages(*subset, **kwargs)
+    if options.get("pg_active_t") is not None:
+        options["pg_active_t"].zero_().index_copy_(0, train_idx, kwargs["pg_active_t"])
     # Minibatches index the original rows. Held-out rows are never optimized.
     return raw_adv.new_zeros(raw_adv.shape).index_copy_(0, train_idx, train_adv), stats
 
@@ -409,6 +450,7 @@ def compute_normalized_advantages(
     crn_grpo_weight: float = DEFAULT_CRN_GRPO_WEIGHT,
     dr_grpo: bool = False,
     dynamic_sampling_min_std: float = 0.0,
+    pg_active_t: Optional[Any] = None,
     done_t: Optional[Any] = None,
     cf_score_t: Optional[Any] = None,
     turn_t: Optional[Any] = None,
@@ -433,6 +475,8 @@ def compute_normalized_advantages(
     import torch
 
     n = int(raw_adv.numel())
+    if pg_active_t is not None:
+        pg_active_t.fill_(True)
     if n == 0:
         return torch.zeros_like(raw_adv), {
             "crn_grpo_multi_ep_frac": 0.0,
@@ -568,6 +612,8 @@ def compute_normalized_advantages(
             if dyn_min_std > 0.0 and float(std_ep.item()) < dyn_min_std:
                 # DAPO Dynamic Sampling: zero out degenerate zero-variance CRN groups completely
                 adv[m_g] = 0.0
+                if pg_active_t is not None:
+                    pg_active_t[m_g] = False
                 dropped_zero_var_groups += 1
                 dropped_zero_var_samples += cnt_g
                 continue
@@ -5704,34 +5750,41 @@ def cmd_train(args: argparse.Namespace) -> int:
                 flush=True,
             )
 
-    plan_pg_coef = float(getattr(args, "plan_pg_coef", 0.0))
-    plan_pg_active = (plan_pg_coef > 0.0) and (not args.freeze_backbone)
+    requested_plan_pg_coef = float(getattr(args, "plan_pg_coef", 0.0))
+    plan_pg_disabled_reason = None
+    commitments = None
+    if requested_plan_pg_coef > 0:
+        if args.freeze_backbone:
+            plan_pg_disabled_reason = "frozen_backbone"
+        elif getattr(args, "plan_pg_smdp", False) and not {"turn_reward", "done", "turn"} <= data.keys():
+            plan_pg_disabled_reason = "missing_smdp_inputs"
+        else:
+            commitments = logged_plan_commitments(data, N, bm.N_PLANS, dev)
+            if commitments is None:
+                plan_pg_disabled_reason = "missing_or_invalid_sampled_plan_idx_or_plan_behavior_logp"
+    if plan_pg_disabled_reason:
+        print(f"[bnw-rl-train] discrete PLAN PG disabled: {plan_pg_disabled_reason}", flush=True)
+    old_plan_idx, old_plan_lp = commitments if commitments is not None else (None, None)
+    plan_pg_active = commitments is not None
+    plan_pg_coef = requested_plan_pg_coef if plan_pg_active else 0.0
     plan_pg_smdp = bool(getattr(args, "plan_pg_smdp", False)) and plan_pg_active
     plan_commit_interval = max(1, int(getattr(args, "plan_commit_interval", 10)))
     plan_smdp_lambda = float(getattr(args, "plan_smdp_lambda", 0.0))
     compute_plan_pg_loss_fn: Optional[Any] = None
     compute_smdp_plan_advantages_fn: Optional[Any] = None
-    if plan_pg_coef > 0.0 and args.freeze_backbone:
-        print(
-            f"[bnw-rl-train] WARN: --plan-pg-coef={plan_pg_coef} requested with --freeze-backbone; "
-            "plan_fc1/plan_fc2 are frozen, skipping plan PG.",
-            flush=True,
-        )
-    elif plan_pg_active:
+    if plan_pg_active:
         from civ_ai.civ5.models.recurrent_plan import (
             compute_plan_pg_loss as compute_plan_pg_loss_fn,
             compute_smdp_plan_advantages as compute_smdp_plan_advantages_fn,
         )
 
     batch_plan_probs_np: Optional[np.ndarray] = None
-    batch_plan_probs_t: Optional[torch.Tensor] = None
     plan_probs_override_t: Optional[torch.Tensor] = None
     plan_probs_override_frac: float = 0.0
     if "plan_probs" in data:
         pp_raw = np.asarray(data["plan_probs"], dtype=np.float32)
         if pp_raw.ndim == 2 and pp_raw.shape[0] == N and pp_raw.shape[1] == bm.N_PLANS:
             batch_plan_probs_np = pp_raw
-            batch_plan_probs_t = torch.from_numpy(pp_raw).to(dev)
             pp_sum = pp_raw.sum(axis=-1)
             pp_ok = (
                 np.all(np.isfinite(pp_raw), axis=-1)
@@ -5752,12 +5805,12 @@ def cmd_train(args: argparse.Namespace) -> int:
     init_old_lp = torch.empty((N,), dtype=torch.float32, device=dev)
     ref_chosen_lp = torch.empty((N,), dtype=torch.float32, device=dev)
     old_val = torch.empty((N,), dtype=torch.float32, device=dev)
-    old_plan_idx: Optional[torch.Tensor] = torch.zeros((N,), dtype=torch.long, device=dev) if plan_pg_active else None
-    old_plan_lp: Optional[torch.Tensor] = torch.zeros((N,), dtype=torch.float32, device=dev) if plan_pg_active else None
     ref_logits_anchor = torch.empty((N, int(cm.shape[1])), dtype=torch.float16, device=dev)
+    require_parity = bool(getattr(args, "require_replay_parity", False))
+    step0_ema_rows = torch.empty_like(init_old_lp) if require_parity else None
     old_logits_ref: Optional[torch.Tensor] = (
         torch.empty((N, int(cm.shape[1])), dtype=torch.float16, device=dev)
-        if (args.ema_kl_coef > 0.0 or is_dual_anchor)
+        if (args.ema_kl_coef > 0.0 or is_dual_anchor or require_parity)
         else None
     )
     model.eval()
@@ -5773,33 +5826,6 @@ def cmd_train(args: argparse.Namespace) -> int:
                 world_rel=wrel, mem_prev=mp[sl].float(), map_w=map_w,
                 plan_probs_override=ppo_se, use_sdpa=True,
             )
-            if old_plan_idx is not None and old_plan_lp is not None:
-                init_pl_lg = getattr(model, "_last_plan_logits", None)
-                if init_pl_lg is not None:
-                    pl_lp_all = F.log_softmax(init_pl_lg.float(), dim=-1)
-                    if plan_pg_smdp and batch_plan_probs_t is not None:
-                        pp_s = batch_plan_probs_t[sl]
-                        pp_valid = torch.isfinite(pp_s).all(dim=-1) & ((pp_s.sum(dim=-1) - 1.0).abs() < 0.1)
-                        pl_idx_s = torch.where(pp_valid, pp_s.argmax(dim=-1), pl_lp_all.argmax(dim=-1))
-                        beh_pl_lp_s = torch.log(
-                            pp_s.gather(1, pl_idx_s.unsqueeze(1)).squeeze(1).clamp_min(1e-4)
-                        )
-                        init_pl_lp_s = pl_lp_all.gather(1, pl_idx_s.unsqueeze(1)).squeeze(1)
-                        # In EMA mode (CIV5_FC_V24_PLAN_EMA > 0, active by default on v24/v25/v26),
-                        # recorded plan_probs are EMA-smoothed rather than raw softmax(plan_logits);
-                        # align old_plan_lp with init_pl_lp_s so step-0 PPO ratio == 1.0!
-                        try:
-                            _plan_ema_v = float(os.environ.get("CIV5_FC_V24_PLAN_EMA", "0.15") or 0.0)
-                        except (TypeError, ValueError):
-                            _plan_ema_v = 0.15
-                        if _plan_ema_v > 0.0:
-                            old_plan_lp[sl] = init_pl_lp_s
-                        else:
-                            old_plan_lp[sl] = torch.where(pp_valid, beh_pl_lp_s, init_pl_lp_s)
-                    else:
-                        pl_idx_s = pl_lp_all.argmax(dim=-1)
-                        old_plan_lp[sl] = pl_lp_all.gather(1, pl_idx_s.unsqueeze(1)).squeeze(1)
-                    old_plan_idx[sl] = pl_idx_s
             lg = model.score_actions(
                 H_w, wm[sl, :l_mb], wqr[sl, :l_mb], af[sl].float(), aqr[sl], sid[sl],
                 cf[sl].float(), cv[sl], cp[sl], cr[sl], cm[sl], map_w=map_w, use_sdpa=True,
@@ -5863,6 +5889,10 @@ def cmd_train(args: argparse.Namespace) -> int:
                     ref_logits_anchor[sl] = lg_ref.clamp(-1e3, 1e3).to(torch.float16)
                     ref_lp_all = F.log_softmax(lg_ref.masked_fill(~cm[sl], -1e9), dim=-1)
                     ref_chosen_lp[sl] = ref_lp_all.gather(1, act[sl].unsqueeze(1)).squeeze(1)
+            if step0_ema_rows is not None:
+                # Symmetric KL against the actual moving anchor, before any optimizer step.
+                ref_lp = F.log_softmax(old_logits_ref[sl].float().masked_fill(~cm[sl], -1e9), dim=-1)
+                step0_ema_rows[sl] = 0.5 * ((lp_all.exp() - ref_lp.exp()) * (lp_all - ref_lp)).sum(-1)
             cr_out = model.compute_critic_and_aux(
                 H_w, wm[sl, :l_mb], mem_n, rl_critic_only=True,
                 world_summary=getattr(model, "_last_pma_summary", None),
@@ -5889,7 +5919,7 @@ def cmd_train(args: argparse.Namespace) -> int:
             clip_eps=float(args.clip_eps),
             rho_bar=eff_rho_bar_init,
         )
-        step0_approx_kl = float(((s0_is["ratio"] - 1.0) - s0_is["log_ratio"]).mean().item())
+        step0_approx_kl = float((s0_is["log_ratio"].expm1() - s0_is["log_ratio"]).mean().item())
         step0_clip_fraction = float(((s0_is["ratio"] - 1.0).abs() > float(args.clip_eps)).float().mean().item())
     print(
         f"[bnw-rl-train] step0_parity: approx_kl={step0_approx_kl:.6f} clip_fraction={step0_clip_fraction:.5f} "
@@ -5913,6 +5943,125 @@ def cmd_train(args: argparse.Namespace) -> int:
     turns_all_np: Optional[np.ndarray] = (
         data["turn"].astype(np.int64, copy=False) if "turn" in data else None
     )
+    bptt_len = int(getattr(args, "bptt_len", DEFAULT_BPTT_LEN))
+    bptt_burn_in = int(getattr(args, "bptt_burn_in", DEFAULT_BPTT_BURN_IN))
+    mem_drift_coef = max(0.0, float(getattr(args, "mem_drift_coef", DEFAULT_MEM_DRIFT_COEF)))
+    if bptt_len < 1:
+        raise ValueError(f"--bptt-len must be >= 1, got {bptt_len}")
+    if bptt_burn_in < 0:
+        raise ValueError(f"--bptt-burn-in must be >= 0, got {bptt_burn_in}")
+    # Even feedforward online training must independently replay recurrent state.
+    probe_len = max(2, bptt_len) if require_parity else bptt_len
+    bptt_chunks: Optional[Dict[str, Any]] = None
+    bptt_chunk_buckets: Optional[np.ndarray] = None
+    n_bptt_chunks = 0
+    bptt_ep_all: Optional[np.ndarray] = None
+    bptt_turn_all: Optional[np.ndarray] = None
+    step0_bptt_approx_kl: Optional[float] = None
+    step0_bptt_mem_drift: Optional[float] = None
+    bptt_mean_turns_per_chunk: Optional[float] = None
+    bptt_mean_decisions_per_chunk: Optional[float] = None
+    if probe_len > 1 and train_idx_t.numel() and (turns_all_np is not None or not require_parity):
+        train_idx_np = train_idx_t.detach().cpu().numpy()
+        bptt_ep_all = ep_ids_all_np
+        bptt_turn_all = turns_all_np if turns_all_np is not None else np.arange(N, dtype=np.int64)
+        bptt_dec_order = (
+            data["decision_id"].astype(np.int64, copy=False)[train_idx_np]
+            if "decision_id" in data
+            else None
+        )
+        bptt_chunks = build_recurrent_turn_chunks(
+            bptt_ep_all[train_idx_np],
+            bptt_turn_all[train_idx_np],
+            train_idx_np,
+            bptt_len=probe_len,
+            burn_in=bptt_burn_in,
+            decision_order=bptt_dec_order,
+        )
+        n_bptt_chunks = int(bptt_chunks["n_chunks"])
+        bptt_chunk_buckets = compute_bptt_chunk_world_buckets(bptt_chunks, world_len_t, l_world_stored)
+        if n_bptt_chunks > 0:
+            bptt_mean_turns_per_chunk = round(float(bptt_chunks["active_mask"].sum()) / float(n_bptt_chunks), 3)
+            bptt_mean_decisions_per_chunk = round(
+                float(bptt_chunks["n_active_decisions"]) / float(n_bptt_chunks), 3
+            )
+            # Pre-update Step-0 recurrent replay parity check (verifies BPTT unroll reproduces behavior policy!)
+            model.eval()
+            with torch.no_grad():
+                n_probe = min(32, n_bptt_chunks)
+                probe_cids = np.unique(np.linspace(0, n_bptt_chunks - 1, n_probe, dtype=np.int64))
+                probe_out = unroll_bptt_chunk_minibatch(
+                    model,
+                    bptt_chunks,
+                    probe_cids,
+                    wf=wf,
+                    wt=wt,
+                    wm=wm,
+                    wqr=wqr,
+                    wrel_p=wrel_p,
+                    mp=mp,
+                    plan_probs_override_t=plan_probs_override_t,
+                    map_w=map_w,
+                    dev=dev,
+                    use_bf16=use_bf16,
+                    freeze_backbone=True,
+                    unpack_rel_fn=_unpack_rel_2bit_gpu,
+                    autocast_ctx_fn=_autocast_ctx,
+                    world_len=world_len_t,
+                    l_stored=l_world_stored,
+                )
+                p_idx = probe_out["idx"]
+                p_l = int(probe_out["l_world"])
+                with _autocast_ctx(dev, use_bf16):
+                    p_lg = model.score_actions(
+                        probe_out["H_w"], wm[p_idx, :p_l], wqr[p_idx, :p_l], af[p_idx], aqr[p_idx], sid[p_idx],
+                        cf[p_idx], cv[p_idx], cp[p_idx], cr[p_idx], cm[p_idx], map_w=map_w, use_sdpa=True,
+                    )
+                p_bt = behavior_temp_t[p_idx] if behavior_temp_t is not None else None
+                p_lp_beh = compute_behavior_log_probs(p_lg.float(), cm[p_idx], act[p_idx], p_bt, eps_t[p_idx] if eps_t is not None else None)
+                p_is = compute_clipped_is_ratio(
+                    p_lp_beh,
+                    old_lp[p_idx],
+                    clip_eps=float(args.clip_eps),
+                    rho_bar=eff_rho_bar_init,
+                )
+                step0_bptt_approx_kl = float((p_is["log_ratio"].expm1() - p_is["log_ratio"]).mean().item())
+                step0_bptt_mem_drift = round(
+                    float(probe_out["mem_drift_sum"]) / float(max(1, int(probe_out["mem_drift_cnt"]))), 6
+                )
+        print(
+            f"[bnw-rl-train] Recurrent parity probe: bptt_len={probe_len}, burn_in={bptt_burn_in}, "
+            f"n_chunks={n_bptt_chunks}, n_turns={bptt_chunks['n_unique_turns']}, "
+            f"n_active_decisions={bptt_chunks['n_active_decisions']}, "
+            f"mean_turns_per_chunk={bptt_mean_turns_per_chunk}, "
+            f"mean_decs_per_chunk={bptt_mean_decisions_per_chunk}, "
+            f"step0_bptt_approx_kl={step0_bptt_approx_kl}, step0_bptt_mem_drift={step0_bptt_mem_drift}"
+            + (f", length_bucketed=True" if bptt_chunk_buckets is not None else ""),
+            flush=True,
+        )
+
+    if require_parity:
+        from fc_referee_audit import ppo_step0_check, ppo_step0_mismatch
+
+        replay = ppo_step0_check({
+            "step0_approx_kl": step0_approx_kl,
+            "step0_clip_fraction": step0_clip_fraction,
+            "step0_bptt_approx_kl": step0_bptt_approx_kl,
+            "mean_ema_kl": step0_ema_rows[train_idx_t].mean().item(),
+        })
+        if ppo_step0_mismatch(replay):
+            print(f"[bnw-rl-train] PPO_STEP0_MISMATCH: {replay}", flush=True)
+            if not args.metrics_json:
+                return 2
+            # Return a quarantine receipt instead of exporting a candidate.
+            receipt = Path(args.metrics_json)
+            receipt.parent.mkdir(parents=True, exist_ok=True)
+            receipt.write_text(json.dumps(dict(
+                replay, replay_quarantined=True, optimizer_samples=0,
+                plan_pg_active=plan_pg_active, plan_pg_disabled_reason=plan_pg_disabled_reason,
+            )), encoding="utf-8")
+            return 0
+
     turn_inv_w_np = compute_turn_inverse_decision_weights(ep_ids_all_np, turns_all_np, n_samples=N)
     turn_inv_w_t = torch.from_numpy(turn_inv_w_np).to(dev)
     trunc_row_mask_np = np.zeros(N, dtype=np.bool_)
@@ -6127,6 +6276,8 @@ def cmd_train(args: argparse.Namespace) -> int:
         if "turn" in data
         else None
     )
+    dynamic_min_std = float(getattr(args, "dynamic_sampling_min_std", 0.0) or 0.0)
+    pg_active = torch.zeros_like(raw_adv, dtype=torch.bool) if dynamic_min_std > 0 else None
     adv, adv_norm_stats = normalize_training_advantages(
         train_idx_t,
         raw_adv,
@@ -6137,60 +6288,51 @@ def cmd_train(args: argparse.Namespace) -> int:
         crn_grpo=bool(args.crn_grpo),
         crn_grpo_weight=float(getattr(args, "crn_grpo_weight", DEFAULT_CRN_GRPO_WEIGHT)),
         dr_grpo=bool(getattr(args, "dr_grpo", False)),
-        dynamic_sampling_min_std=float(getattr(args, "dynamic_sampling_min_std", 0.0) or 0.0),
+        dynamic_sampling_min_std=dynamic_min_std,
+        pg_active_t=pg_active,
         done_t=done_adv_t,
         cf_score_t=adv_cf_t,
         turn_t=adv_turn_t,
         turn_weights_t=turn_inv_w_t,
     )
+    if not adv_norm_stats["dynamic_sampling_dropped_groups"]:
+        pg_active = None
     print(f"[bnw-rl-train] advantage_norm={adv_norm_stats}", flush=True)
 
     # Optional SMDP option-level [PLAN] returns & revision-boundary masking (--plan-pg-smdp)
     plan_opt_adv: Optional[torch.Tensor] = None
-    plan_rev_mask: Optional[torch.Tensor] = None
+    plan_rev_mask = old_plan_idx >= 0 if plan_pg_active else None
+    if plan_rev_mask is not None and pg_active is not None:
+        plan_rev_mask &= pg_active
     plan_smdp_stats: Optional[Dict[str, Any]] = None
     if plan_pg_smdp and compute_smdp_plan_advantages_fn is not None:
-        if ("turn_reward" in data) and ("done" in data) and ("turn" in data):
-            smdp_rew = torch.from_numpy(data["turn_reward"].astype(np.float32, copy=False)).to(dev)
-            smdp_turns = torch.from_numpy(data["turn"].astype(np.int64, copy=False)).to(dev)
-            smdp_dones = torch.from_numpy(data["done"].astype(np.bool_, copy=False)).to(dev)
-            if "episode_id" in data:
-                smdp_ep_ids = data["episode_id"].astype(np.int64, copy=False)
-            else:
-                smdp_ep_ids = (
-                    data["diff_id"].astype(np.int64, copy=False) * 100_000_000
-                    + data["seed"].astype(np.int64, copy=False)
-                )
-            raw_opt_adv, _raw_opt_ret, rev_m = compute_smdp_plan_advantages_fn(
-                smdp_rew,
-                old_val,
-                smdp_turns,
-                smdp_dones,
-                smdp_ep_ids,
-                plan_probs=batch_plan_probs_np,
-                world_feat_emp=emp_wf0_np,
-                commit_interval=plan_commit_interval,
-                gamma=gamma_turn_eff,
-                lam_opt=plan_smdp_lambda,
-            )
-            plan_opt_adv, plan_rev_mask = normalize_training_plan_advantages(
-                raw_opt_adv, rev_m.to(device=dev), train_idx_t,
-            )
-            n_rev = int(plan_rev_mask.sum().item())
-            plan_smdp_stats = {
-                "n_revisions": n_rev,
-                "rev_frac": round(float(n_rev) / float(max(1, N)), 5),
-                "has_plan_probs": batch_plan_probs_np is not None,
-                "commit_interval": plan_commit_interval,
-                "lam_opt": plan_smdp_lambda,
-            }
-            print(f"[bnw-rl-train] plan_pg_smdp={plan_smdp_stats}", flush=True)
-        else:
-            print(
-                "[bnw-rl-train] WARN: --plan-pg-smdp requested but batch lacks turn_reward/done/turn; "
-                "falling back to per-decision plan PG.",
-                flush=True,
-            )
+        smdp_rew = torch.from_numpy(data["turn_reward"].astype(np.float32, copy=False)).to(dev)
+        smdp_turns = torch.from_numpy(data["turn"].astype(np.int64, copy=False)).to(dev)
+        smdp_dones = torch.from_numpy(data["done"].astype(np.bool_, copy=False)).to(dev)
+        raw_opt_adv, _raw_opt_ret, rev_m = compute_smdp_plan_advantages_fn(
+            smdp_rew,
+            old_val,
+            smdp_turns,
+            smdp_dones,
+            ep_ids_all_np,
+            plan_probs=batch_plan_probs_np,
+            world_feat_emp=emp_wf0_np,
+            commit_interval=plan_commit_interval,
+            gamma=gamma_turn_eff,
+            lam_opt=plan_smdp_lambda,
+        )
+        plan_opt_adv, plan_rev_mask = normalize_training_plan_advantages(
+            raw_opt_adv, rev_m.to(device=dev) & plan_rev_mask, train_idx_t,
+        )
+        n_rev = int(plan_rev_mask.sum().item())
+        plan_smdp_stats = {
+            "n_revisions": n_rev,
+            "rev_frac": round(float(n_rev) / float(max(1, N)), 5),
+            "has_plan_probs": batch_plan_probs_np is not None,
+            "commit_interval": plan_commit_interval,
+            "lam_opt": plan_smdp_lambda,
+        }
+        print(f"[bnw-rl-train] plan_pg_smdp={plan_smdp_stats}", flush=True)
 
     # Counterfactual outcome scores & group IDs for optional `--cf-rank-coef > 0`
     cf_score_key = next((k for k in ("cf_score", "outcome_score", "branch_score") if k in data), None)
@@ -6301,13 +6443,6 @@ def cmd_train(args: argparse.Namespace) -> int:
         )
         plan_soft_tgt_t = torch.from_numpy(plan_soft_np.astype(np.float32, copy=False)).to(dev)
 
-    bptt_len = int(getattr(args, "bptt_len", DEFAULT_BPTT_LEN))
-    bptt_burn_in = int(getattr(args, "bptt_burn_in", DEFAULT_BPTT_BURN_IN))
-    mem_drift_coef = max(0.0, float(getattr(args, "mem_drift_coef", DEFAULT_MEM_DRIFT_COEF)))
-    if bptt_len < 1:
-        raise ValueError(f"--bptt-len must be >= 1, got {bptt_len}")
-    if bptt_burn_in < 0:
-        raise ValueError(f"--bptt-burn-in must be >= 0, got {bptt_burn_in}")
     critic_grad_scale_eff = resolve_rl_critic_grad_scale(
         bptt_len,
         explicit_scale=getattr(args, "critic_grad_scale", None),
@@ -6352,7 +6487,7 @@ def cmd_train(args: argparse.Namespace) -> int:
 
     # Per-subsystem inverse-frequency PG weight balancing + per-subsystem KL multiplier
     sub_pg_weights = compute_sub_pg_weights(
-        sid[train_idx_t],
+        sid[train_idx_t] if pg_active is None else sid[pg_active],
         n_subsystems=bm.N_SUBSYSTEMS,
         alpha=sub_balance_alpha,
         clamp_min=SUB_PG_WEIGHT_MIN,
@@ -6361,98 +6496,6 @@ def cmd_train(args: argparse.Namespace) -> int:
     sub_kl_mult = torch.ones((bm.N_SUBSYSTEMS,), dtype=torch.float32, device=dev)
     # Peaceful KL anchor subsystems (SUB 1=PROD, 3=CITY_PURCHASE, 8=TRADE_ROUTE, 11=UNIT_ORDER, 12=DIPLOMACY_PROACTIVE)
     econ_anchor_mask = torch.from_numpy(build_peace_kl_anchor_mask(bm.N_SUBSYSTEMS)).to(device=dev)
-
-    bptt_chunks: Optional[Dict[str, Any]] = None
-    bptt_chunk_buckets: Optional[np.ndarray] = None
-    n_bptt_chunks = 0
-    bptt_ep_all: Optional[np.ndarray] = None
-    bptt_turn_all: Optional[np.ndarray] = None
-    step0_bptt_approx_kl: Optional[float] = None
-    step0_bptt_mem_drift: Optional[float] = None
-    bptt_mean_turns_per_chunk: Optional[float] = None
-    bptt_mean_decisions_per_chunk: Optional[float] = None
-    if bptt_len > 1 and int(train_idx_t.shape[0]) > 0:
-        train_idx_np = train_idx_t.detach().cpu().numpy()
-        bptt_ep_all = ep_ids_all_np
-        bptt_turn_all = (
-            data["turn"].astype(np.int64, copy=False)
-            if "turn" in data
-            else np.arange(N, dtype=np.int64)
-        )
-        bptt_dec_order = (
-            data["decision_id"].astype(np.int64, copy=False)[train_idx_np]
-            if "decision_id" in data
-            else None
-        )
-        bptt_chunks = build_recurrent_turn_chunks(
-            bptt_ep_all[train_idx_np],
-            bptt_turn_all[train_idx_np],
-            train_idx_np,
-            bptt_len=bptt_len,
-            burn_in=bptt_burn_in,
-            decision_order=bptt_dec_order,
-        )
-        n_bptt_chunks = int(bptt_chunks["n_chunks"])
-        bptt_chunk_buckets = compute_bptt_chunk_world_buckets(bptt_chunks, world_len_t, l_world_stored)
-        if n_bptt_chunks > 0:
-            bptt_mean_turns_per_chunk = round(float(bptt_chunks["active_mask"].sum()) / float(n_bptt_chunks), 3)
-            bptt_mean_decisions_per_chunk = round(
-                float(bptt_chunks["n_active_decisions"]) / float(n_bptt_chunks), 3
-            )
-            # Pre-update Step-0 recurrent replay parity check (verifies BPTT unroll reproduces behavior policy!)
-            model.eval()
-            with torch.no_grad():
-                n_probe = min(32, n_bptt_chunks)
-                probe_cids = np.unique(np.linspace(0, n_bptt_chunks - 1, n_probe, dtype=np.int64))
-                probe_out = unroll_bptt_chunk_minibatch(
-                    model,
-                    bptt_chunks,
-                    probe_cids,
-                    wf=wf,
-                    wt=wt,
-                    wm=wm,
-                    wqr=wqr,
-                    wrel_p=wrel_p,
-                    mp=mp,
-                    plan_probs_override_t=plan_probs_override_t,
-                    map_w=map_w,
-                    dev=dev,
-                    use_bf16=use_bf16,
-                    freeze_backbone=True,
-                    unpack_rel_fn=_unpack_rel_2bit_gpu,
-                    autocast_ctx_fn=_autocast_ctx,
-                    world_len=world_len_t,
-                    l_stored=l_world_stored,
-                )
-                p_idx = probe_out["idx"]
-                p_l = int(probe_out["l_world"])
-                with _autocast_ctx(dev, use_bf16):
-                    p_lg = model.score_actions(
-                        probe_out["H_w"], wm[p_idx, :p_l], wqr[p_idx, :p_l], af[p_idx], aqr[p_idx], sid[p_idx],
-                        cf[p_idx], cv[p_idx], cp[p_idx], cr[p_idx], cm[p_idx], map_w=map_w, use_sdpa=True,
-                    )
-                p_bt = behavior_temp_t[p_idx] if behavior_temp_t is not None else None
-                p_lp_beh = compute_behavior_log_probs(p_lg.float(), cm[p_idx], act[p_idx], p_bt, eps_t[p_idx] if eps_t is not None else None)
-                p_is = compute_clipped_is_ratio(
-                    p_lp_beh,
-                    old_lp[p_idx],
-                    clip_eps=float(args.clip_eps),
-                    rho_bar=eff_rho_bar_init,
-                )
-                step0_bptt_approx_kl = round(float(((p_is["ratio"] - 1.0) - p_is["log_ratio"]).mean().item()), 6)
-                step0_bptt_mem_drift = round(
-                    float(probe_out["mem_drift_sum"]) / float(max(1, int(probe_out["mem_drift_cnt"]))), 6
-                )
-        print(
-            f"[bnw-rl-train] Recurrent BPTT enabled: bptt_len={bptt_len}, burn_in={bptt_burn_in}, "
-            f"n_chunks={n_bptt_chunks}, n_turns={bptt_chunks['n_unique_turns']}, "
-            f"n_active_decisions={bptt_chunks['n_active_decisions']}, "
-            f"mean_turns_per_chunk={bptt_mean_turns_per_chunk}, "
-            f"mean_decs_per_chunk={bptt_mean_decisions_per_chunk}, "
-            f"step0_bptt_approx_kl={step0_bptt_approx_kl}, step0_bptt_mem_drift={step0_bptt_mem_drift}"
-            + (f", length_bucketed=True" if bptt_chunk_buckets is not None else ""),
-            flush=True,
-        )
 
     bptt_bucket_scales: Optional[Dict[int, float]] = None
     vram_ckpt_cfg: Dict[str, Any] = {"checkpoint_world": False, "max_score_rows": {}}
@@ -6654,6 +6697,7 @@ def cmd_train(args: argparse.Namespace) -> int:
                     r_clip_vt = is_out.get("vtrace_clipped_ratio", r_clip)
                     clip_frac = ((ratio < (1.0 - float(args.clip_eps))) | (ratio > (1.0 + eff_clip_hi))).float().mean()
                     adv_eff = adv[idx]
+                    active_mb = pg_active[idx] if pg_active is not None else None
                     w_pg = sub_pg_weights[sid[idx].long().clamp(0, bm.N_SUBSYSTEMS - 1)] if sub_balance_alpha > 0.0 else None
                     if args.loss == "cispo":
                         pg_row = compute_cispo_pg_row(
@@ -6664,17 +6708,16 @@ def cmd_train(args: argparse.Namespace) -> int:
                             clip_eps=float(args.clip_eps),
                             behavior_temp=bt_idx,
                         )
-                        pg_loss = (pg_row * w_pg).mean() if w_pg is not None else pg_row.mean()
                     elif args.loss == "awr":
                         # Advantage-Weighted Regression: strictly positive weights exp(beta * adv), zero negative push instability!
                         pg_row = compute_awr_pg_row(
                             adv_eff,
                             new_lp_beh,
                             awr_beta=float(args.awr_beta),
+                            active=active_mb,
                             vtrace_rho=(vtrace_rho if eff_rho_bar is not None else None),
                             behavior_temp=bt_idx,
                         )
-                        pg_loss = (pg_row * w_pg).mean() if w_pg is not None else pg_row.mean()
                     else:
                         pg_row = compute_ppo_pg_row(
                             ratio,
@@ -6686,7 +6729,7 @@ def cmd_train(args: argparse.Namespace) -> int:
                             rho_bar=eff_rho_bar,
                             behavior_temp=bt_idx,
                         )
-                        pg_loss = (pg_row * w_pg).mean() if w_pg is not None else pg_row.mean()
+                    pg_loss = reduce_pg_rows(pg_row, w_pg, active_mb)
                     approx_kl = ((ratio - 1.0) - log_ratio).mean()
                     tw_mb = turn_inv_w_t[idx]
                     v_loss_mask = tw_mb / tw_mb.mean().clamp(min=1e-8)
@@ -6738,25 +6781,15 @@ def cmd_train(args: argparse.Namespace) -> int:
                         and old_plan_idx is not None
                         and old_plan_lp is not None
                     ):
-                        if plan_pg_smdp and plan_opt_adv is not None and plan_rev_mask is not None:
-                            pl_pg_loss = compute_plan_pg_loss_fn(
-                                plan_logits_mb,
-                                old_plan_idx[idx],
-                                plan_opt_adv[idx],
-                                entropy_coef=float(getattr(args, "plan_pg_ent_coef", 0.01)),
-                                mask=plan_rev_mask[idx],
-                                old_log_probs=old_plan_lp[idx],
-                                clip_eps=float(args.clip_eps),
-                            )
-                        else:
-                            pl_pg_loss = compute_plan_pg_loss_fn(
-                                plan_logits_mb,
-                                old_plan_idx[idx],
-                                adv[idx],
-                                entropy_coef=float(getattr(args, "plan_pg_ent_coef", 0.01)),
-                                old_log_probs=old_plan_lp[idx],
-                                clip_eps=float(args.clip_eps),
-                            )
+                        pl_pg_loss = compute_plan_pg_loss_fn(
+                            plan_logits_mb,
+                            old_plan_idx[idx],
+                            plan_opt_adv[idx] if plan_opt_adv is not None else adv[idx],
+                            entropy_coef=float(getattr(args, "plan_pg_ent_coef", 0.01)),
+                            mask=plan_rev_mask[idx],
+                            old_log_probs=old_plan_lp[idx],
+                            clip_eps=float(args.clip_eps),
+                        )
                         loss = loss + plan_pg_coef * pl_pg_loss
                         plan_pg_v = float(pl_pg_loss.item())
                     if args.cf_rank_coef > 0.0:
@@ -6788,7 +6821,7 @@ def cmd_train(args: argparse.Namespace) -> int:
                             cap_risk_head_trained=cap_risk_head_trained,
                         )
                     # Moving R-NaD symmetric KL magnet to pi_{k-1} (reverse KL clamps mass leaking onto p_ref~0 actions!)
-                    if old_logits_ref is not None and cur_ema_kl_coef > 0.0:
+                    if old_logits_ref is not None and (cur_ema_kl_coef > 0.0 or require_parity):
                         ref_lg = old_logits_ref[idx].float().masked_fill(~cm[idx], -1e9)
                         ref_p = F.softmax(ref_lg, dim=-1)
                         ref_lp = F.log_softmax(ref_lg, dim=-1)
@@ -6977,7 +7010,8 @@ def cmd_train(args: argparse.Namespace) -> int:
                 "pg_loss": round(acc["pg"] / d, 5),
                 "v_loss": round(acc["vf"] / d, 5),
                 "approx_kl": round(mean_approx_kl, 5),
-                "mean_ema_kl": round(mean_ema_kl, 6),
+                "mean_ema_kl": (mean_ema_kl if acc["n"] and old_logits_ref is not None
+                                and (cur_ema_kl_coef > 0.0 or require_parity) else None),
                 "max_sub_kl": round(max((v for v in policy_drift_by_sub.values() if v is not None), default=0.0), 6),
                 "sub_kl_12": policy_drift_by_sub.get(SUB_DIPLOMACY_PROACTIVE_ID),
                 "clip_fraction": round(acc["clip"] / d, 5),
@@ -7630,8 +7664,9 @@ def cmd_train(args: argparse.Namespace) -> int:
         "has_behavior_temp": has_behavior_temp,
         "behavior_temp_mean": round(float(behavior_temp_mean), 5),
         "ppo_macro_mixture_rows": int((eps_t > 0).sum().item()) if eps_t is not None else 0,
-        "step0_approx_kl": round(float(step0_approx_kl), 6),
-        "step0_clip_fraction": round(float(step0_clip_fraction), 5),
+        "step0_approx_kl": step0_approx_kl,
+        "step0_clip_fraction": step0_clip_fraction,
+        "step0_bptt_probe_len": probe_len,
         "step0_bptt_approx_kl": step0_bptt_approx_kl,
         "step0_bptt_mem_drift": step0_bptt_mem_drift,
         "bptt_mean_turns_per_chunk": bptt_mean_turns_per_chunk,
@@ -7697,6 +7732,9 @@ def cmd_train(args: argparse.Namespace) -> int:
         "sub12_kl_mult": sub12_kl_mult,
         "threat_kl_peace_mult": threat_kl_peace_mult,
         "peace_kl_anchor_subsystems": list(PEACE_KL_ANCHOR_SUBSYSTEMS),
+        "plan_pg_requested_coef": requested_plan_pg_coef,
+        "plan_pg_active": plan_pg_active,
+        "plan_pg_disabled_reason": plan_pg_disabled_reason,
         "plan_pg_coef": plan_pg_coef,
         "plan_pg_smdp": plan_pg_smdp,
         "plan_smdp_stats": plan_smdp_stats,
@@ -7800,7 +7838,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t.add_argument("--pbrs-critic-pt", default="", help="Optional frozen PureCivFormerValueCritic .pt for clipped policy-invariant PBRS (e.g. arb1226 critic_real.pt)")
     t.add_argument("--pbrs-critic-base", default="", help="Base .cvfc backbone for --pbrs-critic-pt (defaults to --init-cvfc)")
     t.add_argument("--pbrs-coef", type=float, default=0.0, help="PBRS potential scale coefficient (0.0 disables; e.g. 0.15)")
-    t.add_argument("--pbrs-clip", type=float, default=0.08, help="Per-turn clip bound for PBRS shaping delta (default 0.08)")
+    t.add_argument("--pbrs-clip", type=float, default=0.08, help="Bound PBRS potentials to half this magnitude (0 disables bounding, default 0.08)")
     t.add_argument("--pbrs-cap50-lambda", type=float, default=0.80, help="Weight on cap_risk_50t inside PBRS potential Phi(s) (default 0.80)")
     t.add_argument("--pbrs-cap20-lambda", type=float, default=0.40, help="Weight on cap_risk_20t inside PBRS potential Phi(s) (default 0.40)")
     t.add_argument("--ent-coef", type=float, default=0.005)
@@ -7813,7 +7851,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     t.add_argument("--mem-drift-coef", type=float, default=DEFAULT_MEM_DRIFT_COEF, help="Recurrent state MSE trust-region anchor weight toward stored mem_prev when --bptt-len > 1 (default 0.02; 0.0 disables)")
     t.add_argument("--cap-risk-aux-coef", type=float, default=0.0, help="Weight for training-only right-censored capital_captured_within_20t auxiliary BCE loss (0.0 disables)")
     t.add_argument("--plan-aux-coef", type=float, default=0.0, help="Weight for dead-slot-aligned 7-group [PLAN] soft multi-regime routing aux loss + load-balance regularizer (0.0 disables; recommended 0.08)")
-    t.add_argument("--plan-pg-coef", type=float, default=0.0, help="Weight for direct turn-level [PLAN] policy-gradient loss via recurrent_plan.compute_plan_pg_loss (0.0 disables)")
+    t.add_argument("--require-replay-parity", action="store_true", help="Quarantine unsafe online batches before optimization")
+    t.add_argument("--plan-pg-coef", type=float, default=0.0, help="Discrete PLAN PG weight (requires sampled_plan_idx and plan_behavior_logp)")
     t.add_argument("--plan-pg-ent-coef", type=float, default=0.01, help="Entropy bonus coefficient inside compute_plan_pg_loss when --plan-pg-coef > 0")
     t.add_argument("--plan-pg-smdp", action="store_true", help="Use SMDP option-level [PLAN] returns & revision-boundary masking via compute_smdp_plan_advantages")
     t.add_argument("--require-cuda", action="store_true", help="Fail closed if torch.cuda.is_available() is False (also honored via CIV5_REQUIRE_CUDA=1)")

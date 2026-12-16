@@ -22,6 +22,7 @@ import subprocess
 import sys
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
@@ -1219,6 +1220,26 @@ def _load_prediction_records(path: Path) -> List[Dict[str, Any]]:
     return rows
 
 
+def usd_amount(value: Any) -> Decimal:
+    """Parse finite nonnegative ledger dollars without rounding admission checks."""
+    try:
+        amount = Decimal(str(value))
+    except InvalidOperation as exc:
+        raise ValueError("Invalid USD amount") from exc
+    if not amount.is_finite() or amount < 0:
+        raise ValueError("Invalid USD amount")
+    return amount
+
+
+def estimated_cost_usd(*records: Mapping[str, Any]) -> Decimal:
+    """A queue override may increase a preregistered commitment, never lower it."""
+    costs = [usd_amount(row[key]) for row in records
+             for key in ("expected_cost_usd", "est_cost_usd") if row.get(key) is not None]
+    if not costs:
+        raise ValueError("Missing expected_cost_usd or est_cost_usd")
+    return max(costs)
+
+
 def record_prediction(
     *,
     tag: str,
@@ -1228,6 +1249,7 @@ def record_prediction(
     key_assumptions: str = "",
     falsification_criteria: str = "",
     expected_cost_usd: Optional[float] = None,
+    est_cost_usd: Optional[float] = None,
     expected_info_gain: Optional[float] = None,
     exploration_arm: bool = False,
     predictions_path: Optional[Path] = None,
@@ -1242,7 +1264,9 @@ def record_prediction(
     ]
     pred_id = f"pred_{len(existing_preds) + 1:04d}_{str(tag).strip()[:32]}"
     ig = None if expected_info_gain is None else round(float(expected_info_gain), 3)
-    cost = None if expected_cost_usd is None else round(float(expected_cost_usd), 4)
+    cost = None
+    if expected_cost_usd is not None or est_cost_usd is not None:
+        cost = float(estimated_cost_usd({"expected_cost_usd": expected_cost_usd, "est_cost_usd": est_cost_usd}))
     ig_per_usd = round(ig / cost, 4) if (ig is not None and cost is not None and cost > 0) else None
     rec: Dict[str, Any] = {
         "event": "PREDICT",
@@ -1255,6 +1279,7 @@ def record_prediction(
         "key_assumptions": str(key_assumptions).strip(),
         "falsification_criteria": str(falsification_criteria).strip(),
         "expected_cost_usd": cost,
+        "est_cost_usd": cost,
         "expected_info_gain": ig,
         "expected_ig_per_usd": ig_per_usd,
         "exploration_arm": bool(exploration_arm),
@@ -1293,6 +1318,8 @@ def resolve_prediction(
     *,
     observed_metric: str,
     succeeded: bool,
+    live_eval: Optional[bool] = None,
+    verdict: Optional[str] = None,
     actual_cost_usd: Optional[float] = None,
     confounded: bool = False,
     repeated_mistake: bool = False,
@@ -1330,6 +1357,10 @@ def resolve_prediction(
         "brier_score": brier,
         "lesson_learned": str(lesson_learned).strip(),
     }
+    if live_eval is not None:
+        res_ev["live_eval"] = live_eval
+    if verdict:
+        res_ev["verdict"] = verdict.strip().upper()
     with p.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(res_ev, sort_keys=True) + "\n")
     out = dict(target)
@@ -1404,6 +1435,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--exploration-arm", action="store_true", help="Mark as 10-15% anti-dogma exploration experiment")
     ap.add_argument("--observed", type=str, default="", help="Observed outcome (with --resolve-prediction)")
     ap.add_argument("--succeeded", type=int, choices=(0, 1), default=0, help="1 if hypothesis succeeded else 0")
+    ap.add_argument("--live-eval", action=argparse.BooleanOptionalAction, help="Identify a live or offline resolution")
+    ap.add_argument("--verdict", help="Explicit promotion decision for a resolved prediction")
     ap.add_argument("--actual-cost", type=float, default=None, help="Actual cost USD (with --resolve-prediction)")
     ap.add_argument("--confounded", action="store_true", help="Flag if experiment was confounded")
     ap.add_argument("--repeated-mistake", action="store_true", help="Flag if experiment repeated a known mistake")
@@ -1450,6 +1483,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         rec = resolve_prediction(
             args.resolve_prediction,
             observed_metric=args.observed,
+            live_eval=args.live_eval,
+            verdict=args.verdict,
             succeeded=bool(args.succeeded),
             actual_cost_usd=args.actual_cost,
             confounded=args.confounded,

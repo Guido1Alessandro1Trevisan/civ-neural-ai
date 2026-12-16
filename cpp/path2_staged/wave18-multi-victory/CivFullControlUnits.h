@@ -3996,7 +3996,7 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                     if (pLoop == NULL || pLoop == pCurPlot) continue;
                     if (!pLoop->isRevealed(eTeam)) continue;
                     if (pLoop->isWater() || pLoop->isMountain() || pLoop->IsNaturalWonder() ||
-                        pLoop->isImpassable(eTeam) || (pLoop->isVisible(eTeam) && pLoop->isCity()) ||
+                        pLoop->isImpassable(eTeam) || (pLoop->isVisible(eTeam) && CityProbeHasCity(pLoop, eTeam)) ||
                         (pLoop->getRevealedOwner(eTeam) != NO_PLAYER && pLoop->getRevealedOwner(eTeam) != ePlayer)) continue;
                     // Only query engine legality when the whole exclusion ring is visible.
                     bool tooCloseRevealed = false;
@@ -4012,7 +4012,7 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                                 allRing3Visible = false;
                                 continue;
                             }
-                            if (pNbr->isCity()) {
+                            if (CityProbeHasCity(pNbr, eTeam)) {
                                 const int minDist = (pNbr->getArea() == loopArea) ? 3 : 2;
                                 if (nd <= minDist) {
                                     tooCloseRevealed = true;

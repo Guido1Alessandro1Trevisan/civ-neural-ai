@@ -20,9 +20,11 @@ import argparse
 import concurrent.futures
 import dataclasses
 import fcntl
+import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -30,6 +32,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
@@ -196,15 +199,16 @@ def infer_job_tier(
 ) -> str:
     """Classify a job as `LEAP` (changes >=1 structural axis) or `EXPLOIT` (local tweak in current basin)."""
     explicit = str(job.get("tier") or "").strip().upper()
-    if explicit in ("LEAP", "EXPLOIT"):
-        return explicit
-    basin = infer_basin_id(tag or str(job.get("id") or ""), hypothesis, cmd or str(job.get("cmd") or ""), explicit_basin=job.get("basin_id"))
-    if basin != "2.19m_d128:tight_awr_perm:v17:science":
-        return "LEAP"
-    blob = f"{tag} {job.get('id', '')} {hypothesis} {cmd or job.get('cmd', '')}".lower()
-    if any(tok in blob for tok in ("leap", "island", "fresh_init", "kickstart", "d192", "5w2a", "v18", "prewar", "critic_router", "gumbel", "pikl", "dapo", "ref_reset", "pbrs", "plan_macro", "32plan")):
-        return "LEAP"
-    return "EXPLOIT"
+    # Neither a version in a filename nor a self-assigned tier/basin is a change.
+    if explicit == "EXPLOIT":
+        return "EXPLOIT"
+    evidence = " ".join(str(v or "") for v in (
+        tag or job.get("tag"), job.get("id"), hypothesis or job.get("hypothesis"), cmd or job.get("cmd")
+    )).lower()
+    if re.search(r"(?:lr|learning[ _-]rate)[ _-]only", evidence):
+        return "EXPLOIT"
+    basin = infer_basin_id(evidence.replace("v18", ""))
+    return "EXPLOIT" if basin == "2.19m_d128:tight_awr_perm:v17:science" else "LEAP"
 
 
 def _is_proxy_motivated_job(tag: str, hypothesis: str = "", cmd: str = "") -> bool:
@@ -291,15 +295,20 @@ def compute_o2_proxy_circuit_breaker(runs_dir: Path, *, recent_window: int = 12)
         tag = str(r.get("tag") or pred.get("tag") or "")
         hyp = str(pred.get("hypothesis") or r.get("hypothesis") or "")
         obs = str(r.get("observed_metric") or "")
-        blob = f"{tag} {hyp} {obs}".lower()
         is_proxy_run = _is_proxy_motivated_job(tag, hyp, obs)
         if not is_proxy_run:
             continue
-        is_live_eval = any(tok in blob for tok in ("108", "pairs", "emperor", "immortal", "deity", "pp", "screen", "promote"))
-        if not is_live_eval:
+        # Judge the result, never the proposed screen or a method name like CPPO.
+        live = r.get("live_eval")
+        if live is None:
+            live = bool(re.search(
+                r"\blive[ _-](?:eval|screen|pairs?|games?)\b|\d+\s*(?:pairs?|pp)\b|"
+                r"\b(?:emperor|immortal|deity|king)\s+\d+/\d+", obs, re.I
+            )) and not re.search(r"\b(?:offline|holdout|screen only)\b", obs, re.I)
+        if live is not True:
             continue
         proxy_evals += 1
-        live_ok = _is_live_promotion_resolution(r) or (r.get("succeeded") is True and "falsified" not in blob)
+        live_ok = _is_live_promotion_resolution(r) or (r.get("succeeded") is True and "falsified" not in obs.lower())
         if live_ok:
             proxy_agreements += 1
             break
@@ -328,6 +337,116 @@ def _load_json(path: Path) -> Dict[str, Any]:
     return {}
 
 
+_RETRYABLE_BLOCKS = {
+    "blocked_basin_retired", "blocked_proxy_quarantined", "blocked_leap_quota",
+    "blocked_cost", "blocked_confirmation",
+}
+_UNSETTLED = {"launched", "running", "exited_unknown"}
+
+
+def _reconcile_queue_job(job: Dict[str, Any]) -> None:
+    # A detached child can publish a late result. Never release its commitment
+    # or retry the job just because the wrapper PID disappeared.
+    result = job.get("queue_rc")
+    try:
+        rc = Path(result).read_text().strip() if result else ""
+    except (OSError, UnicodeError):
+        rc = ""
+    if rc.isascii() and rc.isdecimal():
+        job.update(status="completed" if rc == "0" else "failed", exit_code=rc)
+        try:
+            job["finished_ts"] = Path(result).stat().st_mtime
+        except OSError:
+            job["finished_ts"] = time.time()
+    elif job.get("pid") and job.get("status") != "exited_unknown":
+        try:
+            os.kill(int(job["pid"]), 0)
+        except ProcessLookupError:
+            job.update(status="exited_unknown")
+        except (PermissionError, ValueError):
+            pass
+
+
+def _queue_history(
+    jobs: List[Dict[str, Any]],
+    predictions: Mapping[str, Dict[str, Any]],
+    resolved: Mapping[str, Dict[str, Any]],
+    snapshot_ts: Optional[float],
+) -> Tuple[Decimal, List[Tuple[str, Decimal]]]:
+    """Reconcile all jobs before admission, even launches below a pending row."""
+    reserved = Decimal(0)
+    history: List[Tuple[str, Decimal]] = []
+    for job in sorted(jobs, key=lambda j: float(j.get("launched_ts") or 0)):
+        status = str(job.get("status") or "").lower()
+        if status in _UNSETTLED:
+            _reconcile_queue_job(job)
+            status = job["status"].lower()
+        if status not in _UNSETTLED and status not in ("completed", "failed"):
+            continue
+
+        pred_id = str(job.get("pred_id") or "").strip()
+        pred = predictions.get(pred_id, {})
+        actual = job.get("actual_cost_usd")
+        if actual is None:
+            actual = resolved.get(pred_id, {}).get("actual_cost_usd")
+        # Aggregate VM burn has no per-job attribution. Keep the full estimate
+        # until the wrapper settles and the controller refreshes its balance.
+        pending = status in _UNSETTLED or (
+            snapshot_ts is not None and float(job.get("finished_ts") or 0) > snapshot_ts
+        )
+        try:
+            if status not in _UNSETTLED and actual is not None:
+                cost = lab_mem.usd_amount(actual)
+            else:
+                cost = lab_mem.estimated_cost_usd(job, pred, {"est_cost_usd": job.get("reserved_cost_usd")})
+        except ValueError:
+            if pending:
+                reserved = Decimal("Infinity")  # no admission alongside unpriced work
+            cost = Decimal(0)  # missing historical costs cannot earn LEAP dollars
+        if pending:
+            reserved += cost
+        if job.get("tier") != "CONFIRM":
+            tier = infer_job_tier(job, tag=str(pred.get("tag") or ""), hypothesis=str(pred.get("hypothesis") or ""))
+            history.append((tier, cost))
+    return reserved, history
+
+
+def _frozen_confirmation(job: Mapping[str, Any], repo_dir: Path) -> bool:
+    """Only a paired evaluator on a pinned checkpoint can skip exploration guards."""
+    cmd = str(job.get("cmd") or "")
+    if any(c in cmd for c in ";&|$`<>\n"):
+        return False
+    try:
+        args = shlex.split(cmd)
+        if args and Path(args[0]).name in ("python", "python3"):
+            args.pop(0)
+        if not args or (repo_dir / args[0]).resolve() not in {
+            (repo_dir / "scripts" / name).resolve() for name in ("fc_eval.py", "fc_eval_fleet.py")
+        }:
+            return False
+        if any(arg.startswith(("--checkpoint=", "--champion=")) for arg in args):
+            return False
+        if args.count("--checkpoint") != 1 or args.count("--champion") != 1:
+            return False
+        candidate = repo_dir / args[args.index("--checkpoint") + 1]
+        champion = repo_dir / args[args.index("--champion") + 1]
+        return (champion.is_file() and not candidate.samefile(champion)
+                and hashlib.sha256(candidate.read_bytes()).hexdigest() == job.get("checkpoint_sha256"))
+    except (OSError, IndexError, ValueError):
+        return False
+
+
+def _quota_allows_exploit(history: List[Tuple[str, Decimal]], estimate: Decimal) -> bool:
+    """Require a LEAP in each adjacent pair and >= half the last four jobs' dollars."""
+    if not history:
+        return estimate == 0  # allow a local prerequisite before the first paid track
+    if history[-1][0] != "LEAP":
+        return False
+    tail = history[-3:] + [("EXPLOIT", estimate)]
+    leaps = [cost for tier, cost in tail if tier == "LEAP"]
+    return len(leaps) * 2 >= len(tail) and sum(leaps) * 2 >= sum(cost for _, cost in tail)
+
+
 def dispatch_ready_queue_jobs(
     runs_dir: Path,
     repo_dir: Path,
@@ -350,14 +469,22 @@ def dispatch_ready_queue_jobs(
     if budget_halt_lock_path.is_file() or bool(budget_state.get("budget_halted")):
         return []
     now = time.time() if now_ts is None else float(now_ts)
-    rem_raw = budget_state.get("remaining_budget_usd")
-    rem_usd = float(rem_raw) if rem_raw is not None else 0.0
+    try:
+        available = lab_mem.usd_amount(budget_state.get("remaining_budget_usd"))
+        snapshot_ts = budget_state.get("ts")
+        if snapshot_ts is not None:
+            snapshot_ts = float(lab_mem.usd_amount(snapshot_ts))
+        floor = max(Decimal(20), lab_mem.usd_amount(reserve_guard_usd),
+                    lab_mem.usd_amount(budget_state.get("reserve_floor_usd", 20)))
+    except ValueError:
+        return []
 
     basin_ledger = compute_basin_ledger(runs_dir)
     retired_basins = set(basin_ledger.get("retired_basins") or [])
     o2_breaker = compute_o2_proxy_circuit_breaker(runs_dir)
     proxy_quarantined = bool(o2_breaker.get("proxy_quarantined"))
-    predicts_map, _ = _load_prediction_ledger(runs_dir)
+    predicts_map, resolutions = _load_prediction_ledger(runs_dir)
+    resolved = {r["pred_id"]: r for r in resolutions}
 
     lock_path = runs_dir / "exp_queue.lock"
     lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -368,102 +495,35 @@ def dispatch_ready_queue_jobs(
         except BlockingIOError:
             return []
         try:
-            raw_lines = [ln for ln in queue_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
-            jobs: List[Dict[str, Any]] = []
-            for ln in raw_lines:
-                try:
-                    obj = json.loads(ln)
-                    if isinstance(obj, dict):
-                        jobs.append(obj)
-                except json.JSONDecodeError:
-                    continue
-            # Rolling recent tiers for 50/50 Structural-Leap Quota enforcement
-            recent_tiers: List[str] = []
-            for j_hist in jobs:
-                st_h = str(j_hist.get("status") or "").lower()
-                if st_h in ("launched", "completed", "failed"):
-                    p_h = predicts_map.get(str(j_hist.get("pred_id") or "")) or {}
-                    recent_tiers.append(
-                        infer_job_tier(
-                            j_hist,
-                            tag=str(p_h.get("tag") or j_hist.get("id") or ""),
-                            hypothesis=str(p_h.get("hypothesis") or ""),
-                            cmd=str(j_hist.get("cmd") or ""),
-                        )
-                    )
-            changed = False
+            try:
+                jobs = [json.loads(line) for line in queue_path.read_text(encoding="utf-8").splitlines()
+                        if line.strip()]
+            except json.JSONDecodeError:
+                return []  # Never discard a partially written reservation.
+            if not all(isinstance(job, dict) for job in jobs):
+                return []
+
+            def save_queue() -> None:
+                tmp = queue_path.with_suffix(".jsonl.tmp")
+                tmp.write_text("".join(json.dumps(j, sort_keys=True) + "\n" for j in jobs), encoding="utf-8")
+                tmp.replace(queue_path)
+
+            original = [dict(j) for j in jobs]
+            reserved, history = _queue_history(jobs, predicts_map, resolved, snapshot_ts)
+            available -= reserved
+
             for job in jobs:
-                # A cert can exit under set -e before the wave writes its own
-                # sentinel. Record the shell result independently. Never retry
-                # a vanished process or release a dependent on that basis.
-                # A detached child may publish its result after the recorded
-                # wrapper PID has disappeared. Only its own rc can settle it.
-                if job.get("status") in ("launched", "exited_unknown"):
-                    result = job.get("queue_rc")
-                    try:
-                        rc = Path(result).read_text().strip() if result else ""
-                    except (OSError, UnicodeError):
-                        rc = ""
-                    if rc.isascii() and rc.isdecimal():
-                        job.update(status="completed" if rc == "0" else "failed", exit_code=rc)
-                        changed = True
-                    elif job.get("status") == "launched" and job.get("pid"):
-                        try:
-                            os.kill(int(job["pid"]), 0)
-                        except ProcessLookupError:
-                            job.update(status="exited_unknown")
-                            changed = True
-                        except (PermissionError, ValueError):
-                            pass
-                    continue
-                if str(job.get("status") or "queued").lower() != "queued":
+                status = str(job.get("status") or "queued").lower()
+                if status in _RETRYABLE_BLOCKS:
+                    job["status"] = "queued"
+                    job.pop("blocked_reason", None)
+                elif status != "queued":
                     continue
                 jid = str(job.get("id") or "").strip()
                 pred_id = str(job.get("pred_id") or "").strip()
                 cmd = str(job.get("cmd") or "").strip()
                 if not (jid and pred_id and cmd):
                     continue
-                min_b = max(float(reserve_guard_usd), float(job.get("min_budget_usd") or 0.0))
-                if rem_usd < min_b:
-                    continue
-                # Hard Anti-Plateau Structural Enforcement:
-                #   1. Basin auto-retirement: block EXPLOIT jobs on retired basins (K>=6 or $20 without live PROMOTE)
-                #   2. O2 Goodhart circuit breaker: block >$2 proxy-motivated EXPLOIT jobs while quarantined
-                #   3. 50/50 Structural-Leap Quota: block a 4th consecutive EXPLOIT if 0 LEAPs ran in last 3 jobs
-                pred_rec = predicts_map.get(pred_id) or {}
-                j_tag = str(pred_rec.get("tag") or jid)
-                j_hyp = str(pred_rec.get("hypothesis") or "")
-                j_basin = infer_basin_id(j_tag, j_hyp, cmd, explicit_basin=job.get("basin_id") or pred_rec.get("basin_id"))
-                j_tier = infer_job_tier(job, tag=j_tag, hypothesis=j_hyp, cmd=cmd)
-                job.setdefault("basin_id", j_basin)
-                job.setdefault("tier", j_tier)
-                if j_tier == "EXPLOIT" and not bool(job.get("bypass_basin_retire")):
-                    if j_basin in retired_basins:
-                        job["status"] = "blocked_basin_retired"
-                        job["blocked_reason"] = (
-                            f"Basin {j_basin!r} auto-retired (>=6 runs or >=$20 without live PROMOTE). "
-                            "Queue a structural LEAP changing arch/lineage/engine/victory."
-                        )
-                        changed = True
-                        continue
-                    est_c = float(job.get("est_cost_usd") or pred_rec.get("est_cost_usd") or 0.0)
-                    if proxy_quarantined and _is_proxy_motivated_job(j_tag, j_hyp, cmd) and est_c > float(o2_breaker["quarantine_cost_cap_usd"]):
-                        job["status"] = "blocked_proxy_quarantined"
-                        job["blocked_reason"] = (
-                            f"O2 Goodhart circuit breaker active ({o2_breaker['consecutive_proxy_flops']} consecutive proxy live flops): "
-                            f"proxy-motivated EXPLOIT capped at <=$2 until live transfer is re-proven."
-                        )
-                        changed = True
-                        continue
-                    tail_tiers = recent_tiers[-3:]
-                    if len(tail_tiers) >= 3 and all(t == "EXPLOIT" for t in tail_tiers):
-                        job["status"] = "blocked_leap_quota"
-                        job["blocked_reason"] = (
-                            "50/50 Structural-Leap Quota active (3 consecutive EXPLOIT jobs with 0 LEAPs): "
-                            "launch a LEAP island job before queuing another local EXPLOIT."
-                        )
-                        changed = True
-                        continue
                 deps = [str(d).strip() for d in (job.get("depends_on") or []) if str(d).strip()]
                 deps_ok = True
                 for dep in deps:
@@ -476,7 +536,6 @@ def dispatch_ready_queue_jobs(
                             if dp.read_text(encoding="utf-8").strip() != "0":
                                 job["status"] = "blocked_dep_nonzero"
                                 job["blocked_dep"] = dep
-                                changed = True
                                 deps_ok = False
                                 break
                         except OSError:
@@ -485,14 +544,59 @@ def dispatch_ready_queue_jobs(
                 if not deps_ok:
                     continue
 
+                pred_rec = predicts_map.get(pred_id, {})
+                try:
+                    estimate = lab_mem.estimated_cost_usd(job, pred_rec)
+                    min_budget = lab_mem.usd_amount(job.get("min_budget_usd", 0))
+                except ValueError as exc:
+                    job.update(status="blocked_cost", blocked_reason=str(exc))
+                    continue
+                j_tag = str(pred_rec.get("tag") or job.get("tag") or jid)
+                j_hyp = str(pred_rec.get("hypothesis") or job.get("hypothesis") or "")
+                inferred = infer_basin_id(f"{jid} {j_tag}", j_hyp, cmd)
+                j_basin = str(pred_rec.get("basin_id") or job.get("basin_id") or inferred).strip() or inferred
+                j_tier = infer_job_tier(job, tag=j_tag, hypothesis=j_hyp, cmd=cmd)
+                confirmation = str(job.get("tier") or "").upper() in ("CONFIRM", "CONFIRMATION")
+                if confirmation or job.get("confirmation") is True or (
+                    job.get("bypass_basin_retire") and job.get("checkpoint_sha256")
+                ):
+                    if not _frozen_confirmation(job, repo_dir):
+                        job.update(status="blocked_confirmation", blocked_reason="Require paired eval and matching checkpoint_sha256")
+                        continue
+                    j_tier = "CONFIRM"
+                # An unverified queue label cannot rename a retired basin.
+                retired = next((bid for bid in (j_basin, inferred) if bid in retired_basins), None)
+                if j_tier != "CONFIRM" and retired:
+                    job.update(status="blocked_basin_retired", blocked_reason=f"Basin {retired!r} retired without live PROMOTE")
+                    continue
+                if (proxy_quarantined and _is_proxy_motivated_job(f"{jid} {j_tag}", j_hyp, cmd)
+                        and estimate > lab_mem.usd_amount(o2_breaker["quarantine_cost_cap_usd"])):
+                    job.update(status="blocked_proxy_quarantined", blocked_reason="O2 quarantine caps proxy retries at $2")
+                    continue
+                if j_tier == "EXPLOIT" and not _quota_allows_exploit(history, estimate):
+                    job.update(status="blocked_leap_quota", blocked_reason="Require one LEAP per pair and at least 50% LEAP spend")
+                    continue
+                if available < min_budget or available - estimate < floor:
+                    continue
+                if budget_halt_lock_path.exists() or (runs_dir / "BUDGET_HALT.lock").exists():
+                    break
+
                 log_rel = str(job.get("log_path") or f"runs/queue_logs/{jid}.log")
                 log_p = Path(log_rel) if Path(log_rel).is_absolute() else (repo_dir / log_rel)
                 log_p.parent.mkdir(parents=True, exist_ok=True)
+                if spawner is None:
+                    result = (log_p.parent / f".queue-{time.time_ns()}.rc").resolve()
+                    job["queue_rc"] = str(result)
+                # Publish the commitment under flock BEFORE spawning. A crash
+                # after fork leaves an unresolved job with a recoverable rc.
+                available -= estimate
+                job.update(status="exited_unknown", reserved_cost_usd=float(estimate), tier=j_tier,
+                           basin_id=j_basin, launched_ts=round(now, 3),
+                           launched_ts_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)))
+                save_queue()
                 if spawner is not None:
                     pid = int(spawner(cmd, repo_dir, log_p))
                 else:
-                    result = (log_p.parent / f".queue-{time.time_ns()}.rc").resolve()
-                    job["queue_rc"] = str(result)
                     with log_p.open("a", encoding="utf-8") as out_fh:
                         proc = subprocess.Popen(
                             ["bash", "-c", 'bash -lc "$1"; rc=$?; echo "$rc" > "$2.tmp"; '
@@ -504,18 +608,14 @@ def dispatch_ready_queue_jobs(
                             start_new_session=True,
                         )
                         pid = int(proc.pid)
-                job["status"] = "launched"
-                job["pid"] = pid
-                job["launched_ts"] = round(now, 3)
-                job["launched_ts_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
-                recent_tiers.append(j_tier)
-                changed = True
-                launched.append({"id": jid, "pred_id": pred_id, "pid": pid, "log_path": str(log_p), "basin_id": j_basin, "tier": j_tier})
+                job.update(status="launched", pid=pid)
+                if j_tier != "CONFIRM":
+                    history.append((j_tier, estimate))
+                launched.append({"id": jid, "pred_id": pred_id, "pid": pid, "log_path": str(log_p),
+                                 "basin_id": j_basin, "tier": j_tier})
 
-            if changed:
-                tmp = queue_path.with_suffix(".jsonl.tmp")
-                tmp.write_text("\n".join(json.dumps(j, sort_keys=True) for j in jobs) + "\n", encoding="utf-8")
-                tmp.replace(queue_path)
+            if jobs != original:
+                save_queue()
         finally:
             try:
                 fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
@@ -634,7 +734,7 @@ def scan_exp_queue_events(
     cutoff_sec = float(max_age_hours) * 3600.0
     for j in jobs:
         status = str(j.get("status") or "queued").lower()
-        if status not in ("failed", "blocked_dep_nonzero", "exited_unknown", "completed"):
+        if status not in ("failed", "blocked_dep_nonzero", "exited_unknown", "completed", *_RETRYABLE_BLOCKS):
             continue
         jid = str(j.get("id") or "").strip()
         if not jid:
@@ -660,6 +760,7 @@ def scan_exp_queue_events(
             "status": status,
             "exit_code": str(ec) if ec is not None else "",
             "blocked_dep": str(bdep or ""),
+            "blocked_reason": str(j.get("blocked_reason") or ""),
             "sig": f"{jid}:{status}:{ec if ec is not None else (bdep or '')}",
         })
     return events
@@ -1531,7 +1632,7 @@ def summarize_plateau_telemetry(
     offline_or_ens_share = round(1.0 - online_opt_share, 3) if window_items else 0.0
 
     db_no_promote = int(pa.get("consecutive_no_promote") or 0)
-    runs_since_last_promotion = max(db_no_promote, preds_since_success)
+    runs_since_last_promotion = max(db_no_promote, preds_since_live_promote)
     active_online_wave = _has_active_online_wave(active_waves)
     online_starvation_alarm = bool(
         len(window_items) >= 6
@@ -1778,6 +1879,9 @@ def build_director_prompt(
         "1. Verify & Log: NEVER accept Council consensus as proof — reproduce suspected bugs via executable test before logging CONFIRMED_BUG in runs/scientific_registry.db. "
         "Pre-register runs >=$0.50 via `python3 scripts/fc_lab_memory.py --predict ...` and resolve via `--resolve-prediction ...`. "
         "Weigh Seat-2 challenges, reserve ~10% exploration budget, log BNW/AI findings in docs/STRATEGY_REGISTRY.jsonl, and avoid adding harness infra unless bottleneck-proven.",
+        "Queue costs must be explicit (expected_cost_usd or est_cost_usd). For a frozen confirmation use tier=CONFIRM, "
+        "checkpoint_sha256 and a direct paired fc_eval_fleet.py or fc_eval.py command with --checkpoint and --champion. "
+        "Confirmations consume budget but are separate from exploration quotas.",
         "2. Eval & Cadence: Screen finished waves on matched Emperor+Immortal Dev Panel (escalate promising arms to n >= 100 paired games) and run non-sealed Dev-Deity checks (seeds != 900001..900036) when `dev_deity_stale=True`, on >=+5pp Emperor/Immortal lift, or pre-promotion. "
         "Run Rung-0 causal triage (`scripts/fc_causal_loss_triage.py`) ONCE per new champion (NOT every turn). Triage flagged `HIGH-SIGNAL NEAR-MISSES` before abandoning.",
         "3. HIGH-VELOCITY PARALLEL THROUGHPUT (ZERO TWEAK SPAM): Idle Spot VMs cost $0 — NEVER launch a retired-basin tweak just to fill slots. "

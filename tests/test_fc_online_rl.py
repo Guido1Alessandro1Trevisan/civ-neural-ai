@@ -23,6 +23,14 @@ import fc_lab_coord  # noqa: E402
 import fc_online_rl as online_rl  # noqa: E402
 
 
+def _healthy_kl_metrics() -> Dict[str, float]:
+    return {
+        "step0_approx_kl": 1e-6,
+        "step0_bptt_approx_kl": 1e-6,
+        "mean_ema_kl": 0.01,
+    }
+
+
 # ============================================================================
 # 1. Strictly Zero-PyTorch Import Check
 # ============================================================================
@@ -110,6 +118,7 @@ def test_multi_iteration_moving_anchor_and_atomic_manifest(tmp_path: Path) -> No
         train_calls.append((it, init_cvfc.name, anchor_cvfc.name, out_cvfc.name))
         out_cvfc.parent.mkdir(parents=True, exist_ok=True)
         out_cvfc.write_bytes(f"CVFC_PI_{it}_ANCHOR_{anchor_cvfc.name}".encode("utf-8"))
+        tel.extra["train_metrics"] = _healthy_kl_metrics()
         return out_cvfc, tel
 
     cfg = online_rl.OnlineRLConfig(
@@ -262,6 +271,7 @@ def test_kill_switch_rollback_keeps_pi_k_minus_1_and_does_not_advance_anchor(
         anchors_seen.append((it, init_cvfc.name, anchor_cvfc.name))
         out_cvfc.parent.mkdir(parents=True, exist_ok=True)
         out_cvfc.write_bytes(f"PI_{it}".encode("utf-8"))
+        tel.extra["train_metrics"] = _healthy_kl_metrics()
         return out_cvfc, tel
 
     cfg = online_rl.OnlineRLConfig(
@@ -615,6 +625,7 @@ def test_budget_floor_halts_cleanly_and_runs_finally_vm_teardown_and_lease_relea
     ) -> Tuple[Path, online_rl.OnlineTelemetry]:
         out_cvfc.parent.mkdir(parents=True, exist_ok=True)
         out_cvfc.write_bytes(f"PI_{it}".encode("utf-8"))
+        tel.extra["train_metrics"] = _healthy_kl_metrics()
         return out_cvfc, tel
 
     fleet = online_rl.SpotFleetManager(
@@ -910,6 +921,7 @@ def test_consecutive_rollback_circuit_breaker_halts_cleanly_and_tears_down(tmp_p
     ) -> Tuple[Path, online_rl.OnlineTelemetry]:
         out_cvfc.parent.mkdir(parents=True, exist_ok=True)
         out_cvfc.write_bytes(f"PI_{it}".encode("utf-8"))
+        tel.extra["train_metrics"] = _healthy_kl_metrics()
         return out_cvfc, tel
 
     cfg = online_rl.OnlineRLConfig(
@@ -1179,6 +1191,13 @@ def test_live_ssh_runner_wiring_collect_train_and_vgs_mocked(
                 "policy_entropy": 0.78,
                 "val_loss": 1.42,
             }
+            iter_dir = tmp_path / "work" / "iter_0001"
+            iter_dir.mkdir(parents=True, exist_ok=True)
+            if backend == "fast_single_process":
+                report = {"leaderboard": [{"train_stats": _healthy_kl_metrics()}]}
+                (iter_dir / "triage_leaderboard.json").write_text(json.dumps(report), encoding="utf-8")
+            else:
+                (iter_dir / "metrics.json").write_text(json.dumps(_healthy_kl_metrics()), encoding="utf-8")
             return subprocess.CompletedProcess(cmd, 0, stdout="train_log\n" + json.dumps(payload) + "\n", stderr="")
         if "fc_value_guided_search.py" in joined:
             return subprocess.CompletedProcess(cmd, 0, stdout='{"turning_points": []}\n', stderr="")
@@ -1477,8 +1496,9 @@ def test_concurrent_collect_scp_staging_and_metrics_parsing_both_backends(
                     _make_shard_file(dst_p, idx=idx)
                 elif src_arg.endswith("metrics.json"):
                     metrics_payload = {
+                        **_healthy_kl_metrics(),
                         "out_cvfc": "/remote/train_iter_0001/pi_0001.cvfc",
-                        "last_epoch": {"entropy": 0.74, "v_loss": 0.61, "ema_kl": 0.021},
+                        "last_epoch": {"entropy": 0.74, "v_loss": 0.61, "ema_kl": 0.01},
                         "offline_val": {"val_max_sub_kl": 0.037, "val_cf_rank_loss": 0.44},
                     }
                     dst_p.write_text(json.dumps(metrics_payload), encoding="utf-8")
@@ -1495,7 +1515,10 @@ def test_concurrent_collect_scp_staging_and_metrics_parsing_both_backends(
                         "leaderboard": [
                             {
                                 "variant": {"name": "v01_anchor_balanced"},
-                                "train_stats": {"last_epoch": {"total_loss": 0.52, "entropy": 0.68}},
+                                "train_stats": {
+                                    **_healthy_kl_metrics(),
+                                    "last_epoch": {"total_loss": 0.52, "entropy": 0.68},
+                                },
                                 "val_metrics": {"sub_drift_max_kl": 0.041, "peaceful_preserve_kl": 0.019},
                             }
                         ],
@@ -1835,6 +1858,7 @@ def test_dual_anchor_stages_frozen_ref_once_and_advances_prev_cvfc_across_iters(
                 if src_arg.endswith("metrics.json"):
                     it_num = 1 if "train_iter_0001" in src_arg else 2
                     payload = {
+                        **_healthy_kl_metrics(),
                         "out_cvfc": f"/home/guido/civ5-work/online_rl/da_stage/train_iter_{it_num:04d}/pi_{it_num:04d}.cvfc",
                         "last_epoch": {"entropy": 0.76, "v_loss": 0.50},
                         "offline_val": {
@@ -2063,6 +2087,7 @@ def test_online_rl_ppo_default_all4_curriculum_and_noop_rollback_guard(tmp_path:
         out_p.write_bytes(init_p.read_bytes())
         parsed = online_rl.parse_real_bnw_rl_metrics(
             {
+                **_healthy_kl_metrics(),
                 "out_cvfc": str(out_p),
                 "last_epoch": {"epoch": 1, "rolled_back_to_epoch": 0, "entropy": 0.60},
                 "offline_val": {"val_max_sub_kl": 0.001, "val_mean_sub_kl": 0.0002},
@@ -2164,6 +2189,7 @@ def test_unblinded_bankrupt_turns_delta_trips_on_s18_iter2_jump(tmp_path: Path) 
     ) -> Tuple[Path, online_rl.OnlineTelemetry]:
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_bytes(f"CKPT_ITER_{it}_".encode("utf-8") + b"Z" * 2048)
+        tel.extra["train_metrics"] = _healthy_kl_metrics()
         return out_p, tel
 
     cfg = online_rl.OnlineRLConfig(
@@ -2694,6 +2720,7 @@ def test_p0_bug1a_iter1_anchor_attribution_and_iter2_effective_t100_floor(tmp_pa
     ) -> Tuple[Path, online_rl.OnlineTelemetry]:
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_bytes(f"ITER_{it}_".encode("utf-8") + b"X" * 2048)
+        tel.extra["train_metrics"] = _healthy_kl_metrics()
         return out_p, tel
 
     cfg = online_rl.OnlineRLConfig(
@@ -2931,6 +2958,7 @@ def test_p0_bug4_shared_gpu_queue_acquires_only_around_train_and_respects_siblin
         assert active["civ5-rl-learner"]["owner"] == "online_rl:arm_a"
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_bytes(f"TRAIN_{it}_".encode("utf-8") + b"Q" * 2048)
+        tel.extra["train_metrics"] = _healthy_kl_metrics()
         return out_p, tel
 
     # Hold a sibling CPU claim throughout arm_a's run -> arm_a final teardown MUST NOT stop civ5-rl-learner!
@@ -2994,6 +3022,7 @@ def test_p0_bug4_shared_gpu_queue_acquires_only_around_train_and_respects_siblin
     ) -> Tuple[Path, online_rl.OnlineTelemetry]:
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_bytes(b"Z" * 2048)
+        tel.extra["train_metrics"] = _healthy_kl_metrics()
         return out_p, tel
 
     lin2 = online_rl.OnlineRLLineage(
@@ -3174,6 +3203,7 @@ def test_wave8_streaming_rollback_policy_iter_hygiene_and_sha_eviction(tmp_path:
     ) -> Tuple[Path, online_rl.OnlineTelemetry]:
         out_p.parent.mkdir(parents=True, exist_ok=True)
         out_p.write_bytes(f"CVFC_ITER_{iteration}_".encode("utf-8") + bytes([iteration]) * 2048)
+        tel.extra["train_metrics"] = _healthy_kl_metrics()
         return out_p, tel
 
     ctrl.collect_batch_fn = _collect

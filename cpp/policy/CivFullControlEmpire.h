@@ -34,6 +34,11 @@
 #include <cstring>
 #include <vector>
 
+// Player includes Empire before Net, where the shared coastal check is defined.
+namespace CivFCNet { namespace engine_detail {
+inline bool RevealedCoastalFoW(const CvCity* pCity, TeamTypes eTeam);
+} }
+
 namespace CivFC {
 
 static const int EMPIRE_K_MAX = 64;
@@ -2269,7 +2274,7 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                     for (const CvCity* pOC = kOther.firstCity(&cLoop); pOC != NULL; pOC = kOther.nextCity(&cLoop)) {
                         if (pOC->plot() == NULL || !pOC->plot()->isVisible(eTeam)) continue;
                         const int d = plotDistance(cx, cy, pOC->getX(), pOC->getY());
-                        if (isCoastal && pOC->isCoastal() && d <= 20) hasKnownSeaDest = true;
+                        if (isCoastal && d <= 20 && CivFCNet::engine_detail::RevealedCoastalFoW(pOC, eTeam)) hasKnownSeaDest = true;
                         if (pOC->plot()->getArea() == cityArea && d <= 10) hasKnownLandDest = true;
                         if (hasKnownSeaDest && hasKnownLandDest) break;
                     }
@@ -5273,11 +5278,12 @@ inline void RunVictoryAndMisc(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                 int iLoop = 0;
                 for (CvCity* pCity = kOther.firstCity(&iLoop); pCity != NULL; pCity = kOther.nextCity(&iLoop)) {
                     if (pCity->plot() == NULL || !pCity->plot()->isRevealed(eTeam)) continue;
-                    // Keep revealed destinations legal. Population is live only in sight.
-                    const float popNorm = pCity->plot()->isVisible(eTeam)
+                    // Keep revealed spy destinations. Only sight confirms a current capital.
+                    const bool visible = pCity->plot()->isVisible(eTeam);
+                    const float popNorm = visible
                         ? empire_detail::Log1pNorm(static_cast<float>(pCity->getPopulation()), 3.5f)
                         : 0.0f;
-                    const bool isCap = pCity->isCapital();
+                    const bool isCap = visible && pCity->isCapital();
 
                     if (pEsp->CanMoveSpyTo(pCity, spyIdx, false)) {
                         // P1-7 Fix: Do NOT penalize unspied foreign capitals -0.50 (GetNumTechsToSteal==0 before surveillance!)

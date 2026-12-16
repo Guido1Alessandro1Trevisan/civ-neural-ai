@@ -1755,7 +1755,9 @@ def _start_and_prepare_vm(
     champion: Optional[Path],
     run_id: str,
     ssh_boot_timeout_sec: float = SSH_BOOT_TIMEOUT_SEC,
+    claims_dir: Path = DEFAULT_CLAIMS_DIR,
 ) -> Optional[Dict[str, Any]]:
+    fc_lab_coord.require_vm_budget(claims_dir)
     binary = validate_binary_path(binary)
     t0 = time.monotonic()
     acct_args = _gcloud_auth_args()
@@ -1790,6 +1792,8 @@ def _start_and_prepare_vm(
     except (subprocess.TimeoutExpired, OSError):
         pass
 
+    # A halt can arrive during describe, even after a successful lease.
+    fc_lab_coord.require_vm_budget(claims_dir)
     if not already_running:
         try:
             r = subprocess.run(
@@ -2056,6 +2060,7 @@ def select_and_claim_vms(
     caller never starts or stops VMs owned by another track.
     Returns `(target_vms, claimed_vms, effective_owner)`.
     """
+    fc_lab_coord.require_vm_budget(claims_dir)
     candidates = order_candidate_vms(
         fleet,
         demote_stockout=demote_stockout,
@@ -2497,6 +2502,7 @@ def _boot_fleet_with_backfill(
     so the caller's `finally:` block unconditionally stops and releases all started VMs.
     Records boot success/failure into `spot_health_path` when provided.
     """
+    fc_lab_coord.require_vm_budget(claims_dir)
     ready_vms: List[Dict[str, Any]] = []
     attempted: Set[str] = attempted_vms if attempted_vms is not None else set()
     started_seen: Set[str] = {n for n, _z in started_vms}
@@ -2524,6 +2530,7 @@ def _boot_fleet_with_backfill(
                     champion=champion,
                     run_id=run_id,
                     ssh_boot_timeout_sec=ssh_boot_timeout_sec,
+                    claims_dir=claims_dir,
                 ): (name, zone)
                 for name, zone in batch
             }
@@ -2531,6 +2538,8 @@ def _boot_fleet_with_backfill(
                 name, zone = futs[fut]
                 try:
                     res = fut.result()
+                except fc_lab_coord.BudgetHalted:
+                    raise
                 except Exception as exc:
                     print(
                         f"[fleet] WARN: {name} ({zone}) prep failed ({exc}); continuing with remaining VMs.",
@@ -2551,6 +2560,7 @@ def _boot_fleet_with_backfill(
     ready_vms.extend(_boot_batch(primary_vms))
 
     while len(ready_vms) < int(desired_vms) and fallback_queue:
+        fc_lab_coord.require_vm_budget(claims_dir)
         needed = int(desired_vms) - len(ready_vms)
         backfill_batch: List[Tuple[str, str]] = []
         while fallback_queue and len(backfill_batch) < needed:
@@ -3477,6 +3487,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     while True:
                         cand_pair: Optional[Tuple[str, str]] = None
                         with preempt_lock:
+                            fc_lab_coord.require_vm_budget(args.claims_dir)
                             while preempt_backfill_queue:
                                 cand_name, cand_zone = preempt_backfill_queue.pop(0)
                                 if cand_name in attempted_vms:
@@ -3517,7 +3528,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                                 champion=champ,
                                 run_id=run_id,
                                 ssh_boot_timeout_sec=args.ssh_boot_timeout_sec,
+                                claims_dir=args.claims_dir,
                             )
+                        except fc_lab_coord.BudgetHalted:
+                            raise
                         except Exception as exc:
                             print(
                                 f"[fleet] WARN: backfill VM {cand_name} ({cand_zone}) prep failed ({exc}).",

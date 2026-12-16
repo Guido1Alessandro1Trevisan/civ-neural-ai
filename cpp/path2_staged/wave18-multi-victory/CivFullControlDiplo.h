@@ -1294,14 +1294,6 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
     diplo_detail::DiploCooldownState& cd = diplo_detail::DiploCooldownState::Instance();
     cd.TouchTurn(iSeat, iTurn);
 
-    float empireFeat[EMPIRE_FEAT_DIM];
-    diplo_detail::FillDiploEmpireFeatures(kPlayer, empireFeat);
-
-    const float fMyMil   = static_cast<float>(std::max(1, kPlayer.GetMilitaryMight()));
-    const float fMyScore = static_cast<float>(std::max(1, kPlayer.GetScore()));
-    const int   iMyWars  = kMyTeam.getAtWarCount(/*bIgnoreMinors*/ true);
-    const int   iMyHap   = kPlayer.GetExcessHappiness();
-
     int actionsExecuted = 0;
 
     // All candidate selection and diplomatic execution run inside NeuralOrderScope.
@@ -1327,6 +1319,10 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
             continue;
         }
 
+        // A previous rival's deal or declaration can change all of these.
+        const float fMyScore = static_cast<float>(std::max(1, kPlayer.GetScore()));
+        const int   iMyWars  = kMyTeam.getAtWarCount(/*bIgnoreMinors*/ true);
+        const int   iMyHap   = kPlayer.GetExcessHappiness();
         const bool  bAtWar        = kMyTeam.isAtWar(eOtherTeam);
         const int   iWarTurns     = bAtWar ? kMyTeam.GetNumTurnsAtWar(eOtherTeam) : 0;
         const int   iMetTurns     = kMyTeam.GetTurnsSinceMeetingTeam(eOtherTeam);
@@ -1346,7 +1342,7 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
         ctx.seat     = iSeat;
         ctx.sub      = SUB_DIPLOMACY_PROACTIVE;
         ctx.actor_id = iOther;
-        std::memcpy(ctx.empire_feat, empireFeat, sizeof(empireFeat));
+        diplo_detail::FillDiploEmpireFeatures(kPlayer, ctx.empire_feat);
 
         std::vector<Candidate> cands;
         cands.reserve(7);
@@ -1770,6 +1766,7 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
         if (chosen.id == DIPLO_WAIT) {
             continue;
         }
+        const int prevActionsExecuted = actionsExecuted;
 
         auto traceCommitFail = [&](int reqVerb, const char* actionName) {
             if (!IsOverrideTraceEnabled()) return;
@@ -1978,6 +1975,9 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
                 cd.last_trade_prop_turn[iSeat][iOther] = iTurn;
                 ++actionsExecuted;
             }
+        }
+        if (actionsExecuted > prevActionsExecuted) {
+            NotifyWorldCombatResolved(eMyPlayer);
         }
     }
 
@@ -2282,10 +2282,6 @@ inline int RunCityStateDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
     const int iMediumGift = GD_INT_GET(MINOR_GOLD_GIFT_MEDIUM);
     const int iLargeGift  = GD_INT_GET(MINOR_GOLD_GIFT_LARGE);
 
-    float empireFeat[EMPIRE_FEAT_DIM];
-    diplo_detail::FillDiploEmpireFeatures(kPlayer, empireFeat);
-    const int iMyHap = kPlayer.GetExcessHappiness();
-    const int iMyNetGPT = pTreasury->CalculateBaseNetGold();
     const CvTeam& kMyTeam = GET_TEAM(eMyTeam);
 
     // Public World Congress / Diplomatic Victory threat context (100% human-visible, met civs only)
@@ -2350,13 +2346,16 @@ inline int RunCityStateDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
 
                 DecisionContext ctx;
                 ctx.turn = iTurn; ctx.seat = iSeat; ctx.sub = SUB_DIPLOMACY_PROACTIVE; ctx.actor_id = iMinor;
-                std::memcpy(ctx.empire_feat, empireFeat, sizeof(empireFeat));
+                diplo_detail::FillDiploEmpireFeatures(kPlayer, ctx.empire_feat);
                 const int chosenIdx = brain.SelectCandidate(ctx, peaceCands);
                 if (chosenIdx == 1) {
                     kMyTeamMut.makePeace(eMinorTeam, true, false, eMyPlayer);
                     const bool bOk = !kMyTeamMut.isAtWar(eMinorTeam);
                     audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::CS::MakePeace", bOk, iTurn);
-                    if (bOk) ++actionsExecuted;
+                    if (bOk) {
+                        ++actionsExecuted;
+                        NotifyWorldCombatResolved(eMyPlayer);
+                    }
                 }
             }
             continue;
@@ -2368,6 +2367,8 @@ inline int RunCityStateDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
         const bool bV18CsUncap = diplo_detail::IsV18CsGiftUncapEnabled();
         const int iMaxCsPasses = (bV18CsUncap && bDiploVicOn && bIsUN) ? 6 : 3;
         for (int csPass = 0; csPass < iMaxCsPasses; ++csPass) {
+        const int iMyHap = kPlayer.GetExcessHappiness();
+        const int iMyNetGPT = pTreasury->CalculateBaseNetGold();
         const int iGold = pTreasury->GetGold();
         const int iInfluence    = pMinorAI->GetEffectiveFriendshipWithMajor(eMyPlayer);
         const int iFriendThresh = pMinorAI->GetFriendsThreshold(eMyPlayer);
@@ -2549,7 +2550,7 @@ inline int RunCityStateDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
         ctx.seat     = iSeat;
         ctx.sub      = SUB_DIPLOMACY_PROACTIVE;
         ctx.actor_id = iMinor;
-        std::memcpy(ctx.empire_feat, empireFeat, sizeof(empireFeat));
+        diplo_detail::FillDiploEmpireFeatures(kPlayer, ctx.empire_feat);
 
         int chosenIdx = -1;
         const int diploModeCS = CivFC::path2::GetDiploMode();

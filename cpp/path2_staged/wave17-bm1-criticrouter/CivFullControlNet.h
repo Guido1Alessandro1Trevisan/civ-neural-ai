@@ -5769,6 +5769,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         for (const CvCity* pC = kOther.firstCity(&cLoop); pC != NULL; pC = kOther.nextCity(&cLoop)) {
             const CvPlot* pPlot = pC->plot();
             if (pPlot == NULL || !pPlot->isVisible(eTeam)) continue;
+            if (!CivFC::CityProbeHasCity(pPlot, eTeam)) continue;
             int minDist = 99;
             for (size_t oi = 0; oi < ownCities.size(); ++oi) {
                 const int d = engine_detail::SafePlotDist(pPlot, ownCities[oi]->plot());
@@ -5779,7 +5780,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
             ec.dist_own   = minDist;
             ec.at_war     = atWar;
             ec.is_major   = isMajor;
-            ec.is_capital = pC->isCapital();
+            ec.is_capital = CivFC::CityProbeCapital(pC, eTeam);
             enemyCities.push_back(ec);
         }
     }
@@ -6038,7 +6039,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                     CvPlot* pPlot = kMap.plotByIndexUnchecked(idx);
                     if (pPlot == NULL || !pPlot->isRevealed(eTeam)) continue; // STRICT FoW!
                     if (pPlot->isWater() || pPlot->isMountain() || pPlot->IsNaturalWonder() ||
-                        pPlot->isImpassable(eTeam) || (pPlot->isVisible(eTeam) && pPlot->isCity()) ||
+                        pPlot->isImpassable(eTeam) || (pPlot->isVisible(eTeam) && CivFC::CityProbeHasCity(pPlot, eTeam)) ||
                         (pPlot->getRevealedOwner(eTeam) != NO_PLAYER && pPlot->getRevealedOwner(eTeam) != ePlayer)) continue;
                     const int dCap = plotDistance(capX, capY, pPlot->getX(), pPlot->getY());
                     if (dCap < 4 || dCap > 26) continue;
@@ -6056,7 +6057,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
                                 allRing3Visible = false;
                                 continue;
                             }
-                            if (pNbr->isCity()) {
+                            if (CivFC::CityProbeHasCity(pNbr, eTeam)) {
                                 const int minDist = (pNbr->getArea() == plotArea) ? 3 : 2;
                                 if (nd <= minDist) {
                                     tooCloseRev = true;
@@ -6288,7 +6289,7 @@ inline void ExtractWorldTokens64(CvPlayer& kPlayer,
         f[1]  = isVisNow ? detail::Log1pNorm(static_cast<float>(pC->getPopulation()), 3.5f) : 0.0f;
         f[2]  = hpRatio;
         f[3]  = isVisNow ? detail::Log1pNorm(static_cast<float>(std::max(0, pC->getStrengthValue() / 100)), 5.0f) : 0.0f;
-        f[4]  = pC->isCapital() ? 1.0f : 0.0f;
+        f[4]  = ec.is_capital ? 1.0f : 0.0f;
         f[5]  = ec.at_war ? 1.0f : 0.0f;
         f[6]  = detail::ClampF(static_cast<float>(ec.dist_own) / 30.0f, 0.0f, 2.0f);
         f[7]  = engine_detail::RevealedCoastalFoW(pC, eTeam) ? 1.0f : 0.0f; // Bug #192

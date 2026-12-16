@@ -34,6 +34,11 @@
 #include <cstring>
 #include <vector>
 
+// Player includes Empire before Net, where the shared coastal check is defined.
+namespace CivFCNet { namespace engine_detail {
+inline bool RevealedCoastalFoW(const CvCity* pCity, TeamTypes eTeam);
+} }
+
 namespace CivFC {
 
 static const int EMPIRE_K_MAX = 64;
@@ -4134,7 +4139,11 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                     allowSpaceshipInterrupt =
                         (threat.visible_enemy_combat >= 1 && threat.closest_enemy_dist <= 1) || cityHpLow;
                 }
-                if (!curIsMil && !curIsDef && (!curIsSpaceship || allowSpaceshipInterrupt)) {
+                // A besieged capital may need a faster defender, even mid-build.
+                // Border massing alone never interrupts a defensive queue.
+                const bool capitalUnderAttack = pCity->isCapital() && underThreat;
+                if ((capitalUnderAttack || (!curIsMil && !curIsDef)) &&
+                    (!curIsSpaceship || allowSpaceshipInterrupt)) {
                     bEmergencyInterrupt = true;
                 }
             }
@@ -4222,7 +4231,7 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                     for (int sx = -3; sx <= 3 && !tooClose; ++sx) {
                         for (int sy = -3; sy <= 3 && !tooClose; ++sy) {
                             CvPlot* pNbr = plotXYWithRangeCheck(pSite->getX(), pSite->getY(), sx, sy, 3);
-                            if (pNbr != NULL && pNbr->isVisible(eTeam) && pNbr->isCity()) {
+                            if (pNbr != NULL && pNbr->isVisible(eTeam) && CityProbeHasCity(pNbr, eTeam)) {
                                 tooClose = true;
                             }
                         }
@@ -4286,8 +4295,9 @@ inline void RunCityProduction(CvPlayer& kPlayer,
                     int cLoop = 0;
                     for (const CvCity* pOC = kOther.firstCity(&cLoop); pOC != NULL; pOC = kOther.nextCity(&cLoop)) {
                         if (pOC->plot() == NULL || !pOC->plot()->isVisible(eTeam)) continue;
+                        if (!CityProbeHasCity(pOC->plot(), eTeam)) continue;
                         const int d = plotDistance(cx, cy, pOC->getX(), pOC->getY());
-                        if (isCoastal && pOC->isCoastal() && d <= 20) hasKnownSeaDest = true;
+                        if (isCoastal && d <= 20 && CivFCNet::engine_detail::RevealedCoastalFoW(pOC, eTeam)) hasKnownSeaDest = true;
                         if (pOC->plot()->getArea() == cityArea && d <= 10) hasKnownLandDest = true;
                         if (hasKnownSeaDest && hasKnownLandDest) break;
                     }
@@ -4344,7 +4354,7 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             const CvUnitEntry* pkU = GC.getUnitInfo(eUnit);
             if (pkU == NULL) continue;
             if (kCivInfo.getCivilizationUnits(pkU->GetUnitClassType()) != u) continue;
-            const bool isCurrentTrain = (v26SpaceConv && (bEmergencyInterrupt || bV26ReevalInterrupt) &&
+            const bool isCurrentTrain = ((bEmergencyInterrupt || bV26ReevalInterrupt) &&
                                          eCurProdU != NO_UNIT && eUnit == eCurProdU);
             if (!isCurrentTrain && !pCity->canTrain(eUnit)) continue;
 
@@ -4554,7 +4564,7 @@ inline void RunCityProduction(CvPlayer& kPlayer,
             const CvBuildingEntry* pkB = GC.getBuildingInfo(eBldg);
             if (pkB == NULL) continue;
             if (kCivInfo.getCivilizationBuildings(pkB->GetBuildingClassType()) != b) continue;
-            const bool isCurrentConstruct = (v26SpaceConv && (bEmergencyInterrupt || bV26ReevalInterrupt) &&
+            const bool isCurrentConstruct = ((bEmergencyInterrupt || bV26ReevalInterrupt) &&
                                              eCurProdB != NO_BUILDING && eBldg == eCurProdB);
             if (!isCurrentConstruct && !pCity->canConstruct(eBldg)) continue;
 
@@ -4938,7 +4948,7 @@ inline void RunCityProduction(CvPlayer& kPlayer,
         // so the neural net can always freely choose to continue the existing build with zero lost turns.
         bool hasSavedCurCand = false;
         Candidate savedCurCand;
-        if (bV26ReevalInterrupt && static_cast<int>(cands.size()) > EMPIRE_K_MAX) {
+        if ((bEmergencyInterrupt || bV26ReevalInterrupt) && static_cast<int>(cands.size()) > EMPIRE_K_MAX) {
             for (size_t ci = 0; ci < cands.size(); ++ci) {
                 const OrderTypes ord = static_cast<OrderTypes>(cands[ci].sub_id);
                 const bool isCur =
@@ -7324,11 +7334,12 @@ inline void RunVictoryAndMisc(CvPlayer& kPlayer, BrainT& brain, AuditT& audit) {
                 int iLoop = 0;
                 for (CvCity* pCity = kOther.firstCity(&iLoop); pCity != NULL; pCity = kOther.nextCity(&iLoop)) {
                     if (pCity->plot() == NULL || !pCity->plot()->isRevealed(eTeam)) continue;
-                    // Keep revealed destinations legal. Population is live only in sight.
-                    const float popNorm = pCity->plot()->isVisible(eTeam)
+                    // Keep revealed spy destinations. Only sight confirms a current capital.
+                    const bool visible = pCity->plot()->isVisible(eTeam);
+                    const float popNorm = visible
                         ? empire_detail::Log1pNorm(static_cast<float>(pCity->getPopulation()), 3.5f)
                         : 0.0f;
-                    const bool isCap = pCity->isCapital();
+                    const bool isCap = visible && CityProbeCapital(pCity, eTeam);
 
                     if (pEsp->CanMoveSpyTo(pCity, spyIdx, false)) {
                         // P1-7 Fix: Do NOT penalize unspied foreign capitals -0.50 (GetNumTechsToSteal==0 before surveillance!)

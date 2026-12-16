@@ -1409,7 +1409,7 @@ inline float EvaluateCitySiteFoW(const CvPlot* pSite,
             if (dist == 0) continue;
 
             // Skip tiles owned by another player
-            if (pLoop->isOwned() && pLoop->getOwner() != ePlayer) {
+            if (pLoop->getRevealedOwner(eTeam) != NO_PLAYER && pLoop->getRevealedOwner(eTeam) != ePlayer) {
                 score -= (dist <= 1) ? 0.8f : 0.25f;
                 continue;
             }
@@ -1419,9 +1419,11 @@ inline float EvaluateCitySiteFoW(const CvPlot* pSite,
                 ++natWonderCount;
             }
             const int weight = (dist == 1) ? 3 : ((dist == 2) ? 2 : 1);
-            foodSum += pLoop->getYield(YIELD_FOOD) * weight;
-            prodSum += pLoop->getYield(YIELD_PRODUCTION) * weight;
-            goldSum += pLoop->getYield(YIELD_GOLD) * weight;
+            if (pLoop->isVisible(eTeam)) {
+                foodSum += pLoop->getYield(YIELD_FOOD) * weight;
+                prodSum += pLoop->getYield(YIELD_PRODUCTION) * weight;
+                goldSum += pLoop->getYield(YIELD_GOLD) * weight;
+            }
 
             const ResourceTypes eRes = pLoop->getResourceType(eTeam);
             if (eRes != NO_RESOURCE) {
@@ -3044,14 +3046,11 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                     if (pLoop == NULL || pLoop == pCurPlot) continue;
                     if (!pLoop->isRevealed(eTeam)) continue;
                     if (pLoop->isWater() || pLoop->isMountain() || pLoop->IsNaturalWonder() ||
-                        pLoop->isImpassable(eTeam) || pLoop->isCity() ||
-                        (pLoop->isOwned() && pLoop->getOwner() != ePlayer)) continue;
-                    // Agent C #5 Fix: Strict revealed-only 3-tile city-distance check (ZERO fog radar!).
-                    // If ALL ring-3 tiles around pLoop are ALREADY revealed, kPlayer.canFoundCity() leaks zero fog
-                    // and enforces exact Civ 5 legality (min distance, landmass, feature, terrain).
-                    // Otherwise use revealed-only radius-3 city check.
+                        pLoop->isImpassable(eTeam) || (pLoop->isVisible(eTeam) && pLoop->isCity()) ||
+                        (pLoop->getRevealedOwner(eTeam) != NO_PLAYER && pLoop->getRevealedOwner(eTeam) != ePlayer)) continue;
+                    // Only query engine legality when the whole exclusion ring is visible.
                     bool tooCloseRevealed = false;
-                    bool allRing3Revealed = true;
+                    bool allRing3Visible = true;
                     const int loopArea = pLoop->getArea();
                     for (int sx = -3; sx <= 3 && !tooCloseRevealed; ++sx) {
                         for (int sy = -3; sy <= 3 && !tooCloseRevealed; ++sy) {
@@ -3059,8 +3058,8 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                             if (pNbr == NULL) continue;
                             const int nd = plotDistance(pLoop->getX(), pLoop->getY(), pNbr->getX(), pNbr->getY());
                             if (nd > 3) continue;
-                            if (!pNbr->isRevealed(eTeam)) {
-                                allRing3Revealed = false;
+                            if (!pNbr->isVisible(eTeam)) {
+                                allRing3Visible = false;
                                 continue;
                             }
                             if (pNbr->isCity()) {
@@ -3072,7 +3071,7 @@ inline void RunSettlersAndWorkers(CvPlayer& kPlayer,
                         }
                     }
                     if (tooCloseRevealed) continue;
-                    if (allRing3Revealed && !pUnit->canFoundCity(pLoop)) continue;
+                    if (allRing3Visible && !pUnit->canFoundCity(pLoop)) continue;
                     // Human memory: skip plots where a settler already stood recently and saw Found City disabled!
                     {
                         UnitsDetail::SettlerFailCache& fc = UnitsDetail::GetSettlerFailCache();

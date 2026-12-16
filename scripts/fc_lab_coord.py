@@ -130,8 +130,24 @@ def list_active_claims(claims_dir: Path, now_ts: Optional[float] = None, purge_e
 def purge_stale_claims(claims_dir: Path, now_ts: Optional[float] = None) -> List[str]:
     return _scan_claims(claims_dir, time.time() if now_ts is None else float(now_ts), purge=True)[1]
 
+class BudgetHalted(RuntimeError):
+    """VM admission is closed independently of resource leasing."""
+
+
+def budget_halted(claims_dir: Path, budget_halt_path: Optional[Path] = None) -> bool:
+    paths = (BUDGET_HALT_LOCK_PATH, REPO_ROOT / "runs" / "BUDGET_HALT.lock",
+             claims_dir.parent / "BUDGET_HALT.lock", budget_halt_path)
+    return any(path is not None and path.exists() for path in paths)
+
+
+def require_vm_budget(claims_dir: Path) -> None:
+    if budget_halted(claims_dir):
+        raise BudgetHalted("BUDGET_HALT.lock present, refusing VM start")
+
+
 def claim_resource(claims_dir: Path, resource: str, owner: str, ttl_sec: float = 1800.0, pid: Optional[int] = None, note: str = "", now_ts: Optional[float] = None, ignore_budget_halt: bool = False, budget_halt_path: Optional[Path] = None) -> Optional[bool]:
-    if not ignore_budget_halt and (budget_halt_path.exists() if budget_halt_path is not None else (BUDGET_HALT_LOCK_PATH.exists() or (claims_dir.parent / "BUDGET_HALT.lock").exists())):
+    # The administrative lease override never authorizes a VM start.
+    if not ignore_budget_halt and budget_halted(claims_dir, budget_halt_path):
         return None
     now_ts, safe = (time.time() if now_ts is None else float(now_ts)), _safe_resource_name(resource)
     claim_path = claims_dir / f"{safe}.json"

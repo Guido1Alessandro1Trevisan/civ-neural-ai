@@ -440,6 +440,8 @@ inline void ReseedFullControlAfterLoad(uint64_t newSeed) {
 }
 
 inline void MaybeRunHiddenStateFoWMutationTest(CvPlayer& kPlayer, int iTurn) {
+    HiddenCityProbe& probe = GetHiddenCityProbe();
+    probe.turn = -1;
     const int targetTurn = empire_detail::GetFoWMutateHiddenTurn();
     if (targetTurn < 0 || targetTurn != iTurn) return;
     const PlayerTypes ePlayer = kPlayer.GetID();
@@ -491,19 +493,34 @@ inline void MaybeRunHiddenStateFoWMutationTest(CvPlayer& kPlayer, int iTurn) {
     if (cityProbe && (std::strcmp(cityProbe, "hidden") == 0 ||
                       std::strcmp(cityProbe, "visible") == 0)) {
         const bool visible = std::strcmp(cityProbe, "visible") == 0;
+        if (!visible) {
+            probe.turn = iTurn;
+            probe.team = eTeam;
+        }
         int changed = 0, atWar = 0;
+        int existenceFlips = 0, capitalFlips = 0;
         for (int pid = 0; pid < MAX_MAJOR_CIVS; ++pid) {
             CvPlayer& other = GET_PLAYER(static_cast<PlayerTypes>(pid));
             if (other.getTeam() == eTeam || !other.isAlive()) continue;
             int iter = 0;
             for (CvCity* c = other.firstCity(&iter); c; c = other.nextCity(&iter)) {
                 if (!c->plot() || c->plot()->isVisible(eTeam) != visible) continue;
+                if (!visible) {
+                    // Exercise both inputs even when this turn has no spy or settler.
+                    existenceFlips += CityProbeHasCity(c->plot(), eTeam) != c->plot()->isCity();
+                    capitalFlips += CityProbeCapital(c, eTeam) != c->isCapital();
+                }
                 const int before = c->getDamage();
                 c->setDamage(before ? 0 : c->GetMaxHitPoints()/2, true);
                 if (c->getDamage() == before) continue;
                 ++changed;
                 if (GET_TEAM(eTeam).isAtWar(other.getTeam())) ++atWar;
             }
+        }
+        if (!visible) {
+            std::fprintf(stderr, "[fc_hidden_city_inputs] existence=%d capital=%d\n",
+                         existenceFlips, capitalFlips);
+            if (existenceFlips == 0 || capitalFlips == 0) std::abort();
         }
         std::fprintf(stderr, "[fc_city_probe] %s %d %d\n", cityProbe, changed, atWar);
     }

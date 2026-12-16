@@ -408,6 +408,8 @@ def test_online_rl_remote_cleanup_critic_sidecar_chaining_and_baseline_bankrupt_
                         "out_cvfc": out_c,
                         "out_critic_sidecar": f"{out_c}.critic.pt",
                         "step0_approx_kl": 1e-6,
+                        "step0_bptt_approx_kl": 1e-6,
+                        "mean_ema_kl": 0.018,
                         "step0_clip_fraction": 0.0,
                         "last_epoch": {"entropy": 0.72, "v_loss": 0.55, "ema_kl": 0.018},
                         "offline_val": {
@@ -1083,6 +1085,9 @@ def test_critic_sidecar_scp_failure_preserves_remote_iter_dir(tmp_path: Path) ->
                         json.dumps({
                             "out_cvfc": out_c,
                             "out_critic_sidecar": f"{out_c}.critic.pt",
+                            "step0_approx_kl": 1e-6,
+                            "step0_bptt_approx_kl": 1e-6,
+                            "mean_ema_kl": 0.01,
                             "last_epoch": {"entropy": 0.7, "v_loss": 0.5},
                             "offline_val": {"val_max_sub_kl": 0.02},
                         }),

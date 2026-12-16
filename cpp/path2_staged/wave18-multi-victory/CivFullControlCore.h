@@ -48,6 +48,31 @@ typedef int PlayerTypes;
 namespace CivFC {
 
 #if defined(CVGAMECOREDLLPCH_H) || defined(CIV5_CORE_AVAILABLE)
+// Local certificate only. Perturb policy reads, never the DLL's plot/city
+// links or palace bookkeeping. A mid-turn reveal immediately ends masking.
+struct HiddenCityProbe {
+    int turn;
+    TeamTypes team;
+
+    bool flips(const CvPlot* plot, TeamTypes observer) const {
+        return turn >= 0 && observer == team && GC.getGame().getGameTurn() == turn &&
+               plot != NULL && !plot->isVisible(observer);
+    }
+};
+
+inline HiddenCityProbe& GetHiddenCityProbe() {
+    static HiddenCityProbe probe = { -1, NO_TEAM };
+    return probe;
+}
+
+inline bool CityProbeHasCity(const CvPlot* plot, TeamTypes observer) {
+    return plot->isCity() != GetHiddenCityProbe().flips(plot, observer);
+}
+
+inline bool CityProbeCapital(const CvCity* city, TeamTypes observer) {
+    return city->isCapital() != GetHiddenCityProbe().flips(city->plot(), observer);
+}
+
 // The engine caches water flags from the whole map. A frontier hex can be
 // revealed while the only tile supplying its coast or fresh water is hidden.
 inline bool ChartedLake(const CvPlot* water, TeamTypes team) {

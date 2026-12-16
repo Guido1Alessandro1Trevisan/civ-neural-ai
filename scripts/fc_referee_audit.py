@@ -111,7 +111,7 @@ def _extract_top_num(data: Mapping[str, Any], *keys: str) -> Optional[float]:
                 fv = float(v)
                 if math.isfinite(fv):
                     return fv
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 continue
     return None
 
@@ -349,25 +349,33 @@ def detect_architectural_ceilings(metrics_data: Mapping[str, Any], *, npz_stats:
 
 
 def ppo_step0_check(metrics: Mapping[str, Any]) -> Dict[str, Optional[float]]:
+    # Never replace a corrupt measurement with a different epoch or validation KL.
+    epoch = metrics.get("last_epoch")
+    ema_source = metrics
+    if not ("mean_ema_kl" in metrics or "ema_kl" in metrics) and isinstance(epoch, Mapping):
+        ema_source = epoch
     return {
         "step0_approx_kl": _extract_top_num(metrics, "step0_approx_kl"),
+        "step0_bptt_approx_kl": _extract_top_num(metrics, "step0_bptt_approx_kl"),
         "step0_clip_fraction": _extract_top_num(metrics, "step0_clip_fraction", "step0_clip_frac"),
-        "mean_ema_kl": _extract_num(metrics, "mean_ema_kl", "ema_kl"),
+        "mean_ema_kl": _extract_top_num(ema_source, "mean_ema_kl" if "mean_ema_kl" in ema_source else "ema_kl"),
     }
 
 
 def ppo_step0_mismatch(check: Mapping[str, Any]) -> bool:
-    ema = check.get("mean_ema_kl")
-    kl = check.get("step0_approx_kl")
-    clip = check.get("step0_clip_fraction")
-    return ema is not None and ema < .02 and (
-        (kl is not None and kl > .02) or (clip is not None and clip > .20)
-    )
+    """All three KL measurements are required independently for a live update."""
+    for key in ("step0_approx_kl", "step0_bptt_approx_kl", "mean_ema_kl"):
+        kl = _extract_top_num(check, key)
+        if kl is None or not 0.0 <= kl < .02:
+            return True
+    clip = _extract_top_num(check, "step0_clip_fraction")
+    return clip is not None and not 0.0 <= clip <= .20
 
 
 def audit_training_and_batch_invariants(
     repo_dir: Path, *, metrics_path: Optional[Path] = None, npz_path: Optional[Path] = None,
     tactical_stats: Optional[Mapping[str, Any]] = None, eval_cp_leak_rows: int = 0, max_npz_sample_rows: int = 50000,
+    require_ppo_step0: bool = True,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
     findings: List[Dict[str, Any]] = []
     if metrics_path is not None and npz_path is None:
@@ -396,13 +404,14 @@ def audit_training_and_batch_invariants(
         findings.append(_finding("MISSING_TRAINING_BATCH", "WARN", "INTEGRITY",
                                  f"No matching batch for {eff_metrics}. NPZ checks were unchecked."))
 
-    if metrics_data:
+    if eff_metrics is not None and require_ppo_step0:
         check = ppo_step0_check(metrics_data)
         telemetry["ppo_check"] = check
         if ppo_step0_mismatch(check):
             findings.append(_finding(
                 "PPO_STEP0_MISMATCH", "P0", "PARADIGM",
                 f"PPO_STEP0_MISMATCH: step0_kl={check['step0_approx_kl']}, "
+                f"step0_bptt_kl={check['step0_bptt_approx_kl']}, "
                 f"step0_clip={check['step0_clip_fraction']}, ema_kl={check['mean_ema_kl']}",
                 hard_violation=True, evidence=check,
             ))
@@ -482,6 +491,7 @@ def run_referee_audit(
     eval_jsonl_path: Optional[Path] = None, expected_engine_sha: str = "", diff_text: Optional[str] = None,
     metrics_path: Optional[Path] = None, npz_path: Optional[Path] = None,
     tactical_stats: Optional[Mapping[str, Any]] = None, now_ts: Optional[float] = None,
+    require_ppo_step0: bool = True,
 ) -> Dict[str, Any]:
     now_ts = time.time() if now_ts is None else float(now_ts)
     ts_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_ts))
@@ -489,7 +499,7 @@ def run_referee_audit(
 
     f_rules, d_rules = audit_cpp_policy_rules_parity(repo_dir, diff_text=diff_text, policy_dir=policy_dir)
     f_eval, d_eval = audit_sealed_seeds_and_eval(repo_dir, ledger_path=ledger_path, candidates_path=candidates_path, experiments_path=experiments_path, eval_jsonl_path=eval_jsonl_path, expected_engine_sha=expected_engine_sha)
-    f_inv, ceiling_breaches, d_inv = audit_training_and_batch_invariants(repo_dir, metrics_path=metrics_path, npz_path=npz_path, tactical_stats=tactical_stats, eval_cp_leak_rows=int(d_eval.get("eval_cp_leak_rows", 0) or 0))
+    f_inv, ceiling_breaches, d_inv = audit_training_and_batch_invariants(repo_dir, metrics_path=metrics_path, npz_path=npz_path, tactical_stats=tactical_stats, eval_cp_leak_rows=int(d_eval.get("eval_cp_leak_rows", 0) or 0), require_ppo_step0=require_ppo_step0)
 
     all_findings = f_rules + f_eval + f_inv
     hard_violations = [f for f in all_findings if f.get("hard_violation")]
@@ -520,7 +530,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--policy-dir", type=Path, help="Inspect complete staged policy headers, following symlinks")
     a = ap.parse_args(argv)
     diff_txt = a.diff_file.read_text(encoding="utf-8", errors="replace") if (a.diff_file and a.diff_file.is_file()) else None
-    res = run_referee_audit(a.repo_dir, policy_dir=a.policy_dir, out_md_path=a.out_md, ledger_path=a.ledger, candidates_path=a.candidates, experiments_path=a.experiments, eval_jsonl_path=a.eval_jsonl, expected_engine_sha=a.expected_engine_sha, diff_text=diff_txt, metrics_path=a.metrics, npz_path=a.npz)
+    res = run_referee_audit(a.repo_dir, policy_dir=a.policy_dir, out_md_path=a.out_md, ledger_path=a.ledger, candidates_path=a.candidates, experiments_path=a.experiments, eval_jsonl_path=a.eval_jsonl, expected_engine_sha=a.expected_engine_sha, diff_text=diff_txt, metrics_path=a.metrics, npz_path=a.npz, require_ppo_step0=not a.check_ceilings)
     if a.as_json:
         print(json.dumps(res, indent=2))
     elif a.check_ceilings:
