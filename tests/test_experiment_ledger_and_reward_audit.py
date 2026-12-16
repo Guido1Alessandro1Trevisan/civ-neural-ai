@@ -802,3 +802,25 @@ def test_isolated_anomaly_prevents_scale_up(anomaly, track):
     result = fc_eval.compute_reward_quality_and_routing(rows, ledger_history=history)
     assert result["triggered_audits"] == [anomaly]
     assert result["recommended_track"] == track
+
+
+@pytest.mark.parametrize("known", [None, 0, 2])
+def test_incomplete_apollo_telemetry_is_not_zero(known: int | None) -> None:
+    rows = [_make_row(seed=i, apollo_done_turn=205) for i in range(2)]
+    rows[0].update(ss_parts_offered=None, ss_parts_picked=None, ss_parts_added=None)
+    rows[1].update(ss_parts_picked=6, ss_parts_added=known)
+    result = fc_eval.compute_reward_quality_and_routing(rows)
+    assert result["recommended_track"] == "methodology_research_audit"
+    assert "incomplete_space_telemetry" in result["triggered_audits"]
+    assert "funnel_cliff" not in result["triggered_audits"]
+    assert result["ss_parts_added"] is None
+    assert result["ss_add_per_apollo"] is None
+    assert result["apollo_missing_parts"] == 1 + (known is None)
+
+
+def test_non_apollo_missing_counts_do_not_hide_measured_zero() -> None:
+    rows = [_make_row(seed=1, apollo_done_turn=205), _make_row(seed=2)]
+    rows[1]["ss_parts_added"] = None
+    result = fc_eval.compute_reward_quality_and_routing(rows)
+    assert result["recommended_track"] == "endgame_conversion"
+    assert result["ss_add_per_apollo"] == 0

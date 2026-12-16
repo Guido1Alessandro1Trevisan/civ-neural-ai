@@ -3096,6 +3096,7 @@ def merge_and_summarize(
             "cap_lost_by_map": routing_audit["cap_lost_by_map"],
             "apollo_count": routing_audit["apollo_count"],
             "ss_parts_added": routing_audit["ss_parts_added"],
+            "apollo_missing_parts": routing_audit["apollo_missing_parts"],
             "ss_add_per_apollo": routing_audit["ss_add_per_apollo"],
             "shaping_cap_saturation_frac": routing_audit["shaping_cap_saturation_frac"],
             "shaping_vs_outcome_auc": routing_audit["shaping_vs_outcome_auc"],

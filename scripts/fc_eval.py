@@ -3933,6 +3933,7 @@ def compute_reward_quality_and_routing(
 
     cap_lost_count = 0
     apollo_count = 0
+    apollo_missing_parts = 0
     ss_parts_offered = 0
     ss_parts_picked = 0
     ss_parts_added = 0
@@ -3972,6 +3973,9 @@ def compute_reward_quality_and_routing(
 
         if r.get("apollo_done_turn") is not None or bool(r.get("apollo_done", False)) or _row_is_space_win(r):
             apollo_count += 1
+            # An event-only trace can confirm Apollo without observing any
+            # part counts. Keep the full denominator and withhold the rate.
+            apollo_missing_parts += int(r.get("ss_parts_added") is None)
         ss_parts_offered += int(r.get("ss_parts_offered", 0) or 0)
         ss_parts_picked += int(r.get("ss_parts_picked", 0) or 0)
         ss_parts_added += int(r.get("ss_parts_added", 0) or 0)
@@ -4015,7 +4019,9 @@ def compute_reward_quality_and_routing(
         if cnt > 0
     }
     pangaea_cap_lost_frac = cap_lost_by_map.get("pangaea")
-    ss_add_per_apollo = round(float(ss_parts_added) / float(max(1, apollo_count)), 4) if apollo_count > 0 else None
+    ss_add_per_apollo = (
+        round(ss_parts_added / apollo_count, 4) if apollo_count and not apollo_missing_parts else None
+    )
     shaping_cap_saturation_frac = round(float(saturated_count) / float(n), 4) if n > 0 else 0.0
     shaping_vs_outcome_auc = _mann_whitney_auc(proxy_scores, win_labels)
     shaping_vs_survival_auc = _mann_whitney_auc(proxy_scores, surv_labels)
@@ -4052,7 +4058,9 @@ def compute_reward_quality_and_routing(
     # 5 Behavioral Anomaly Triggers (Playbook §5.3)
     if len(cap_lost_by_map) >= 2 and max(cap_lost_by_map.values()) >= 0.75 and min(cap_lost_by_map.values()) <= 0.50:
         triggered_audits.append("map_specific_collapse")
-    if ss_parts_picked >= 6 and ss_parts_added == 0:
+    if apollo_missing_parts:
+        triggered_audits.append("incomplete_space_telemetry")
+    elif ss_parts_picked >= 6 and ss_parts_added == 0:
         triggered_audits.append("funnel_cliff")
     hist_bkrs = [b for b in (_extract_ledger_bankrupt_mean(e) for e in hist) if b is not None]
     if n > 0 and hist_bkrs:
@@ -4099,6 +4107,8 @@ def compute_reward_quality_and_routing(
         or (pangaea_cap_lost_frac is not None and pangaea_cap_lost_frac >= 0.75)
     ):
         recommended_track = "tactical_combat"
+    elif apollo_missing_parts:
+        recommended_track = "methodology_research_audit"
     elif "funnel_cliff" in triggered_audits or (apollo_count > 0 and ss_parts_added / apollo_count < 0.50):
         recommended_track = "endgame_conversion"
     elif triggered_audits:
@@ -4121,7 +4131,8 @@ def compute_reward_quality_and_routing(
         "apollo_count": apollo_count,
         "ss_parts_offered": ss_parts_offered,
         "ss_parts_picked": ss_parts_picked,
-        "ss_parts_added": ss_parts_added,
+        "apollo_missing_parts": apollo_missing_parts,
+        "ss_parts_added": None if apollo_missing_parts else ss_parts_added,
         "ss_add_per_apollo": ss_add_per_apollo,
         "shaping_cap_saturation_frac": shaping_cap_saturation_frac,
         "shaping_vs_outcome_auc": shaping_vs_outcome_auc,

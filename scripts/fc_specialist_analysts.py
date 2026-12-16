@@ -439,17 +439,20 @@ def digest_deity_playbook_macro(repo_dir: Path, runs_dir: Path) -> Dict[str, Any
     cap_lost_cnt = sum(1 for r in valid_rows if bool(r.get("cap_lost")))
     cap_lost_pct = round(100.0 * cap_lost_cnt / n_games, 2) if n_games > 0 else None
 
-    apollo_games = sum(
-        1 for r in valid_rows
+    apollo_rows = [
+        r for r in valid_rows
         if r.get("apollo_done_turn") is not None or bool(r.get("apollo_done"))
-    )
+    ]
+    apollo_games = len(apollo_rows)
+    missing_parts = sum(r.get("ss_parts_added") is None for r in apollo_rows)
+    conversion_known = apollo_games > 0 and not missing_parts
     ss_parts_total = sum(max(0, _safe_int(r.get("ss_parts_added"), 0)) for r in valid_rows)
     # 6 SS parts required per completed Apollo program
     apollo_to_ss_delivery_rate: Optional[float] = (
-        round(float(ss_parts_total) / float(6 * apollo_games), 4) if apollo_games > 0 else None
+        round(float(ss_parts_total) / float(6 * apollo_games), 4) if conversion_known else None
     )
     ss_parts_per_apollo: Optional[float] = (
-        round(float(ss_parts_total) / float(apollo_games), 3) if apollo_games > 0 else None
+        round(float(ss_parts_total) / float(apollo_games), 3) if conversion_known else None
     )
 
     total_kills = 0
@@ -551,7 +554,8 @@ def digest_deity_playbook_macro(repo_dir: Path, runs_dir: Path) -> Dict[str, Any
         "unhappy_per_alive_turn": _mean_opt(unhappy_rates),
         "cap_lost_pct": cap_lost_pct,
         "apollo_games": apollo_games,
-        "ss_parts_added": ss_parts_total,
+        "apollo_missing_parts": missing_parts,
+        "ss_parts_added": None if missing_parts else ss_parts_total,
         "ss_parts_per_apollo": ss_parts_per_apollo,
         "apollo_to_ss_delivery_rate": apollo_to_ss_delivery_rate,
         "pooled_kd": pooled_kd,
@@ -629,7 +633,7 @@ def digest_deity_playbook_macro(repo_dir: Path, runs_dir: Path) -> Dict[str, Any
     # The routing threshold is measured in parts per Apollo. Keep the fraction
     # of a full six-part ship as a separate descriptive metric in health.
     _add_gap_below(
-        "ss_parts_per_apollo", ss_parts_total / apollo_games if apollo_games else None,
+        "ss_parts_per_apollo", ss_parts_total / apollo_games if conversion_known else None,
         float(h_tgt["ss_parts_per_apollo_min"]), non_combat=True,
         detail=(
             f"SS parts per Apollo={ss_parts_per_apollo} "

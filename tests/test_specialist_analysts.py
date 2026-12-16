@@ -697,3 +697,18 @@ def test_deity_playbook_macro_victory_diversity_and_compact_digest_visibility(tm
     assert "non_space%=" not in compact2
     assert "cap_cities/g=0.5" in compact2
     assert "dows_init/g=1.0" in compact2
+
+
+def test_missing_apollo_trace_does_not_create_conversion_alert(tmp_path: Path) -> None:
+    runs = tmp_path / "runs"
+    path = _write_sample_eval(runs)
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    for i, row in enumerate(rows):
+        row.update(apollo_done_turn=204, ss_parts_added=None if i == 0 else 0)
+    _write_jsonl(path, rows)
+    report = spec.digest_deity_playbook_macro(tmp_path, runs)
+    assert report["health"]["ss_parts_per_apollo"] is None
+    assert report["health"]["apollo_to_ss_delivery_rate"] is None
+    assert report["health"]["ss_parts_added"] is None
+    assert report["health"]["apollo_missing_parts"] == 1
+    assert all(a["metric"] != "ss_parts_per_apollo" for a in report["alerts"])
