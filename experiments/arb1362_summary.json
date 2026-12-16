@@ -1,0 +1,90 @@
+{
+  "stage": "Tested",
+  "verdict": "NO-PROMOTE",
+  "code_sha": "b4b2f30f4f7ff1ac01c5883884c945d59c0afc37",
+  "worker_usd": 0,
+  "games": 0,
+  "archived_only": true,
+  "BM1": {
+    "onsets": 84,
+    "losses": 21,
+    "funded": 58,
+    "funded_losses": 13,
+    "continuous_funded": 57,
+    "continuous_losses": 12,
+    "unknown_lead": 0,
+    "timely": 6,
+    "timely_sources": 5,
+    "passed": false
+  },
+  "BM2": {
+    "eligible": 57,
+    "sources": 20,
+    "stored_plan_choices": {
+      "free": 57
+    },
+    "native_paid_possible": 0,
+    "native_free_possible": 57,
+    "max_order_error": 4.5299530029296875e-06,
+    "native_both": 0,
+    "learned_both": 1,
+    "null_both": 0.5226190476190476,
+    "passed": true
+  },
+  "recount": {
+    "menus": 57,
+    "sources": 20,
+    "null": 0.5226190476190476,
+    "timely": {
+      "100": [
+        6,
+        5
+      ],
+      "108": [
+        6,
+        5
+      ]
+    }
+  },
+  "tests": {
+    "specialists": 14,
+    "focused": 606,
+    "verify": 752,
+    "skips_each": 1,
+    "live_frontier": false,
+    "reader": 6,
+    "capacity_parity": "PASS",
+    "offline_verifier": "PASS"
+  },
+  "historical_arb1349": {
+    "n_games": 36,
+    "official_wins": 1,
+    "primary_win_rate_pct": 2.78,
+    "win_rate_delta_pp": 2.78,
+    "mean_bankrupt_turns": 8.17,
+    "combat_kd_mean": 0.5094,
+    "combat_kd_pangaea": 0.4423,
+    "cap_lost_frac": 0.7778,
+    "cap_lost_by_map": {
+      "archipelago": 0.6667,
+      "continents": 0.9167,
+      "pangaea": 0.75
+    },
+    "pangaea_cap_lost_frac": 0.75,
+    "apollo_count": 6,
+    "ss_parts_offered": 127,
+    "ss_parts_picked": 26,
+    "apollo_missing_parts": 0,
+    "ss_parts_added": 12,
+    "ss_add_per_apollo": 2.0,
+    "shaping_cap_saturation_frac": 0.0278,
+    "shaping_vs_outcome_auc": 1.0,
+    "shaping_vs_survival_auc": 1.0,
+    "shaping_vs_survival_non_circular_auc": 1.0,
+    "triggered_audits": [
+      "two_flat_waves"
+    ],
+    "recommended_track": "methodology_research_audit"
+  },
+  "playbook_alerts": 12
+}
