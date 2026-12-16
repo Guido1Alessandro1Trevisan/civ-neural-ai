@@ -1,0 +1,144 @@
+{
+  "stage": "Tested",
+  "verdict": "NO-PROMOTE",
+  "code_sha": "3beeb8944cc8748347f7c8afcac306ffdeafd8e0",
+  "worker_usd": 0,
+  "games": 0,
+  "archived_only": true,
+  "BM1": {
+    "onsets": 84,
+    "valid": 84,
+    "positive": 21,
+    "positive_with_window": 16,
+    "positive_funded": 13,
+    "pooled": [
+      0.7294028722600151,
+      0.6122448979591837
+    ],
+    "mixed": 9,
+    "within": [
+      0.5846560846560847,
+      0.6375661375661376
+    ],
+    "wins": 2,
+    "losses": 4,
+    "p_upper": 0.890625,
+    "by_seed": {
+      "1600090": [
+        0.5,
+        1.0
+      ],
+      "2600085": [
+        1.0,
+        1.0
+      ],
+      "2873237": [
+        1.0,
+        1.0
+      ],
+      "3153027": [
+        0.0,
+        0.0
+      ],
+      "3885093": [
+        0.6666666666666666,
+        0.0
+      ],
+      "4153019": [
+        0.5,
+        0.3333333333333333
+      ],
+      "4353025": [
+        0.5,
+        0.8333333333333334
+      ],
+      "4553005": [
+        0.6666666666666666,
+        1.0
+      ],
+      "6953020": [
+        0.42857142857142855,
+        0.5714285714285714
+      ]
+    },
+    "passed": false
+  },
+  "BM2": {
+    "panels": {
+      "1349": {
+        "first": 21,
+        "retry": 20,
+        "timely_first": 10,
+        "timely_retry": 9,
+        "verdict": "FALSIFIED"
+      },
+      "1312": {
+        "first": 21,
+        "retry": 21,
+        "timely_first": 18,
+        "timely_retry": 15,
+        "verdict": "FALSIFIED"
+      },
+      "1328": {
+        "first": 17,
+        "retry": 16,
+        "timely_first": 9,
+        "timely_retry": 6,
+        "verdict": "FALSIFIED"
+      },
+      "1335": {
+        "first": 20,
+        "retry": 17,
+        "timely_first": 9,
+        "timely_retry": 8,
+        "verdict": "PASS"
+      },
+      "1342": {
+        "first": 21,
+        "retry": 20,
+        "timely_first": 15,
+        "timely_retry": 14,
+        "verdict": "FALSIFIED"
+      }
+    },
+    "totals": {
+      "first": 100,
+      "retry": 94,
+      "timely_first": 61,
+      "timely_retry": 52
+    },
+    "replications": 1,
+    "passed": false
+  },
+  "evidence": {
+    "timing": "On the most recent 36 archived Deity openings delaying the first request from +5 to +8 cut hypothetical activations from 21 to 20 and timely warnings from 10 to 9. Only one of four earlier panels passed. Across 180 starts, activations fell from 100 to 94 and timely warnings from 61 to 52. Retire this delay. No action or outcome changed.",
+    "outcomes": "Staged v18 now records offered and selected friendship and peace options, resolved terms and execution outcomes. A compiled test recovered 17 events for nine orders and a WAIT, including a paid request resolved for free, a failed commitment and a commitment without peace. Older missing records stay unknown. No live treaty evidence.",
+    "onset": "At 84 first observed major wars in 192 historical Deity episodes from 36 sources, 21 had a capital capture within 20 turns. Of those, 16 had a continuous war observation window through +8 and 13 showed cash or income then. Real vs shuffled-label arb1226 pooled AUC .729 vs .612 fell to .585 vs .638 within openings. Nine mixed sources, two better, four worse, three ties, one-sided sign p=.891. Insufficient support for search allocation. No inference about acceptance or rescues."
+  },
+  "tests": {
+    "focused_pass": 606,
+    "verify_pass": 752,
+    "skipped_each": 1,
+    "live_frontier": false,
+    "offline_verifier": "PASS",
+    "source_gate0": [
+      "canonical",
+      "v17 router",
+      "v18"
+    ],
+    "gate1": [
+      "default",
+      "v26_space_conv_r6_v18"
+    ],
+    "reader": 6,
+    "capacity_parity": "PASS"
+  },
+  "latest_historical_arb1349": {
+    "wins": 1,
+    "capitals_lost": 28,
+    "saturated": 1,
+    "playbook_alerts": 12,
+    "auc_win": 1.0,
+    "auc_survival": 1.0
+  }
+}
