@@ -3708,8 +3708,8 @@ def _row_kd_net(row: Mapping[str, Any]) -> float:
     return 0.0
 
 
-def _row_episode_proxy_score(row: Mapping[str, Any]) -> float:
-    """Non-terminal episode shaping proxy score (strictly excludes `official_win` / `non_time_win`)."""
+def _row_episode_proxy_score(row: Mapping[str, Any], *, exclude_capital: bool = False) -> float:
+    """Use finite supplied scores as-is. Only the fallback can remove known label terms."""
     for key in ("shaping_score", "episode_proxy_score", "proxy_score", "shaping_total"):
         raw = row.get(key)
         if raw is not None and raw != "":
@@ -3717,10 +3717,12 @@ def _row_episode_proxy_score(row: Mapping[str, Any]) -> float:
                 fv = float(raw)
                 if math.isfinite(fv):
                     return fv
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 pass
     end_t = float(row.get("end_turn", 0) or 0)
-    cap_lost = not _row_cap_survived(row)
+    # When ranking against survival, count all city losses identically.
+    # Discounting one loss only on captured capitals reveals the label.
+    cap_lost = not exclude_capital and not _row_cap_survived(row)
     t200_sci = _row_t200_sci(row)
     bkr = float(row.get("bankrupt_turns", 0) or 0)
     unh = float(row.get("unhappy_turns", 0) or 0)
@@ -3731,7 +3733,7 @@ def _row_episode_proxy_score(row: Mapping[str, Any]) -> float:
     kd_net = _row_kd_net(row)
     vts = float(row.get("zero_wonder_vts", 0.0) or 0.0)
 
-    surv_pos = 0.006 * min(max(0.0, end_t), 250.0) + (0.0 if cap_lost else 0.55)
+    surv_pos = 0.006 * min(max(0.0, end_t), 250.0) + (0.0 if exclude_capital or cap_lost else 0.55)
     sci_pos = min(1.20, max(0.0, t200_sci) / 280.0)
     emp_pos = min(0.45, 0.15 * max(0.0, cities_cap)) + 0.50 * max(0.0, min(1.0, vts))
     space_pos = (0.30 if apollo_done else 0.0) + min(0.90, 0.15 * max(0.0, ss_added))
@@ -3874,13 +3876,6 @@ def compute_reward_quality_and_routing(
     `runs/EXPERIMENT_LEDGER.jsonl` history.
     """
     all_rows = list(rows or ())
-    def _has_cp_leak_err(val: Any) -> bool:
-        if val is None:
-            return False
-        try:
-            return int(val) != 0
-        except (TypeError, ValueError):
-            return True
 
     def _is_invalid_eval_row(r: Mapping[str, Any]) -> bool:
         return (
@@ -3888,7 +3883,7 @@ def compute_reward_quality_and_routing(
             or r.get("summary_valid") is False
             or str(r.get("loss_cause", "")).strip().lower() == "infra_error"
             or bool(r.get("missing_audit", False))
-            or _has_cp_leak_err(r.get("cp_leak"))
+            or audit_leak_count(r) != 0
         )
 
     valid = [r for r in all_rows if not _is_invalid_eval_row(r)]
@@ -3992,13 +3987,8 @@ def compute_reward_quality_and_routing(
         if won:
             official_wins += 1
 
-        p_score = _row_episode_proxy_score(r)
-        proxy_scores.append(p_score)
-        # Strip direct cap_lost terms (+0.55 / -1.20 scaled by 0.30) when fallback proxy is used
-        has_explicit_proxy = any(r.get(k) not in (None, "") for k in ("shaping_score", "episode_proxy_score", "proxy_score", "shaping_total"))
-        proxy_scores_non_circular.append(
-            p_score if has_explicit_proxy else round(p_score - 0.30 * (0.55 if survived else -1.20), 6)
-        )
+        proxy_scores.append(_row_episode_proxy_score(r))
+        proxy_scores_non_circular.append(_row_episode_proxy_score(r, exclude_capital=True))
         win_labels.append(won)
         surv_labels.append(survived)
 

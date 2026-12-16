@@ -824,3 +824,23 @@ def test_non_apollo_missing_counts_do_not_hide_measured_zero() -> None:
     result = fc_eval.compute_reward_quality_and_routing(rows)
     assert result["recommended_track"] == "endgame_conversion"
     assert result["ss_add_per_apollo"] == 0
+
+
+@pytest.mark.parametrize("score", [None, "bad", float("nan"), float("inf")])
+@pytest.mark.parametrize("cities", [0, 1, 4])
+def test_survival_diagnostic_is_invariant_to_capital_label(score, cities):
+    rows = [dict(cp_leak=0, cap_lost=lost, cities_lost=cities, shaping_total=score)
+            for lost in (True, False)]
+    result = fc_eval.compute_reward_quality_and_routing(rows)
+    assert result["shaping_vs_survival_auc"] == 1.
+    assert result["shaping_vs_survival_non_circular_auc"] == .5
+
+
+def test_survival_diagnostic_preserves_finite_proxy_and_city_signal():
+    rows = [dict(cp_leak="0", cap_lost=lost, cities_lost=int(lost),
+                 shaping_score="bad", shaping_total=int(lost)) for lost in (True, False)]
+    for expected in (0., 1.):
+        result = fc_eval.compute_reward_quality_and_routing(rows)
+        assert result["shaping_vs_survival_non_circular_auc"] == expected
+        for row in rows:
+            row.pop("shaping_total", None)

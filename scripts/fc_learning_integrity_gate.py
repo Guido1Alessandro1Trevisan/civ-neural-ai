@@ -2500,10 +2500,26 @@ def check_bounded_pbrs() -> Dict[str, Any]:
     return {"ok": not reasons, "reasons": reasons, "discounted_offsets": offsets.tolist()}
 
 
+def check_survival_audit() -> Dict[str, Any]:
+    """A label-only change must tie, and unknown leak counts cannot contribute wins."""
+    reasons = []
+    for cities, proxy in ((1, None), (0, "bad"), (0, float("nan"))):
+        rows = [dict(cp_leak=0, cap_lost=lost, cities_lost=cities, shaping_total=proxy)
+                for lost in (True, False)]
+        result = fc_eval.compute_reward_quality_and_routing(rows)
+        if result["shaping_vs_survival_non_circular_auc"] != .5:
+            reasons.append(f"Capital label affects fallback score with {cities} lost cities and proxy {proxy}")
+    unknown = [dict(cp_leak=value, official_win=True) for value in (None, False, .5)]
+    result = fc_eval.compute_reward_quality_and_routing([dict(cp_leak=0), *unknown])
+    if result["n_games"] != 1 or result["official_wins"] or result["recommended_track"] != "infra_debug":
+        reasons.append("Unknown leak counts must be quarantined before routing")
+    return {"ok": not reasons, "reasons": reasons}
+
+
 def check_map_collapse_routing() -> Dict[str, Any]:
     """Replay the capital-loss counts of the arb1285 Immortal control."""
     rows = [
-        dict(map=name, cap_lost=i < losses, combat_kd_ratio=.643,
+        dict(map=name, cp_leak=0, cap_lost=i < losses, combat_kd_ratio=.643,
              shaping_score=float(i >= losses), official_win=False)
         for name, losses in (("Pangaea", 8), ("Continents", 10), ("Archipelago", 3))
         for i in range(12)
@@ -2529,6 +2545,7 @@ def run_gate(
         "es_receipts": check_es_receipts(),
         "credit_boundaries": check_credit_boundaries(),
         "map_collapse_routing": check_map_collapse_routing(),
+        "survival_audit": check_survival_audit(),
         "bounded_pbrs": check_bounded_pbrs(),
         "macro_behavior_replay": check_macro_behavior_replay(),
         "online_partitions": check_online_partitions(),

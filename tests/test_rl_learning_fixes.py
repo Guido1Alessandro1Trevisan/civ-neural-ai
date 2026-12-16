@@ -4643,7 +4643,7 @@ def test_map_collapse_blocks_scaling_even_with_healthy_pooled_combat(map_name):
     import fc_eval
 
     rows = [
-        dict(map=m, cap_lost=i < losses, combat_kd_ratio=.8,
+        dict(map=m, cp_leak=0, cap_lost=i < losses, combat_kd_ratio=.8,
              shaping_score=float(i >= losses), official_win=False)
         for m, losses in (("Pangaea", 6), (map_name, 9))
         for i in range(12)
@@ -4741,3 +4741,15 @@ def test_held_crn_merge_never_overflows_or_splits_first_group(tmp_path):
         online_rl.merge_and_validate_npz_shards(
             [path], out, max_decisions=7, hold_complete_crn_groups=True)
     assert not out.exists()
+
+
+@pytest.mark.parametrize("audit", [{}, {"cp_leak": None}, {"cp_leak": False},
+                                   {"cp_leak": .5}, {"cp_leak": float("inf")}])
+def test_reward_routing_excludes_unknown_audit_counts(audit):
+    import fc_eval
+
+    rows = [dict(rc=0, cp_leak=0, official_win=False), dict(rc=0, official_win=True, **audit)]
+    result = fc_eval.compute_reward_quality_and_routing(rows)
+    assert result["n_games"] == 1
+    assert result["official_wins"] == 0
+    assert result["recommended_track"] == "infra_debug"

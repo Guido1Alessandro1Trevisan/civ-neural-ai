@@ -2641,3 +2641,24 @@ def test_gate_rejects_dropped_group_in_gae_baseline(monkeypatch):
 
     monkeypatch.setattr(gate.bnw_rl, "compute_normalized_advantages", contaminated)
     assert "dropped group contaminates blended GAE" in gate.check_credit_boundaries()["reasons"]
+
+
+@pytest.mark.parametrize("defect", ["city_discount", "present_proxy", "leak_truncation"])
+def test_gate_rejects_survival_audit_regressions(monkeypatch, defect):
+    score = fc_eval._row_episode_proxy_score
+
+    def circular(row, *, exclude_capital=False):
+        if exclude_capital:
+            if defect == "city_discount" and row.get("cap_lost") and row.get("cities_lost"):
+                return score(row, exclude_capital=True) + .04
+            if defect == "present_proxy" and row.get("shaping_total") is not None:
+                return score(row)
+        return score(row, exclude_capital=exclude_capital)
+
+    if defect == "leak_truncation":
+        original = fc_eval.audit_leak_count
+        monkeypatch.setattr(fc_eval, "audit_leak_count",
+                            lambda row: 0 if row.get("cp_leak") == .5 else original(row))
+    else:
+        monkeypatch.setattr(fc_eval, "_row_episode_proxy_score", circular)
+    assert "survival_audit" in gate.run_gate()["failed_checks"]
