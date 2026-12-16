@@ -1,0 +1,352 @@
+{
+  "stage": "Tested offline",
+  "worker_cost_usd": 0,
+  "source": "Historical H489 groups",
+  "decisions": 13789179,
+  "rank": {
+    "teacher": {
+      "all": {
+        "groups": 288,
+        "eligible": 113,
+        "net": 20.5,
+        "lift_pp": 7.118055555555555,
+        "oracle_pp": 14.756944444444445,
+        "mixed": 112,
+        "accuracy": 0.6670386904761905,
+        "p": 6.0449328074347965e-12
+      },
+      "emperor": {
+        "groups": 192,
+        "eligible": 86,
+        "net": 16.75,
+        "lift_pp": 8.723958333333332,
+        "oracle_pp": 17.578125,
+        "mixed": 102,
+        "accuracy": 0.6723856209150327,
+        "p": 3.7636478817604997e-11
+      },
+      "immortal": {
+        "groups": 96,
+        "eligible": 27,
+        "net": 3.75,
+        "lift_pp": 3.90625,
+        "oracle_pp": 9.114583333333332,
+        "mixed": 25,
+        "accuracy": 0.6266666666666667,
+        "p": 0.00881837866433854
+      },
+      "first36": {
+        "control": 7,
+        "selected": 9,
+        "switches": 5,
+        "gains": 2,
+        "losses": 0
+      },
+      "passed": true
+    },
+    "student": {
+      "all": {
+        "groups": 288,
+        "eligible": 258,
+        "net": 10.75,
+        "lift_pp": 3.732638888888889,
+        "oracle_pp": 24.56597222222222,
+        "mixed": 112,
+        "accuracy": 0.5889136904761905,
+        "p": 0.0027033222064396594
+      },
+      "emperor": {
+        "groups": 192,
+        "eligible": 178,
+        "net": 7.5,
+        "lift_pp": 3.90625,
+        "oracle_pp": 28.90625,
+        "mixed": 102,
+        "accuracy": 0.5939542483660131,
+        "p": 0.0032587457742551977
+      },
+      "immortal": {
+        "groups": 96,
+        "eligible": 80,
+        "net": 3.25,
+        "lift_pp": 3.3854166666666665,
+        "oracle_pp": 15.885416666666666,
+        "mixed": 25,
+        "accuracy": 0.5666666666666667,
+        "p": 0.17880627924475784
+      },
+      "first36": {
+        "control": 7,
+        "selected": 7,
+        "switches": 14,
+        "gains": 1,
+        "losses": 1
+      },
+      "passed": false
+    },
+    "direct": {
+      "all": {
+        "groups": 288,
+        "eligible": 258,
+        "net": 10.75,
+        "lift_pp": 3.732638888888889,
+        "oracle_pp": 24.56597222222222,
+        "mixed": 112,
+        "accuracy": 0.6090029761904762,
+        "p": 0.00030610072340904335
+      },
+      "emperor": {
+        "groups": 192,
+        "eligible": 178,
+        "net": 9.5,
+        "lift_pp": 4.947916666666666,
+        "oracle_pp": 28.90625,
+        "mixed": 102,
+        "accuracy": 0.625,
+        "p": 0.00013893894630716055
+      },
+      "immortal": {
+        "groups": 96,
+        "eligible": 80,
+        "net": 1.25,
+        "lift_pp": 1.3020833333333335,
+        "oracle_pp": 15.885416666666666,
+        "mixed": 25,
+        "accuracy": 0.5266666666666666,
+        "p": 0.361956687679753
+      },
+      "first36": {
+        "control": 7,
+        "selected": 7,
+        "switches": 17,
+        "gains": 1,
+        "losses": 1
+      }
+    },
+    "late_science": {
+      "all": {
+        "groups": 288,
+        "eligible": 113,
+        "net": 16.5,
+        "lift_pp": 5.729166666666666,
+        "oracle_pp": 14.756944444444445,
+        "mixed": 112,
+        "accuracy": 0.6335565476190477,
+        "p": 4.0140510216417644e-08
+      },
+      "emperor": {
+        "groups": 192,
+        "eligible": 86,
+        "net": 13.75,
+        "lift_pp": 7.161458333333333,
+        "oracle_pp": 17.578125,
+        "mixed": 102,
+        "accuracy": 0.6356209150326797,
+        "p": 2.2618594143834604e-07
+      },
+      "immortal": {
+        "groups": 96,
+        "eligible": 27,
+        "net": 2.75,
+        "lift_pp": 2.864583333333333,
+        "oracle_pp": 9.114583333333332,
+        "mixed": 25,
+        "accuracy": 0.61,
+        "p": 0.020417118268739046
+      },
+      "first36": {
+        "control": 7,
+        "selected": 8,
+        "switches": 7,
+        "gains": 2,
+        "losses": 1
+      }
+    },
+    "early_science": {
+      "all": {
+        "groups": 288,
+        "eligible": 258,
+        "net": 13.25,
+        "lift_pp": 4.600694444444445,
+        "oracle_pp": 24.56597222222222,
+        "mixed": 112,
+        "accuracy": 0.5803571428571429,
+        "p": 0.005831353962414678
+      },
+      "emperor": {
+        "groups": 192,
+        "eligible": 178,
+        "net": 9.5,
+        "lift_pp": 4.947916666666666,
+        "oracle_pp": 28.90625,
+        "mixed": 102,
+        "accuracy": 0.5964052287581699,
+        "p": 0.002491653375685568
+      },
+      "immortal": {
+        "groups": 96,
+        "eligible": 80,
+        "net": 3.75,
+        "lift_pp": 3.90625,
+        "oracle_pp": 15.885416666666666,
+        "mixed": 25,
+        "accuracy": 0.49333333333333335,
+        "p": 0.5469012789102625
+      },
+      "first36": {
+        "control": 7,
+        "selected": 7,
+        "switches": 14,
+        "gains": 2,
+        "losses": 2
+      }
+    },
+    "late_null": {
+      "all": {
+        "groups": 288,
+        "eligible": 113,
+        "net": -7.5,
+        "lift_pp": -2.604166666666667,
+        "oracle_pp": 14.756944444444445,
+        "mixed": 112,
+        "accuracy": 0.4799107142857143,
+        "p": 0.7879709518195884
+      },
+      "emperor": {
+        "groups": 192,
+        "eligible": 86,
+        "net": -4.25,
+        "lift_pp": -2.213541666666667,
+        "oracle_pp": 17.578125,
+        "mixed": 102,
+        "accuracy": 0.4795751633986928,
+        "p": 0.7765056637693288
+      },
+      "immortal": {
+        "groups": 96,
+        "eligible": 27,
+        "net": -3.25,
+        "lift_pp": -3.3854166666666665,
+        "oracle_pp": 9.114583333333332,
+        "mixed": 25,
+        "accuracy": 0.4633333333333333,
+        "p": 0.7621386473070937
+      },
+      "first36": {
+        "control": 7,
+        "selected": 7,
+        "switches": 5,
+        "gains": 1,
+        "losses": 1
+      }
+    },
+    "early_null": {
+      "all": {
+        "groups": 288,
+        "eligible": 258,
+        "net": -11.25,
+        "lift_pp": -3.90625,
+        "oracle_pp": 24.56597222222222,
+        "mixed": 112,
+        "accuracy": 0.43154761904761907,
+        "p": 0.9845313682568545
+      },
+      "emperor": {
+        "groups": 192,
+        "eligible": 178,
+        "net": -6.5,
+        "lift_pp": -3.3854166666666665,
+        "oracle_pp": 28.90625,
+        "mixed": 102,
+        "accuracy": 0.4305555555555556,
+        "p": 0.978711037873112
+      },
+      "immortal": {
+        "groups": 96,
+        "eligible": 80,
+        "net": -4.75,
+        "lift_pp": -4.947916666666666,
+        "oracle_pp": 15.885416666666666,
+        "mixed": 25,
+        "accuracy": 0.38,
+        "p": 0.9582209240968369
+      },
+      "first36": {
+        "control": 7,
+        "selected": 8,
+        "switches": 17,
+        "gains": 3,
+        "losses": 2
+      }
+    }
+  },
+  "first_fork": {
+    "all": {
+      "groups": 288,
+      "supported": 28,
+      "ceiling_pp": 4.861111111111111,
+      "same": {
+        "correct": 36,
+        "wrong": 12,
+        "accuracy": 0.75,
+        "net": 3.0,
+        "lift_pp": 1.0416666666666667
+      },
+      "retest": {
+        "correct": 28,
+        "wrong": 20,
+        "accuracy": 0.5833333333333334,
+        "net": 1.0,
+        "lift_pp": 0.3472222222222222
+      }
+    },
+    "emperor": {
+      "groups": 192,
+      "supported": 24,
+      "ceiling_pp": 6.25,
+      "same": {
+        "correct": 28,
+        "wrong": 10,
+        "accuracy": 0.7368421052631579,
+        "net": 2.25,
+        "lift_pp": 1.171875
+      },
+      "retest": {
+        "correct": 21,
+        "wrong": 17,
+        "accuracy": 0.5526315789473685,
+        "net": 0.5,
+        "lift_pp": 0.2604166666666667
+      }
+    },
+    "immortal": {
+      "groups": 96,
+      "supported": 4,
+      "ceiling_pp": 2.0833333333333335,
+      "same": {
+        "correct": 8,
+        "wrong": 2,
+        "accuracy": 0.8,
+        "net": 0.75,
+        "lift_pp": 0.78125
+      },
+      "retest": {
+        "correct": 7,
+        "wrong": 3,
+        "accuracy": 0.7,
+        "net": 0.5,
+        "lift_pp": 0.5208333333333334
+      }
+    },
+    "passed": false
+  },
+  "checks": [
+    "teacher all 0.6670386904761905 6.044932807434795e-12 20.5 complete only (np.float64(0.7623239436619719), 2.475924484840374e-11)",
+    "student all 0.5889136904761905 0.002703322206439659 10.75 complete only (np.float64(0.5922067901234568), 0.002703322206439659)",
+    "direct all 0.6090029761904762 0.0003061007234090432 10.75 complete only (np.float64(0.6130401234567902), 0.0003061007234090432)",
+    "Independent fits, votes, nulls, label inversion and T200 removal passed",
+    "{\"train\": 360, \"test\": 288, \"distinct_test\": 192, \"eligible_train\": [342, 200], \"eligible_test\": [258, 113]}",
+    "Teacher minus science pp 1.3888888888888888 cluster bootstrap 95% [-1.38888889  4.16666667]",
+    "Fork groups, informative seeds and counts 28 20 [[36, 12], [28, 20]]"
+  ]
+}
