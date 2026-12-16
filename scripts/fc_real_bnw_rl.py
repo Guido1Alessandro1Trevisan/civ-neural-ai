@@ -734,7 +734,7 @@ def build_stratified_seed_val_split(
         if d_arr.shape[0] == n:
             sd = np.array([int(d_arr[seeds == s][0]) for s in uniq_seeds], dtype=np.int64)
             uniq_d = np.unique(sd)
-            if int(uniq_d.size) >= 2 and n_val_s >= int(uniq_d.size):
+            if int(uniq_d.size) >= 2:
                 seed_diffs = sd
 
     if seed_diffs is not None:
@@ -742,6 +742,13 @@ def build_stratified_seed_val_split(
         # Allocate val seeds across difficulties proportionally (guaranteeing >=1 for each diff with >=2 seeds)
         alloc: Dict[int, int] = {}
         elig_d = [int(dv) for dv in uniq_d.tolist() if int(np.sum(seed_diffs == dv)) >= 2]
+        # Even one validation slot can consume the only opening of a
+        # difficulty. Protect singletons regardless of holdout size and
+        # avoid always choosing the lowest difficulty IDs for small batches.
+        if not elig_d:
+            return full_tr, empty_val, base_info
+        if n_val_s < len(elig_d):
+            rng_sp.shuffle(elig_d)
         rem_v = n_val_s
         for dv in elig_d:
             if rem_v > 0:

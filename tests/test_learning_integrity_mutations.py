@@ -2511,12 +2511,15 @@ def test_gate_rejects_emperor_competition_in_deity_anchor(monkeypatch):
     assert "non-anchor games must be Deity" in gate.check_online_partitions()["reasons"]
 
 
-def test_gate_rejects_validation_taking_sole_prince_opening(monkeypatch):
+@pytest.mark.parametrize("n_openings", [8, 11])
+def test_gate_rejects_validation_taking_sole_prince_opening(monkeypatch, n_openings):
     learner = pytest.importorskip("fc_real_bnw_rl")
     original = learner.build_stratified_seed_val_split
 
     def force_anchor_into_validation(seeds, **kwargs):
         train, val, info = original(seeds, **kwargs)
+        if np.unique(seeds).size != n_openings:
+            return train, val, info
         anchor = kwargs["diff_ids"] == 0
         return train[~anchor[train]], np.union1d(val, np.flatnonzero(anchor)), info
 

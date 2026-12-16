@@ -4651,19 +4651,20 @@ def test_deity_anchor_excludes_competing_non_prince_chunks() -> None:
 
 
 @pytest.mark.parametrize("anchor_wins", [True, False])
-def test_validation_preserves_singleton_curriculum_anchor(anchor_wins):
-    # One Prince opening and ten Deity openings. Outcome balancing must
+@pytest.mark.parametrize("n_openings, n_val", [(5, 1), (8, 1), (9, 1), (11, 4)])
+def test_validation_preserves_singleton_curriculum_anchor(anchor_wins, n_openings, n_val):
+    # One Prince opening and several Deity openings. Outcome balancing must
     # not transfer the sole opening of a difficulty to validation.
-    seeds = np.repeat(np.arange(11), 48)
+    seeds = np.repeat(np.arange(n_openings), 48)
     diffs = np.where(seeds == 0, 0, 4)
     outcomes = (diffs == (0 if anchor_wins else 4)).astype(np.float32)
-    for rng_seed in range(10):
+    for rng_seed in [42, *range(20)]:
         train, val, info = bnw_rl.build_stratified_seed_val_split(
             seeds, val_frac=.15, rng_seed=rng_seed, official_outcome=outcomes, diff_ids=diffs
         )
         assert set(diffs[train]) == {0, 4}
         assert set(diffs[val]) == {4}
         assert set(seeds[train]).isdisjoint(seeds[val])
-        assert info["val_n_seeds"] == 4
-        assert info["val_pos_seeds"] == (0 if anchor_wins else 4)
+        assert info["val_n_seeds"] == n_val
+        assert info["val_pos_seeds"] == (0 if anchor_wins else n_val)
         assert len(train) + len(val) == len(seeds)
