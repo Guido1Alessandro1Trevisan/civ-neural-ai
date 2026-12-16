@@ -4146,3 +4146,8 @@ Retire these configurations. Arb1188 Gen 4 failed certification. Arb1196 rolled 
 ### 2026-12-16 · arb1314 · A failed certificate is not repaired by changing probes
 
 - **Proposed, held** A provider timeout left a BM1 `TACTICS=6` screen half prepared. Its registered war_mid_late certificate failed on seed 960030 (five probes passed, parity 7e-6) and an orphaned process was re-certifying on the alt_3map probe set. Stopped it; nothing was registered, queued or launched. Standalone `TACTICS=6` was already null at 309–360 pairs per rung on v17 (pred_0145). Resolve the 960030 coverage miss with a regression test before any new search arm relies on that probe. arb1315 (7W+2A identity-deep DAPO, about USD 16) is implemented but unverified and unregistered. No spend, no strength claim.
+
+### 2026-12-16 · arb1316 · Size Deity screens to the control floor
+
+- **Proposed** No run this turn. Across seven champion control panels already reported (arb1267, 1271, 1287, 1292, 1297, 1308, 1312) the incumbent won 2 of 252 non-sealed Dev-Deity games. Engines differ between panels, so this is a floor and not a single estimate. At that floor a 36-pair panel only reaches exact p<.05 for a lift of roughly 15 points. A 36-game panel costs about USD .09, so the next Deity screen should use at least 108 pairs or be judged on Emperor and Immortal wins.
+- **Proposed, held** arb1315 (seven-layer identity init with DAPO, about USD 16) will not launch as written. It starts at the champion function and its screen is too small. The 960030 certificate miss on the war_mid_late probes is fail-closed coverage (every retry an explained reveal, five other probes pass) on both the `TACTICS=6` arm and the arb1284 control. No leak shown, none excluded. No spend, no strength claim.
