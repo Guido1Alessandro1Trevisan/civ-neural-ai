@@ -1047,6 +1047,7 @@ inline int CountVisibleEnemyCombatNear(const CvPlayer& kPlayer, int cx, int cy, 
             for (int u = 0; u < nU; ++u) {
                 const CvUnit* pU = pPlot->getUnitByIndex(u);
                 if (pU == NULL || pU->IsDead() || pU->isDelayedDeath()) continue;
+                if (pU->isInvisible(eTeam, false)) continue;
                 if (pU->getTeam() == eTeam || !kTeam.isAtWar(pU->getTeam())) continue;
                 if (pU->IsCombatUnit()) ++cnt;
             }
@@ -2256,6 +2257,7 @@ inline void RecordTeacherCityRangeStrike(CvCity& kCity, int iTargetX, int iTarge
             for (int u = 0; u < nUnits; ++u) {
                 const CvUnit* pU = pPlot->getUnitByIndex(u);
                 if (pU == NULL || pU->IsDead() || pU->isDelayedDeath()) continue;
+                if (pU->isInvisible(eTeam, false)) continue;
                 if (pU->getTeam() == eTeam || !kTeam.isAtWar(pU->getTeam())) continue;
                 const int str = std::max(pU->GetBaseCombatStrength(), pU->GetBaseRangedCombatStrength());
                 if (pBestUnit == NULL || str > bestStr) {

@@ -438,3 +438,61 @@ int main() {
                    input=source, text=True, check=True)
     rows = subprocess.check_output([exe], text=True).splitlines()
     assert rows == ["1 1 20 20 20"] * 2 + ["0 0 0 0 0"] * 2
+
+
+def test_teacher_unit_detection_on_visible_plot(tmp_path):
+    """Exercise the teacher's production threat flag and city target scan."""
+    header = (CPP / "policy/CivFullControlTeacher.h").read_text()
+    start = header.index("inline int CountVisibleEnemyCombatNear(")
+    count = header[start:header.index("\n}", start) + 2]
+    start = header.index("const CvUnit* pBestUnit = NULL;", header.index("inline void RecordTeacherCityRangeStrike("))
+    target = header[start:header.index("if (pBestUnit == NULL) continue;", start)]
+    source = r"""
+#include <algorithm>
+#include <cstdio>
+using TeamTypes = int;
+struct CvUnit {
+    bool hidden;
+    int getTeam() const { return 1; }
+    bool isInvisible(int team, bool debug) const { return team == 0 && !debug && hidden; }
+    bool IsDead() const { return false; }
+    bool isDelayedDeath() const { return false; }
+    bool IsCombatUnit() const { return true; }
+    int GetBaseCombatStrength() const { return 10; }
+    int GetBaseRangedCombatStrength() const { return 30; }
+};
+struct CvPlot {
+    bool visible;
+    int n;
+    CvUnit contact;
+    bool isVisible(int team) const { return team == 0 && visible; }
+    int getNumUnits() const { return n; }
+    const CvUnit* getUnitByIndex(int) const { return &contact; }
+} tile;
+const CvPlot* plotXYWithRangeCheck(int,int,int dx,int dy,int) {
+    return dx == 1 && dy == 0 ? &tile : nullptr;
+}
+struct CvTeam { bool isAtWar(int t) const { return t == 1; } } team;
+const CvTeam& GET_TEAM(int) { return team; }
+struct CvPlayer { int getTeam() const { return 0; } } player;
+""" + count + r"""
+int main() {
+    const int eTeam = player.getTeam();
+    const CvTeam& kTeam = GET_TEAM(eTeam);
+    const CvPlot* pPlot = &tile;
+    for (int i=0; i<4; ++i) {
+        tile = {i != 3, i == 0 ? 0 : 1, {i == 1}};
+        printf("%d ", CountVisibleEnemyCombatNear(player, 0, 0, 5));
+        if (!pPlot->isVisible(eTeam)) { puts("-1"); continue; }
+""" + target + r"""
+        printf("%d\n", bestStr);
+    }
+}
+"""
+    exe = tmp_path / "teacher"
+    subprocess.run(["c++", "-std=c++11", "-x", "c++", "-", "-o", exe],
+                   input=source, text=True, check=True)
+    # The target column tests the inner scan given an eligible plot, independently
+    # of whether the DLL will permit a strike on this particular arrangement.
+    assert subprocess.check_output([exe], text=True).splitlines() == [
+        "0 -1", "0 -1", "1 30", "0 -1"]
