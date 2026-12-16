@@ -1313,6 +1313,9 @@ def parse_audit_json(audit_path: Path, stdout_text: str = "", seat: int = 0) -> 
             if own_pct is not None:
                 out["neural_ownership_pct"] = round(float(own_pct), 4)
             tr = data.get("trade_telemetry")
+            # Keep absent legacy measurements distinct from zero offers.
+            if isinstance(data.get("negotiations"), list) and data.get("seat") == seat:
+                out["negotiations"] = data["negotiations"]
             if isinstance(tr, dict):
                 out["trade_telemetry"] = {
                     "routes_int_food": int(tr.get("routes_int_food", 0)),
@@ -3299,6 +3302,7 @@ def run_single_eval_game(job: Dict[str, Any]) -> Dict[str, Any]:
             "unhandled": int(a_info["unhandled"]),
             "neural_ownership_pct": float(a_info["neural_ownership_pct"]),
             "trade_telemetry": a_info.get("trade_telemetry"),
+            "negotiations": a_info.get("negotiations"),
             "score": int(s_info["score"]),
             "score_rank": int(s_info["score_rank"]),
             "zero_wonder_vts": float(s_info["zero_wonder_vts"]),

@@ -1230,6 +1230,7 @@ struct Team {
 } kMyTeam;
 struct Audit {
     int result=-1;
+    void RecordNegotiation(int,int,int,const char*,const char*,const char*) {}
     void RecordOrderExecution(int,int,const char*,bool ok,int) { result=ok; }
 } audit;
 constexpr int eMyPlayer=0, eOther=1, eOtherTeam=1, iDealDur=20, iPeaceDur=10;
@@ -1561,7 +1562,10 @@ struct Team {
     bool isPermanentWarPeace(int) { return false; }
     bool isAtWar(int) { return war; }
 } kMyTeam;
-struct Audit { void RecordOrderExecution(int,int,const char*,bool,int) {} } audit;
+struct Audit {
+    void RecordOrderExecution(int,int,const char*,bool,int) {}
+    void RecordNegotiation(int,int,int,const char*,const char*,const char*) {}
+} audit;
 namespace diplo_detail {
 float ClampF(float a,float b,float c) { return std::min(c,std::max(a,b)); }
 struct PeaceDealProposal {
@@ -1739,3 +1743,99 @@ int main() {
     rows = subprocess.check_output([exe], text=True).splitlines()
     assert rows == ["0 -2 -2 -2 -2 -2 -2"] * 2 + [
         f"{mode} 0 1 0 {1 if mode == 1 else -1} 0 1" for mode in (1, 2, 3) for _ in range(2)]
+
+
+def test_v18_negotiation_outcomes_reach_eval(tmp_path, monkeypatch):
+    """Run the staged selection and execution excerpts through the real JSON writer."""
+    import json
+    import subprocess
+
+    monkeypatch.syspath_prepend(str(REPO_ROOT / "scripts"))
+    import fc_eval
+
+    tree = REPO_ROOT / "cpp/path2_staged/wave18-multi-victory"
+    header = (tree / "CivFullControlDiplo.h").read_text()
+
+    def section(first, stop):
+        start = header.index(first, header.index("inline int RunProactiveDiplomacy("))
+        return header[start:header.index(stop, start)]
+
+    selection = section("const Candidate& chosen =", "if (chosen.id == DIPLO_WAIT)")
+    peace = section("if (chosen.id == DIPLO_PROPOSE_PEACE)", "else if (chosen.id == DIPLO_DECLARE_WAR)")
+    friend = section("else if (chosen.id == DIPLO_PROPOSE_DOF)", "else if (chosen.id == DIPLO_PROPOSE_EMBASSY)")
+    source = tmp_path / "outcomes.cpp"
+    source.write_text(r"""
+#include "CivFullControlCore.h"
+#include <cassert>
+#include <iostream>
+using namespace CivFC;
+enum { DIPLO_PROPOSE_PEACE=1, DIPLO_PROPOSE_DOF, FROM_UI_DIPLO_EVENT_HUMAN_DISCUSSION_WORK_WITH_US };
+struct CvDeal { CvDeal(int,int) {} };
+struct Team { bool war=true; bool isAtWar(int) { return war; } } kMyTeam;
+int trial;
+struct Rival {
+    bool active=false;
+    bool IsDoFAccepted(int) { return active; }
+    void DoFromUIDiploEvent(int,int,int,int) { active=trial==8; }
+};
+namespace diplo_detail {
+struct Proposal { bool valid, is_paid, is_extract; };
+Proposal FindPeaceDeal(int,int,int,int,Proposal p) {
+    return {trial!=0, p.is_paid && trial!=5 && trial!=6, trial==6};
+}
+bool BuildPeaceDeal(int,int,int,int,Proposal,CvDeal&) { return trial!=1; }
+bool CommitDeal(int,int,CvDeal&) { kMyTeam.war=trial<4; return trial!=2; }
+}
+int main() {
+    Config cfg;
+    cfg.full_control_mask=1;
+    SetConfigForTest(cfg);
+    auto& audit=OwnershipAudit::Instance();
+    const int eMyPlayer=0, eOther=1, eOtherTeam=1, iSeat=0, iOther=1;
+    NeuralOrderScope scope(eMyPlayer,SUB_DIPLOMACY_PROACTIVE);
+    for (trial=0; trial<10; ++trial) {
+        int iTurn=30+trial, actionsExecuted=0, kPlayer=0, kOther=1, iDealDur=20, iPeaceDur=10;
+        Rival rival;
+        auto pRivalDiplo=&rival;
+        struct { int last_peace_prop_turn[1][2]; } cd{};
+        auto traceCommitFail=[](int,const char*) {};
+        diplo_detail::Proposal peaceRequests[]={{true,false,false},{true,true,false}};
+        std::vector<Candidate> cands(3);
+        cands[1].id=trial<7 ? DIPLO_PROPOSE_PEACE : DIPLO_PROPOSE_DOF;
+        cands[1].x=0;
+        cands[2].id=DIPLO_PROPOSE_PEACE;
+        cands[2].x=1;
+        if (trial>=7) cands.pop_back();
+        int chosenIdx=trial==9 ? 0 : trial>=7 ? 1 : 2;
+""" + selection + peace + friend + r"""
+        assert(actionsExecuted==((trial>=4 && trial<=6) || trial==8));
+    }
+    std::cout << audit.FormatSummaryJson(0,40);
+    audit.ResetSeat(0);
+    std::cerr << audit.FormatSummaryJson(0,0);
+}
+""")
+    exe = tmp_path / "outcomes"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++14", "-I", str(tree),
+                    str(source), "-o", str(exe)], check=True)
+    proc = subprocess.run([exe], capture_output=True, text=True, check=True)
+    path = tmp_path / "audit.json"
+    path.write_text(proc.stdout)
+    info = fc_eval.parse_audit_json(path)
+    assert info["cp_leak"] == info["unhandled"] == 0
+    assert json.loads(proc.stdout)["totals"]["orders_neural"] == 9
+    expected = []
+    for i, outcome in enumerate(("no_agreement", "build_failed", "commit_failed",
+                                 "committed_still_at_war", "activated", "activated", "activated",
+                                 "no_agreement", "activated", "not_selected")):
+        if i < 7:
+            expected.append(dict(turn=30+i, rival=1, request="free", terms="none", outcome="not_selected"))
+        terms = ("none", "paid", "paid", "paid", "paid", "free", "extraction", "none", "none", "none")
+        expected.append(dict(turn=30+i, rival=1, request="paid" if i < 7 else "friendship",
+                             terms=terms[i], outcome=outcome))
+    assert info["negotiations"] == expected
+    assert fc_eval.parse_audit_json(path, seat=1).get("negotiations") is None
+    path.write_text(proc.stderr)
+    assert fc_eval.parse_audit_json(path)["negotiations"] == []
+    path.write_text('{"seat":0,"totals":{"orders_cp_leak":0}}')
+    assert fc_eval.parse_audit_json(path).get("negotiations") is None

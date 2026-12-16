@@ -983,6 +983,12 @@ struct SeatAuditTotals {
           expansion_chain() {}
 };
 
+// Observation only. These events never enter the decision context or replay state.
+struct NegotiationEvent {
+    int turn, rival;
+    std::string request, terms, outcome;
+};
+
 class OwnershipAudit {
 public:
     static OwnershipAudit& Instance() {
@@ -1022,6 +1028,14 @@ public:
         else if (actionKind == 1) ++tr.routes_int_prod;
         else if (actionKind == 2) ++tr.routes_external;
         else if (actionKind == 3) ++tr.relocates;
+    }
+
+    void RecordNegotiation(PlayerTypes ePlayer, int turn, int rival, const char* request,
+                           const char* terms, const char* outcome) {
+        if (!IsFullControlSeat(ePlayer)) return;
+        std::lock_guard<std::mutex> lock(m_mtx);
+        m_seats[static_cast<int>(ePlayer)].negotiations.push_back(
+            {turn, rival, request, terms, outcome});
     }
 
     void RecordShadowLabel(PlayerTypes ePlayer, Subsystem sub, bool disagreed) {
@@ -1334,6 +1348,21 @@ public:
                       static_cast<unsigned long long>(tr.relocates));
         out += buf;
 
+        out += "  \"negotiations\": [";
+        for (size_t i = 0; i < sd.negotiations.size(); ++i) {
+            const NegotiationEvent& e = sd.negotiations[i];
+            std::snprintf(buf, sizeof(buf), "%s{\"turn\":%d,\"rival\":%d,\"request\":",
+                          i ? "," : "", e.turn, e.rival);
+            out += buf;
+            detail::AppendJsonEscaped(out, e.request.c_str());
+            out += ",\"terms\":";
+            detail::AppendJsonEscaped(out, e.terms.c_str());
+            out += ",\"outcome\":";
+            detail::AppendJsonEscaped(out, e.outcome.c_str());
+            out += "}";
+        }
+        out += "],\n";
+
         uint64_t shTotAll = 0;
         for (int i = 0; i < static_cast<int>(SUB_COUNT); ++i) shTotAll += sh.total[i];
         if (shTotAll > 0) {
@@ -1512,6 +1541,7 @@ private:
         SubsystemStats                subs[SUB_COUNT];
         ExpansionChainStats           expansion;
         TradeTelemetryStats           trade;
+        std::vector<NegotiationEvent> negotiations;
         ShadowLabelStats              shadow;
         std::vector<TurnAuditStats>   turns;
         std::vector<AuditEventSample> leak_samples;
@@ -1523,6 +1553,7 @@ private:
             }
             expansion = ExpansionChainStats();
             trade = TradeTelemetryStats();
+            negotiations.clear();
             shadow = ShadowLabelStats();
             turns.clear();
             leak_samples.clear();

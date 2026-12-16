@@ -1791,6 +1791,16 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
         }
 
         const Candidate& chosen = cands[static_cast<size_t>(chosenIdx)];
+        // Include declined options in the denominator even for hybrid choices
+        // that bypass the neural decision recorder. Record one row per option.
+        for (const auto& option : cands) {
+            if (&option == &chosen) continue;
+            if (option.id == DIPLO_PROPOSE_PEACE || option.id == DIPLO_PROPOSE_DOF) {
+                const char* kind = option.id == DIPLO_PROPOSE_DOF ? "friendship" :
+                                   (option.x == 1 ? "paid" : "free");
+                audit.RecordNegotiation(eMyPlayer, iTurn, iOther, kind, "none", "not_selected");
+            }
+        }
         if (chosen.id == DIPLO_WAIT) {
             continue;
         }
@@ -1812,18 +1822,26 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
             const auto peaceProp = diplo_detail::FindPeaceDeal(
                 kPlayer, kOther, iDealDur, iPeaceDur, request);
             bool bPeaceMade = false;
+            const char* outcome = "no_agreement";
             if (peaceProp.valid) {
+                outcome = "build_failed";
                 CvDeal kDeal(eMyPlayer, eOther);
                 if (diplo_detail::BuildPeaceDeal(eMyPlayer, eOther, iDealDur, iPeaceDur, peaceProp, kDeal)) {
                     // Only an activated treaty may end a major war. A failed deal
                     // must never be converted into unilateral peace.
                     if (diplo_detail::CommitDeal(eMyPlayer, eOther, kDeal)) {
                         bPeaceMade = !kMyTeam.isAtWar(eOtherTeam);
+                        outcome = bPeaceMade ? "activated" : "committed_still_at_war";
                     } else {
+                        outcome = "commit_failed";
                         traceCommitFail(49, "ProposePeace");
                     }
                 }
             }
+            const char* terms = !peaceProp.valid ? "none" : peaceProp.is_extract ? "extraction" :
+                                peaceProp.is_paid ? "paid" : "free";
+            audit.RecordNegotiation(eMyPlayer, iTurn, iOther, request.is_paid ? "paid" : "free",
+                                    terms, outcome);
             audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE,
                                        request.is_paid ? "FC::Diplo::ProposePaidPeace" : "FC::Diplo::ProposePeace",
                                        bPeaceMade, iTurn);
@@ -1913,10 +1931,13 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
             }
         } else if (chosen.id == DIPLO_PROPOSE_DOF) {
             bool bOk = false;
+            const char* outcome = "already_active";
             if (!pRivalDiplo->IsDoFAccepted(eMyPlayer)) {
                 pRivalDiplo->DoFromUIDiploEvent(eMyPlayer, FROM_UI_DIPLO_EVENT_HUMAN_DISCUSSION_WORK_WITH_US, 0, 0);
                 bOk = pRivalDiplo->IsDoFAccepted(eMyPlayer);
+                outcome = bOk ? "activated" : "no_agreement";
             }
+            audit.RecordNegotiation(eMyPlayer, iTurn, iOther, "friendship", "none", outcome);
             audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE, "FC::Diplo::ProposeDoF", bOk, iTurn);
             if (bOk) ++actionsExecuted;
         } else if (chosen.id == DIPLO_PROPOSE_EMBASSY) {
