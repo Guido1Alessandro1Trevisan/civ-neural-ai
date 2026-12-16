@@ -4620,3 +4620,31 @@ def test_map_collapse_blocks_scaling_even_with_healthy_pooled_combat(map_name):
     rows[-4]["cap_lost"] = False
     rows[-4]["shaping_score"] = 1.
     assert fc_eval.compute_reward_quality_and_routing(rows)["recommended_track"] == "scale_up"
+
+
+def test_deity_anchor_excludes_competing_non_prince_chunks() -> None:
+    """A full non-Prince quota of Emperor games must be impossible in this stage."""
+    import fc_online_actor_worker as actor
+
+    scheduler = online_rl.CurriculumScheduler(initial_stage="deity_anchor")
+    for wr in (0.0, 1.0):
+        mix = scheduler.update(prince_wr=wr, emperor_wr=wr, king_wr=wr)
+        assert mix.stage == "deity_anchor"
+        assert mix.difficulty_weights["deity"] == pytest.approx(.8)
+        spec = json.loads(mix.to_mix_spec_json())
+        for groups in (4, 8, 10, 14):
+            jobs = actor.build_jobs_from_mix_spec(
+                spec, total_games=8 * groups, group_k=8, seed_start=2153001, map_shard=3,
+            )
+            anchors = [j for j in jobs if j["difficulty"] == "prince"]
+            assert len(anchors) == 8 * math.ceil(.2 * groups)
+            assert all(j["map"] == "Archipelago.lua" for j in anchors)
+            target = [j for j in jobs if j["difficulty"] != "prince"]
+            assert len(target) == 8 * groups - len(anchors)
+            assert all(j["diff_id"] == 4 and j["opp_handicap"] == "HANDICAP_DEITY"
+                       for j in target)
+            assert {j["map"] for j in target} == {"Pangaea.lua", "Continents.lua", "Archipelago.lua"}
+            for seed in {j["seed"] for j in target}:
+                replicas = [j for j in target if j["seed"] == seed]
+                assert len({j["fc_seed"] for j in replicas}) == len(replicas) == 8
+                assert sorted(j["temp"] for j in replicas) == sorted([.15, .22, .28, .35] * 2)

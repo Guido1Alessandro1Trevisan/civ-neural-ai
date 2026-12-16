@@ -2502,3 +2502,10 @@ def test_gate_rejects_skipping_empty_stream_engine_hashes(monkeypatch):
     monkeypatch.setattr(online_rl, "verify_stream_engine_hashes",
                         lambda hashes, pin: verify({k: v for k, v in hashes.items() if v}, pin))
     assert "accepted unverified streaming engine" in gate.check_online_partitions()["reasons"]
+
+
+def test_gate_rejects_emperor_competition_in_deity_anchor(monkeypatch):
+    scheduler = online_rl.CurriculumScheduler
+    monkeypatch.setitem(scheduler.STAGE_TARGET_WEIGHTS, "deity_anchor",
+                        scheduler.STAGE_TARGET_WEIGHTS["emperor_deity"])
+    assert "non-anchor games must be Deity" in gate.check_online_partitions()["reasons"]

@@ -2113,7 +2113,7 @@ def check_dagger_row_budgets() -> Dict[str, Any]:
 
 
 def check_online_partitions() -> Dict[str, Any]:
-    """Exercise the 12-worker, K=4 batch configuration with two groups per host."""
+    """Check engine provenance, the K=8 Deity curriculum and K=4 map partitioning."""
     reasons = []
     expected = "a" * 64
     try:
@@ -2126,6 +2126,18 @@ def check_online_partitions() -> Dict[str, Any]:
         except RuntimeError:
             continue
         reasons.append("accepted unverified streaming engine")
+    # Check actual actor assignments. The streaming collector shares a single
+    # non-Prince quota across all other difficulties, regardless of weights.
+    scheduler = online_rl.CurriculumScheduler(initial_stage="deity_anchor")
+    planned = worker.build_jobs_from_mix_spec(
+        json.loads(scheduler.to_mix_spec_json()), total_games=80, group_k=8,
+        seed_start=2153001, map_shard=0,
+    )
+    if sum(j["difficulty"] == "prince" and j["map"] == "Archipelago.lua" for j in planned) != 16:
+        reasons.append("missing peaceful Prince anchor")
+    if sum(j["difficulty"] == "deity" and j["diff_id"] == 4 and
+           j["opp_handicap"] == "HANDICAP_DEITY" for j in planned) != 64 or len(planned) != 80:
+        reasons.append("non-anchor games must be Deity")
     spec = {"difficulty_weights": {"king": 1.0}, "peaceful_archipelago_share": 0.0,
             "map_weights": {"Archipelago": .34, "Continents": .33, "Pangaea": .33}}
     seen = set()

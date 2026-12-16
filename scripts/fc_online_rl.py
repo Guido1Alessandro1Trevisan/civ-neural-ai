@@ -2540,7 +2540,7 @@ def check_budget_guard(
 class CurriculumMix:
     """Normalized difficulty + map + peaceful Archipelago preservation mix."""
 
-    stage: str  # "prince_king" | "king_emperor" | "emperor_deity"
+    stage: str  # CurriculumScheduler.VALID_STAGES
     difficulty_weights: Dict[str, float]
     map_weights: Dict[str, float]
     peaceful_archipelago_share: float
@@ -2623,7 +2623,7 @@ class CurriculumScheduler:
 
     STAGE_ORDER: Tuple[str, ...] = ("prince_king", "king_emperor", "emperor_deity")
     DIFFICULTY_KEYS: Tuple[str, ...] = ("prince", "king", "emperor", "immortal", "deity")
-    VALID_STAGES: Tuple[str, ...] = ("prince_king", "king_breakthrough", "king_push", "king_only", "king_emperor", "emperor_immortal", "emperor_deity", "all4_balanced")
+    VALID_STAGES: Tuple[str, ...] = ("prince_king", "king_breakthrough", "king_push", "king_only", "king_emperor", "emperor_immortal", "emperor_deity", "deity_anchor", "all4_balanced")
 
     STAGE_TARGET_WEIGHTS: Dict[str, Dict[str, float]] = {
         "prince_king": {"prince": 0.60, "king": 0.40, "emperor": 0.00, "deity": 0.00},
@@ -2633,6 +2633,9 @@ class CurriculumScheduler:
         "king_emperor": {"prince": 0.20, "king": 0.48, "emperor": 0.32, "deity": 0.00},
         "emperor_immortal": {"prince": 0.20, "king": 0.00, "emperor": 0.35, "immortal": 0.35, "deity": 0.10},
         "emperor_deity": {"prince": 0.20, "king": 0.00, "emperor": 0.40, "deity": 0.40},
+        # Opt-in fixed mix. Fast Emperor completions cannot fill the entire
+        # non-Prince stream quota before the first Deity group arrives.
+        "deity_anchor": {"prince": 0.20, "king": 0.00, "emperor": 0.00, "deity": 0.80},
         "all4_balanced": {"prince": 0.35, "king": 0.25, "emperor": 0.20, "deity": 0.20},
     }
 
@@ -11063,7 +11066,7 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         "--curriculum-stage",
         choices=CurriculumScheduler.VALID_STAGES,
         default="prince_king",
-        help="Initial curriculum stage (prince_king, king_breakthrough, king_emperor, emperor_deity, or all4_balanced)",
+        help="Initial curriculum stage. deity_anchor pins Deity opponents outside the peaceful Prince anchor.",
     )
     parser.add_argument("--baseline-id", default=DEFAULT_BASELINE_ID)
     parser.add_argument("--update-interval-sec", type=float, default=360.0)
