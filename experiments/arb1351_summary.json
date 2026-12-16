@@ -1,0 +1,397 @@
+{
+  "stage": "Tested offline",
+  "verdict": "NO-PROMOTE",
+  "new_worker_usd": 0,
+  "code_sha": "43a2d20123d4edf81d4e5f3d379e86c560ca186a",
+  "alarm": {
+    "trigger": {
+      "n": 540,
+      "switches": 169,
+      "control": 110,
+      "wins": 115,
+      "gains": 7,
+      "losses": 2,
+      "saved": 19,
+      "dropped": 3,
+      "lift_pp": 0.9259259259259259,
+      "oracle_pp": 1.2962962962962963,
+      "net_saves_per_switch": 0.09467455621301775
+    },
+    "always": {
+      "n": 540,
+      "switches": 540,
+      "control": 110,
+      "wins": 107,
+      "gains": 39,
+      "losses": 42,
+      "saved": 77,
+      "dropped": 47,
+      "lift_pp": -0.5555555555555556,
+      "oracle_pp": 7.222222222222222,
+      "net_saves_per_switch": 0.05555555555555555
+    },
+    "emperor": {
+      "trigger": {
+        "n": 360,
+        "switches": 114,
+        "control": 99,
+        "wins": 103,
+        "gains": 6,
+        "losses": 2,
+        "saved": 14,
+        "dropped": 2,
+        "lift_pp": 1.1111111111111112,
+        "oracle_pp": 1.6666666666666667,
+        "net_saves_per_switch": 0.10526315789473684
+      },
+      "first36": {
+        "n": 36,
+        "switches": 10,
+        "control": 11,
+        "wins": 11,
+        "gains": 0,
+        "losses": 0,
+        "saved": 1,
+        "dropped": 0,
+        "lift_pp": 0.0,
+        "oracle_pp": 0.0,
+        "net_saves_per_switch": 0.1
+      },
+      "always": {
+        "n": 360,
+        "switches": 360,
+        "control": 99,
+        "wins": 96,
+        "gains": 33,
+        "losses": 36,
+        "saved": 47,
+        "dropped": 27,
+        "lift_pp": -0.8333333333333334,
+        "oracle_pp": 9.166666666666666,
+        "net_saves_per_switch": 0.05555555555555555
+      }
+    },
+    "immortal": {
+      "trigger": {
+        "n": 180,
+        "switches": 55,
+        "control": 11,
+        "wins": 12,
+        "gains": 1,
+        "losses": 0,
+        "saved": 5,
+        "dropped": 1,
+        "lift_pp": 0.5555555555555556,
+        "oracle_pp": 0.5555555555555556,
+        "net_saves_per_switch": 0.07272727272727272
+      },
+      "first36": {
+        "n": 36,
+        "switches": 11,
+        "control": 1,
+        "wins": 1,
+        "gains": 0,
+        "losses": 0,
+        "saved": 2,
+        "dropped": 0,
+        "lift_pp": 0.0,
+        "oracle_pp": 0.0,
+        "net_saves_per_switch": 0.18181818181818182
+      },
+      "always": {
+        "n": 180,
+        "switches": 180,
+        "control": 11,
+        "wins": 11,
+        "gains": 6,
+        "losses": 6,
+        "saved": 30,
+        "dropped": 20,
+        "lift_pp": 0.0,
+        "oracle_pp": 3.3333333333333335,
+        "net_saves_per_switch": 0.05555555555555555
+      }
+    },
+    "passed": false
+  },
+  "race": {
+    "race": {
+      "all": {
+        "starts": 1404,
+        "eligible": 858,
+        "switches": 551,
+        "control": 254,
+        "selected": 267,
+        "lift_pp": 0.9259259259259259,
+        "gains": 78,
+        "losses": 65,
+        "informative": 155,
+        "accuracy": 0.6
+      },
+      "emperor": {
+        "starts": 702,
+        "eligible": 491,
+        "switches": 316,
+        "control": 184,
+        "selected": 202,
+        "lift_pp": 2.5641025641025643,
+        "gains": 57,
+        "losses": 39,
+        "informative": 107,
+        "accuracy": 0.5654205607476636
+      },
+      "emperor_first36": {
+        "starts": 36,
+        "eligible": 22,
+        "switches": 10,
+        "control": 6,
+        "selected": 7,
+        "lift_pp": 2.7777777777777777,
+        "gains": 1,
+        "losses": 0,
+        "informative": 1,
+        "accuracy": 1.0
+      },
+      "immortal": {
+        "starts": 702,
+        "eligible": 367,
+        "switches": 235,
+        "control": 70,
+        "selected": 65,
+        "lift_pp": -0.7122507122507122,
+        "gains": 21,
+        "losses": 26,
+        "informative": 48,
+        "accuracy": 0.6770833333333334
+      },
+      "immortal_first36": {
+        "starts": 36,
+        "eligible": 8,
+        "switches": 6,
+        "control": 4,
+        "selected": 4,
+        "lift_pp": 0.0,
+        "gains": 1,
+        "losses": 1,
+        "informative": 1,
+        "accuracy": 0.0
+      }
+    },
+    "binary": {
+      "all": {
+        "starts": 1404,
+        "eligible": 858,
+        "switches": 567,
+        "control": 254,
+        "selected": 259,
+        "lift_pp": 0.3561253561253561,
+        "gains": 84,
+        "losses": 79,
+        "informative": 155,
+        "accuracy": 0.5806451612903226
+      },
+      "emperor": {
+        "starts": 702,
+        "eligible": 491,
+        "switches": 330,
+        "control": 184,
+        "selected": 195,
+        "lift_pp": 1.566951566951567,
+        "gains": 59,
+        "losses": 48,
+        "informative": 107,
+        "accuracy": 0.5467289719626168
+      },
+      "emperor_first36": {
+        "starts": 36,
+        "eligible": 22,
+        "switches": 11,
+        "control": 6,
+        "selected": 8,
+        "lift_pp": 5.555555555555555,
+        "gains": 2,
+        "losses": 0,
+        "informative": 1,
+        "accuracy": 1.0
+      },
+      "immortal": {
+        "starts": 702,
+        "eligible": 367,
+        "switches": 237,
+        "control": 70,
+        "selected": 64,
+        "lift_pp": -0.8547008547008547,
+        "gains": 25,
+        "losses": 31,
+        "informative": 48,
+        "accuracy": 0.65625
+      },
+      "immortal_first36": {
+        "starts": 36,
+        "eligible": 8,
+        "switches": 6,
+        "control": 4,
+        "selected": 4,
+        "lift_pp": 0.0,
+        "gains": 2,
+        "losses": 2,
+        "informative": 1,
+        "accuracy": 0.0
+      }
+    },
+    "shuffled": {
+      "all": {
+        "starts": 1404,
+        "eligible": 858,
+        "switches": 553,
+        "control": 254,
+        "selected": 263,
+        "lift_pp": 0.6410256410256411,
+        "gains": 77,
+        "losses": 68,
+        "informative": 155,
+        "accuracy": 0.6075268817204301
+      },
+      "emperor": {
+        "starts": 702,
+        "eligible": 491,
+        "switches": 316,
+        "control": 184,
+        "selected": 195,
+        "lift_pp": 1.566951566951567,
+        "gains": 55,
+        "losses": 44,
+        "informative": 107,
+        "accuracy": 0.5716510903426791
+      },
+      "emperor_first36": {
+        "starts": 36,
+        "eligible": 22,
+        "switches": 12,
+        "control": 6,
+        "selected": 7,
+        "lift_pp": 2.7777777777777777,
+        "gains": 1,
+        "losses": 0,
+        "informative": 1,
+        "accuracy": 1.0
+      },
+      "immortal": {
+        "starts": 702,
+        "eligible": 367,
+        "switches": 237,
+        "control": 70,
+        "selected": 68,
+        "lift_pp": -0.2849002849002849,
+        "gains": 22,
+        "losses": 24,
+        "informative": 48,
+        "accuracy": 0.6875
+      },
+      "immortal_first36": {
+        "starts": 36,
+        "eligible": 8,
+        "switches": 5,
+        "control": 4,
+        "selected": 5,
+        "lift_pp": 2.7777777777777777,
+        "gains": 1,
+        "losses": 0,
+        "informative": 1,
+        "accuracy": 0.0
+      }
+    },
+    "passed": false
+  },
+  "checks": {
+    "alarm": {
+      "gains": 7,
+      "losses": 2,
+      "interval_pp": [
+        -0.18518518518518517,
+        2.037037037037037
+      ],
+      "mcnemar_p": 0.1796875
+    },
+    "race": {
+      "race": {
+        "gains": 78,
+        "losses": 65,
+        "interval_pp": [
+          -0.7122507122507122,
+          2.5641025641025643
+        ],
+        "mcnemar_p": 0.31562489744334127,
+        "accuracy": 0.6,
+        "informative": 155,
+        "split": {
+          "emperor_capture_1": 31,
+          "emperor_capture_-1": 16,
+          "emperor_both_kept_-1": 23,
+          "emperor_both_kept_1": 26,
+          "immortal_both_kept_-1": 7,
+          "immortal_capture_1": 14,
+          "immortal_capture_-1": 19,
+          "immortal_both_kept_1": 7
+        }
+      },
+      "binary": {
+        "gains": 84,
+        "losses": 79,
+        "interval_pp": [
+          -1.4245014245014245,
+          2.1367521367521367
+        ],
+        "mcnemar_p": 0.7541603898054382,
+        "accuracy": 0.5806451612903226,
+        "informative": 155,
+        "split": {
+          "emperor_capture_1": 34,
+          "emperor_capture_-1": 22,
+          "emperor_both_kept_-1": 26,
+          "emperor_both_kept_1": 25,
+          "immortal_both_kept_-1": 10,
+          "immortal_capture_-1": 21,
+          "immortal_capture_1": 16,
+          "immortal_both_kept_1": 9
+        }
+      },
+      "shuffled": {
+        "gains": 77,
+        "losses": 68,
+        "interval_pp": [
+          -0.9971509971509972,
+          2.3504273504273505
+        ],
+        "mcnemar_p": 0.5065964185708862,
+        "accuracy": 0.6075268817204301,
+        "informative": 155,
+        "split": {
+          "emperor_capture_1": 31,
+          "emperor_capture_-1": 25,
+          "emperor_both_kept_-1": 19,
+          "emperor_both_kept_1": 24,
+          "immortal_capture_1": 15,
+          "immortal_capture_-1": 17,
+          "immortal_both_kept_1": 7,
+          "immortal_both_kept_-1": 7
+        }
+      }
+    }
+  },
+  "shuffle_sensitivity": {
+    "n": 40,
+    "accuracy": {
+      "median": 0.5924731182795698,
+      "low": 0.5580645161290323,
+      "high": 0.6172043010752688,
+      "at_least_observed": 13
+    },
+    "lift_pp": {
+      "median": 0.6766381766381766,
+      "low": 0.0,
+      "high": 1.6381766381766383,
+      "at_least_observed": 9
+    }
+  }
+}
