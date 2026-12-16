@@ -2324,6 +2324,17 @@ def check_credit_boundaries() -> Dict[str, Any]:
         if not bool(adv[0] > adv[-1] if complete else adv[0] < adv[-1]):
             reasons.append(f"CRN opening return mismatch complete={complete}")
 
+    # Dynamic sampling must remove a flat group from GAE normalization too.
+    ids = torch.arange(8).repeat_interleave(8)
+    seeds = ids // 4
+    score = torch.where(seeds == 0, ids.float(), 0.)
+    raw = torch.where(seeds == 0, ids.float(), 100.)
+    blended, _ = bnw_rl.compute_normalized_advantages(
+        raw, score, torch.zeros_like(ids), seeds, ids, dr_grpo=True,
+        dynamic_sampling_min_std=.02, crn_grpo_weight=.75)
+    if blended[32:].any() or not torch.allclose(blended[:32].mean(), torch.tensor(0.), atol=1e-6):
+        reasons.append("dropped group contaminates blended GAE")
+
     for win in (False, True):
         rewards = worker.compute_causal_deity_v4_turn_rewards(
             [190, 200, 210, 300], 0., cap_loss_turn=200, space_tech_turns={"rocketry_turn": 210},

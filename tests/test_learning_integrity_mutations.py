@@ -2613,3 +2613,18 @@ def test_gradient_diagnostic_counts_time_win_and_blocks_inexact_replay(monkeypat
     for bad in (np.nan, np.inf, 5e-5, 6.21):
         with pytest.raises(ValueError, match="parity"):
             diag.require_parity(bad)
+
+
+def test_gate_rejects_dropped_group_in_gae_baseline(monkeypatch):
+    original = gate.bnw_rl.compute_normalized_advantages
+
+    def contaminated(raw, *args, **kwargs):
+        if not kwargs.get("dynamic_sampling_min_std"):
+            return original(raw, *args, **kwargs)
+        # Retain the old normalization over all rows, then mask the flat group.
+        adv, stats = original(raw, *args, **dict(kwargs, dynamic_sampling_min_std=0.))
+        adv[32:] = 0.
+        return adv, stats
+
+    monkeypatch.setattr(gate.bnw_rl, "compute_normalized_advantages", contaminated)
+    assert "dropped group contaminates blended GAE" in gate.check_credit_boundaries()["reasons"]

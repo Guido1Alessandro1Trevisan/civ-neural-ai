@@ -999,3 +999,32 @@ def test_plan_midturn_revision_credits_exact_decision(agg):
     np.testing.assert_array_equal(m, [1, 0, 1, 1, 0, 1])
     np.testing.assert_allclose(r, [1 + .25*(2+.3), 0, 3+.4, 4+.5*(5+.6), 0, 6])
     np.testing.assert_allclose(a, [1.575, 0, 3.1, 6.4, 0, 5.4])
+
+
+@pytest.mark.parametrize("dr", [False, True])
+@pytest.mark.parametrize("use_mask", [False, True])
+def test_dynamic_sampling_excludes_dropped_gae_from_blended_credit(dr, use_mask):
+    # Last group is a partial seed on a sparse difficulty using global fallback.
+    ep = torch.arange(9).repeat_interleave(8)
+    seed = ep // 4
+    diff = (seed == 2).long()
+    scores = torch.where(seed == 1, 0., ep.float())
+    raw = torch.where(seed == 1, 100., ep.float())
+    live = seed != 1
+    mask = torch.empty_like(live) if use_mask else None
+
+    def replay(indices, active=None):
+        return real_rl.compute_normalized_advantages(
+            raw[indices], scores[indices], diff[indices], seed[indices], ep[indices],
+            dr_grpo=dr, crn_grpo_weight=.75, dynamic_sampling_min_std=.02,
+            pg_active_t=active, turn_t=(torch.arange(len(ep)) % 8)[indices])
+
+    actual, stats = replay(slice(None), mask)
+    expected, _ = replay(live)
+    assert stats["dynamic_sampling_dropped_groups"] == 1
+    assert not actual[~live].any()
+    if use_mask:
+        assert torch.equal(mask, live)
+    torch.testing.assert_close(actual[live], expected)
+    empty, _ = replay(~live)
+    assert torch.equal(empty, torch.zeros_like(empty))

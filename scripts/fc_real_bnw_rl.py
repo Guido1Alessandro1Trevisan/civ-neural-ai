@@ -516,21 +516,28 @@ def compute_normalized_advantages(
             std_v = torch.zeros((), device=vals.device, dtype=vals.dtype)
         return mean_v, std_v
 
-    g_mean, g_std = _weighted_mean_std(raw_f, w_f)
+    def _difficulty_advantages(active: Any) -> Any:
+        # Exclude dropped groups from both the per-difficulty baseline and
+        # the global fallback used by small, partially collected groups.
+        g_mean, g_std = _weighted_mean_std(raw_f[active], w_f[active])
 
-    diff_adv = torch.empty_like(raw_f)
-    for did_v in torch.unique(diff_l).tolist():
-        m_d = diff_l == int(did_v)
-        cnt_d = int(m_d.sum().item())
-        n_ep_d = int(torch.unique(ep_l[m_d]).numel()) if ep_l is not None else 0
-        if cnt_d >= 16 or (n_ep_d >= 2 and cnt_d >= 2):
-            a_d = raw_f[m_d]
-            mean_d, std_d = _weighted_mean_std(a_d, w_f[m_d])
-            diff_adv[m_d] = (a_d - mean_d) / (std_d + 1e-6)
-        else:
-            diff_adv[m_d] = (raw_f[m_d] - g_mean) / (g_std + 1e-6)
+        diff_adv = torch.zeros_like(raw_f)
+        for did_v in torch.unique(diff_l[active]).tolist():
+            m_d = active & (diff_l == int(did_v))
+            cnt_d = int(m_d.sum().item())
+            n_ep_d = int(torch.unique(ep_l[m_d]).numel()) if ep_l is not None else 0
+            if cnt_d >= 16 or (n_ep_d >= 2 and cnt_d >= 2):
+                a_d = raw_f[m_d]
+                mean_d, std_d = _weighted_mean_std(a_d, w_f[m_d])
+                diff_adv[m_d] = (a_d - mean_d) / (std_d + 1e-6)
+            else:
+                diff_adv[m_d] = (raw_f[m_d] - g_mean) / (g_std + 1e-6)
 
+        return diff_adv
+
+    active = torch.ones_like(raw_f, dtype=torch.bool)
     if not crn_grpo:
+        diff_adv = _difficulty_advantages(active)
         return diff_adv.clamp(-4.0, 4.0).to(dtype=raw_adv.dtype), {
             "crn_grpo_multi_ep_frac": 0.0,
             "crn_grpo_multi_ep_groups": 0,
@@ -541,7 +548,8 @@ def compute_normalized_advantages(
             "dynamic_sampling_dropped_frac": 0.0,
         }
 
-    adv = diff_adv.clone()
+    group_adv = torch.zeros_like(raw_f)
+    grouped = torch.zeros_like(active)
     group_key = diff_l * 100_000_000 + seed_l
     multi_ep_samples = 0
     multi_ep_groups = 0
@@ -611,22 +619,20 @@ def compute_normalized_advantages(
             std_ep = ep_outcomes.std(unbiased=False) if n_eps_g >= 2 else torch.zeros((), device=raw_f.device, dtype=raw_f.dtype)
             if dyn_min_std > 0.0 and float(std_ep.item()) < dyn_min_std:
                 # DAPO Dynamic Sampling: zero out degenerate zero-variance CRN groups completely
-                adv[m_g] = 0.0
+                active[m_g] = False
                 if pg_active_t is not None:
                     pg_active_t[m_g] = False
                 dropped_zero_var_groups += 1
                 dropped_zero_var_samples += cnt_g
                 continue
+            grouped[m_g] = True
             if use_dr_grpo:
                 centered_ep = ep_outcomes - mean_ep
                 dr_pending.append((m_g, ep_inv, centered_ep))
                 dr_centered_chunks.append(centered_ep)
             else:
                 grpo_ep = (ep_outcomes - mean_ep) / (std_ep + 0.10)
-                grpo_g = grpo_ep[ep_inv]
-                # Keep crit_g from turn-uniform per-difficulty GAE so intra-episode R6 events drive credit assignment!
-                crit_g = diff_adv[m_g]
-                adv[m_g] = w_grpo * grpo_g + w_crit * crit_g
+                group_adv[m_g] = grpo_ep[ep_inv]
             multi_ep_samples += cnt_g
             multi_ep_groups += 1
         else:
@@ -638,10 +644,10 @@ def compute_normalized_advantages(
         rms = float(torch.sqrt((all_c ** 2).mean().clamp(min=0.0)).item())
         dr_global_scale = max(0.25, rms)
         for m_g, ep_inv, centered_ep in dr_pending:
-            grpo_g = (centered_ep / dr_global_scale)[ep_inv]
-            crit_g = diff_adv[m_g]
-            adv[m_g] = w_grpo * grpo_g + w_crit * crit_g
+            group_adv[m_g] = (centered_ep / dr_global_scale)[ep_inv]
 
+    diff_adv = _difficulty_advantages(active)
+    adv = torch.where(grouped, w_grpo * group_adv + w_crit * diff_adv, diff_adv)
     adv = adv.clamp(-4.0, 4.0).to(dtype=raw_adv.dtype)
     stats = {
         "crn_grpo_multi_ep_frac": round(float(multi_ep_samples) / float(max(1, n)), 5),
