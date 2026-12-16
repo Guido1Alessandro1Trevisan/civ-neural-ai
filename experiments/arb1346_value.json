@@ -1,0 +1,839 @@
+{
+  "hashes": {
+    "pi_0001.cvfc": "3c9c9cf14f42e8b202b2a06c3114d141a3f782b6200916e27de123529288e870",
+    "pi_0001.cvfc.critic.pt": "65e9785ac15d6b743ca032ca1e3e185d06319534eb929393c58ea01dda1fc0a6",
+    "batch.npz": "61dae968d401159ed46cdb2c031b7eba22b41de746a448069b8a2e285d7844fb"
+  },
+  "rows": [
+    {
+      "seed": 6153002,
+      "episode": 615300204,
+      "diff": 0,
+      "split": "val",
+      "win": 1,
+      "decisions": 5801,
+      "value": 0.2731713354587555,
+      "target": 2.4026172161102295
+    },
+    {
+      "seed": 6153002,
+      "episode": 615300202,
+      "diff": 0,
+      "split": "val",
+      "win": 1,
+      "decisions": 7194,
+      "value": 0.33903396129608154,
+      "target": 2.278282880783081
+    },
+    {
+      "seed": 6153002,
+      "episode": 615300206,
+      "diff": 0,
+      "split": "val",
+      "win": 1,
+      "decisions": 7629,
+      "value": 0.4245091676712036,
+      "target": 2.2087924480438232
+    },
+    {
+      "seed": 6153002,
+      "episode": 615300200,
+      "diff": 0,
+      "split": "val",
+      "win": 1,
+      "decisions": 5900,
+      "value": 0.3443383574485779,
+      "target": 2.1840732097625732
+    },
+    {
+      "seed": 6153002,
+      "episode": 615300203,
+      "diff": 0,
+      "split": "val",
+      "win": 1,
+      "decisions": 7557,
+      "value": 0.3341701924800873,
+      "target": 2.2716152667999268
+    },
+    {
+      "seed": 6153002,
+      "episode": 615300207,
+      "diff": 0,
+      "split": "val",
+      "win": 1,
+      "decisions": 8006,
+      "value": 0.234358549118042,
+      "target": 2.3147056102752686
+    },
+    {
+      "seed": 6153002,
+      "episode": 615300201,
+      "diff": 0,
+      "split": "val",
+      "win": 1,
+      "decisions": 7678,
+      "value": 0.27367454767227173,
+      "target": 2.0824224948883057
+    },
+    {
+      "seed": 6153002,
+      "episode": 615300205,
+      "diff": 0,
+      "split": "val",
+      "win": 1,
+      "decisions": 6866,
+      "value": 0.2603079080581665,
+      "target": 2.130739688873291
+    },
+    {
+      "seed": 3953001,
+      "episode": 40395300104,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 3695,
+      "value": 0.1488630771636963,
+      "target": 0.10411698371171951
+    },
+    {
+      "seed": 3953001,
+      "episode": 40395300103,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 3640,
+      "value": 0.17056149244308472,
+      "target": 0.020181577652692795
+    },
+    {
+      "seed": 3953001,
+      "episode": 40395300106,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 3729,
+      "value": 0.08897805213928223,
+      "target": -0.13774943351745605
+    },
+    {
+      "seed": 3953001,
+      "episode": 40395300101,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 4163,
+      "value": 0.10142901539802551,
+      "target": -0.467362642288208
+    },
+    {
+      "seed": 3953001,
+      "episode": 40395300107,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 4398,
+      "value": 0.06948630511760712,
+      "target": 0.001931862672790885
+    },
+    {
+      "seed": 3953001,
+      "episode": 40395300105,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 4464,
+      "value": 0.12781566381454468,
+      "target": 0.1730344146490097
+    },
+    {
+      "seed": 3953001,
+      "episode": 40395300100,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 4264,
+      "value": 0.21074502170085907,
+      "target": 0.1801997423171997
+    },
+    {
+      "seed": 3953001,
+      "episode": 40395300102,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 2043,
+      "value": 0.12465240061283112,
+      "target": -0.3186536729335785
+    },
+    {
+      "seed": 4553005,
+      "episode": 40455300504,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 3259,
+      "value": 0.03635274991393089,
+      "target": 0.15384647250175476
+    },
+    {
+      "seed": 4553005,
+      "episode": 40455300503,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 1754,
+      "value": -0.03658042103052139,
+      "target": -0.3519936203956604
+    },
+    {
+      "seed": 4553005,
+      "episode": 40455300500,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 1541,
+      "value": 0.012907801195979118,
+      "target": -0.34761130809783936
+    },
+    {
+      "seed": 4553005,
+      "episode": 40455300505,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 1742,
+      "value": 0.08045895397663116,
+      "target": -0.3291773498058319
+    },
+    {
+      "seed": 4553005,
+      "episode": 40455300502,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 1094,
+      "value": -0.07769786566495895,
+      "target": -0.41802191734313965
+    },
+    {
+      "seed": 4553005,
+      "episode": 40455300507,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 1223,
+      "value": 0.024342648684978485,
+      "target": -0.3213867247104645
+    },
+    {
+      "seed": 4553005,
+      "episode": 40455300506,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 1791,
+      "value": 0.08311329782009125,
+      "target": -0.25403454899787903
+    },
+    {
+      "seed": 4553005,
+      "episode": 40455300501,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 1801,
+      "value": -0.05413439869880676,
+      "target": -0.3450816571712494
+    },
+    {
+      "seed": 9353003,
+      "episode": 40935300301,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 3208,
+      "value": 0.21046528220176697,
+      "target": 0.10984033346176147
+    },
+    {
+      "seed": 9353003,
+      "episode": 40935300300,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 3309,
+      "value": 0.15042078495025635,
+      "target": 0.17030544579029083
+    },
+    {
+      "seed": 9353003,
+      "episode": 40935300305,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 3164,
+      "value": 0.20893898606300354,
+      "target": 0.11437792330980301
+    },
+    {
+      "seed": 9353003,
+      "episode": 40935300306,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 3393,
+      "value": 0.22481480240821838,
+      "target": 0.16142374277114868
+    },
+    {
+      "seed": 9353003,
+      "episode": 40935300302,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 3207,
+      "value": 0.20109999179840088,
+      "target": -0.002360893413424492
+    },
+    {
+      "seed": 9353003,
+      "episode": 40935300304,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 3891,
+      "value": 0.2003937065601349,
+      "target": 0.21065910160541534
+    },
+    {
+      "seed": 9353003,
+      "episode": 40935300303,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 2257,
+      "value": 0.2503972053527832,
+      "target": -0.2320937216281891
+    },
+    {
+      "seed": 9353003,
+      "episode": 40935300307,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 2236,
+      "value": 0.15233488380908966,
+      "target": -0.4790892004966736
+    },
+    {
+      "seed": 5153005,
+      "episode": 40515300503,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 2653,
+      "value": 0.21450573205947876,
+      "target": 0.1890537589788437
+    },
+    {
+      "seed": 5153005,
+      "episode": 40515300501,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 3368,
+      "value": 0.1605747491121292,
+      "target": 0.16904306411743164
+    },
+    {
+      "seed": 5153005,
+      "episode": 40515300506,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 3015,
+      "value": 0.1735735684633255,
+      "target": 0.3360626995563507
+    },
+    {
+      "seed": 5153005,
+      "episode": 40515300502,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 2920,
+      "value": 0.17337089776992798,
+      "target": 0.16701531410217285
+    },
+    {
+      "seed": 5153005,
+      "episode": 40515300504,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 2992,
+      "value": 0.18925385177135468,
+      "target": 0.37748584151268005
+    },
+    {
+      "seed": 5153005,
+      "episode": 40515300507,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 3117,
+      "value": 0.17348019778728485,
+      "target": -0.2968302369117737
+    },
+    {
+      "seed": 5153005,
+      "episode": 40515300500,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 4030,
+      "value": 0.15181423723697662,
+      "target": 0.25806573033332825
+    },
+    {
+      "seed": 5153005,
+      "episode": 40515300505,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 3579,
+      "value": 0.14651182293891907,
+      "target": 0.24867424368858337
+    },
+    {
+      "seed": 6753006,
+      "episode": 40675300606,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 2535,
+      "value": -0.0007694531232118607,
+      "target": -0.3288469910621643
+    },
+    {
+      "seed": 6753006,
+      "episode": 40675300607,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 1898,
+      "value": 0.04249490052461624,
+      "target": -0.3841124176979065
+    },
+    {
+      "seed": 6753006,
+      "episode": 40675300604,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 1860,
+      "value": 0.11484353244304657,
+      "target": -0.27322864532470703
+    },
+    {
+      "seed": 6753006,
+      "episode": 40675300603,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 1452,
+      "value": 0.016782380640506744,
+      "target": -0.3300890624523163
+    },
+    {
+      "seed": 6753006,
+      "episode": 40675300605,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 2510,
+      "value": 0.06841802597045898,
+      "target": -0.28228434920310974
+    },
+    {
+      "seed": 6753006,
+      "episode": 40675300601,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 1924,
+      "value": 0.005786953493952751,
+      "target": -0.3639633059501648
+    },
+    {
+      "seed": 6753006,
+      "episode": 40675300600,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 1849,
+      "value": 0.033279452472925186,
+      "target": -0.4405994117259979
+    },
+    {
+      "seed": 6753006,
+      "episode": 40675300602,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 1753,
+      "value": 0.00014461949467658997,
+      "target": -0.3298361301422119
+    },
+    {
+      "seed": 5553003,
+      "episode": 40555300300,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 2208,
+      "value": 0.13023154437541962,
+      "target": -0.40833917260169983
+    },
+    {
+      "seed": 5553003,
+      "episode": 40555300307,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 3658,
+      "value": 0.07844361662864685,
+      "target": 0.12147025763988495
+    },
+    {
+      "seed": 5553003,
+      "episode": 40555300303,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 3289,
+      "value": 0.10186435282230377,
+      "target": -0.3945196270942688
+    },
+    {
+      "seed": 5553003,
+      "episode": 40555300306,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 2558,
+      "value": 0.1610669195652008,
+      "target": -0.3301723897457123
+    },
+    {
+      "seed": 5553003,
+      "episode": 40555300304,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 2500,
+      "value": 0.09023699909448624,
+      "target": -0.37100937962532043
+    },
+    {
+      "seed": 5553003,
+      "episode": 40555300301,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 3186,
+      "value": 0.12090937048196793,
+      "target": -0.3917078971862793
+    },
+    {
+      "seed": 5553003,
+      "episode": 40555300305,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 2516,
+      "value": 0.1528095304965973,
+      "target": -0.41056495904922485
+    },
+    {
+      "seed": 5553003,
+      "episode": 40555300302,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 4490,
+      "value": 0.03920446336269379,
+      "target": -0.075602687895298
+    },
+    {
+      "seed": 6953006,
+      "episode": 40695300600,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 1448,
+      "value": -0.12267899513244629,
+      "target": -0.33996012806892395
+    },
+    {
+      "seed": 6953006,
+      "episode": 40695300604,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 1475,
+      "value": -0.0972648561000824,
+      "target": -0.456409752368927
+    },
+    {
+      "seed": 6953006,
+      "episode": 40695300606,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 1536,
+      "value": 0.12216509133577347,
+      "target": -0.4592698812484741
+    },
+    {
+      "seed": 6953006,
+      "episode": 40695300607,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 1290,
+      "value": 0.07120512425899506,
+      "target": -0.41874587535858154
+    },
+    {
+      "seed": 6953006,
+      "episode": 40695300602,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 911,
+      "value": -0.11150199919939041,
+      "target": -0.3638366162776947
+    },
+    {
+      "seed": 6953006,
+      "episode": 40695300601,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 1309,
+      "value": -0.033753979951143265,
+      "target": -0.4301985800266266
+    },
+    {
+      "seed": 6953006,
+      "episode": 40695300603,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 1677,
+      "value": -0.0702771469950676,
+      "target": -0.38112011551856995
+    },
+    {
+      "seed": 6953006,
+      "episode": 40695300605,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 1348,
+      "value": -0.12696270644664764,
+      "target": -0.34917593002319336
+    },
+    {
+      "seed": 5953006,
+      "episode": 40595300604,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 1657,
+      "value": 0.08502966165542603,
+      "target": -0.3021053075790405
+    },
+    {
+      "seed": 5953006,
+      "episode": 40595300600,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 2756,
+      "value": 0.13507847487926483,
+      "target": 0.21582312881946564
+    },
+    {
+      "seed": 5953006,
+      "episode": 40595300605,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 2433,
+      "value": 0.16191691160202026,
+      "target": 0.2350318431854248
+    },
+    {
+      "seed": 5953006,
+      "episode": 40595300606,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 2439,
+      "value": 0.036544471979141235,
+      "target": 0.19686542451381683
+    },
+    {
+      "seed": 5953006,
+      "episode": 40595300607,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 3167,
+      "value": 0.10042417049407959,
+      "target": -0.21288292109966278
+    },
+    {
+      "seed": 5953006,
+      "episode": 40595300603,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 3299,
+      "value": 0.47342929244041443,
+      "target": 0.18861690163612366
+    },
+    {
+      "seed": 5953006,
+      "episode": 40595300602,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 1591,
+      "value": 0.35251718759536743,
+      "target": -0.4004512429237366
+    },
+    {
+      "seed": 5953006,
+      "episode": 40595300601,
+      "diff": 4,
+      "split": "train",
+      "win": 0,
+      "decisions": 2788,
+      "value": 0.062339335680007935,
+      "target": 0.24703821539878845
+    },
+    {
+      "seed": 2153001,
+      "episode": 40215300104,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 2909,
+      "value": 0.04535035789012909,
+      "target": 0.21967408061027527
+    },
+    {
+      "seed": 2153001,
+      "episode": 40215300106,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 3015,
+      "value": 0.12058308720588684,
+      "target": 0.03746125474572182
+    },
+    {
+      "seed": 2153001,
+      "episode": 40215300105,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 3205,
+      "value": 0.09810981899499893,
+      "target": 0.16076867282390594
+    },
+    {
+      "seed": 2153001,
+      "episode": 40215300101,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 2295,
+      "value": 0.14599017798900604,
+      "target": -0.2985946238040924
+    },
+    {
+      "seed": 2153001,
+      "episode": 40215300100,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 3728,
+      "value": 0.15122094750404358,
+      "target": 0.28840985894203186
+    },
+    {
+      "seed": 2153001,
+      "episode": 40215300107,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 3027,
+      "value": 0.12971125543117523,
+      "target": 0.2400842010974884
+    },
+    {
+      "seed": 2153001,
+      "episode": 40215300103,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 4045,
+      "value": 0.08794554322957993,
+      "target": 0.2499171793460846
+    },
+    {
+      "seed": 2153001,
+      "episode": 40215300102,
+      "diff": 4,
+      "split": "val",
+      "win": 0,
+      "decisions": 2376,
+      "value": 0.14039647579193115,
+      "target": -0.25200188159942627
+    },
+    {
+      "seed": 7753002,
+      "episode": 775300205,
+      "diff": 0,
+      "split": "train",
+      "win": 1,
+      "decisions": 6022,
+      "value": 0.44289109110832214,
+      "target": 2.1060523986816406
+    },
+    {
+      "seed": 7753002,
+      "episode": 775300200,
+      "diff": 0,
+      "split": "train",
+      "win": 1,
+      "decisions": 6116,
+      "value": 0.6769945621490479,
+      "target": 2.2519352436065674
+    },
+    {
+      "seed": 7753002,
+      "episode": 775300203,
+      "diff": 0,
+      "split": "train",
+      "win": 0,
+      "decisions": 5057,
+      "value": 0.3941182494163513,
+      "target": 0.25182366371154785
+    }
+  ]
+}
