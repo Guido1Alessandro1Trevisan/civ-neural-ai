@@ -1,0 +1,63 @@
+{
+  "stage": "Tested",
+  "verdict": "NO-PROMOTE",
+  "code_sha": "9940d059324d2d59f01404a0b451675777e3ce7d",
+  "checks": {
+    "router": 0,
+    "reader": 0,
+    "focused": 0,
+    "plan": 0,
+    "staged": 0,
+    "gate1": 0,
+    "gate0": 0,
+    "parity": 0
+  },
+  "pricing": "Bug #407. At fixed legality, varying private willingness changed staged resource asks from 7 to 3 GPT to absent, and canonical asks from 7 to 4 to absent. Resource trades, war bribes and canonical access sales now rotate legal quotes by public turn. All three compiled probes passed 45 cases each. Actual acceptance rates remain unknown.",
+  "price_replay": {
+    "starts": 36,
+    "covered": 13,
+    "menus": 31,
+    "max_error": 6.198883056640625e-06,
+    "higher_in_both": [
+      13,
+      13,
+      13,
+      13,
+      13,
+      13,
+      13,
+      13,
+      13,
+      13,
+      13
+    ],
+    "uniform_expected": 6.5,
+    "p_upper": 0.0001220703125,
+    "original_sales": 13,
+    "incumbent_choices": [
+      {
+        "0": 0,
+        "3": 0,
+        "7": 13
+      },
+      {
+        "0": 0,
+        "3": 0,
+        "7": 13
+      }
+    ],
+    "passed": true
+  },
+  "recount": {
+    "menus": 31,
+    "openings": 13,
+    "wins": 13,
+    "minimum_margin": 0.5092074871063232,
+    "tail": 1,
+    "draws": 8192
+  },
+  "peace": "Bug #408. The private peace reply changed one available request to none. All three trees now expose legal free and paid requests before obtaining the reply. A free request cannot pay. Separate probes passed 48 pairs per tree with surrender extraction excluded. Live treaty outcomes pending.",
+  "new_worker_usd": 0,
+  "new_games": 0,
+  "full_verification": "pending"
+}
