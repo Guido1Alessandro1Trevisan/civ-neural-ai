@@ -1,0 +1,395 @@
+{
+  "code_sha": "781532bd2e9aaec07d34bfd6ff3e7f7fb2445e32",
+  "stage": "Tested locally",
+  "verdict": "NO-PROMOTE",
+  "worker_usd": 0,
+  "faith": {
+    "n": 36,
+    "orders": {
+      "UNIT_SETTLER": 22,
+      "UNIT_WORKER": 14
+    },
+    "pantheons": [
+      2,
+      36
+    ],
+    "gained": 34,
+    "lost": 0,
+    "beliefs": [
+      {
+        "BELIEF_SUN_GOD": 2
+      },
+      {
+        "BELIEF_SUN_GOD": 36
+      }
+    ],
+    "t50": {
+      "policies": [
+        135,
+        138
+      ],
+      "cities": [
+        81,
+        72
+      ],
+      "population": [
+        235,
+        222
+      ],
+      "workers": [
+        71,
+        68
+      ],
+      "improved_plots": [
+        206,
+        182
+      ],
+      "science": [
+        378,
+        369
+      ],
+      "military_units": [
+        101,
+        97
+      ],
+      "capital_lost": [
+        2,
+        1
+      ]
+    },
+    "passed": false,
+    "by_map": {
+      "Pangaea": {
+        "n": 12,
+        "orders": {
+          "UNIT_SETTLER": 10,
+          "UNIT_WORKER": 2
+        },
+        "pantheons": [
+          1,
+          12
+        ],
+        "gained": 11,
+        "lost": 0,
+        "beliefs": [
+          {
+            "BELIEF_SUN_GOD": 1
+          },
+          {
+            "BELIEF_SUN_GOD": 12
+          }
+        ],
+        "t50": {
+          "policies": [
+            43,
+            45
+          ],
+          "cities": [
+            29,
+            27
+          ],
+          "population": [
+            79,
+            83
+          ],
+          "workers": [
+            21,
+            15
+          ],
+          "improved_plots": [
+            60,
+            50
+          ],
+          "science": [
+            115,
+            119
+          ],
+          "military_units": [
+            31,
+            33
+          ],
+          "capital_lost": [
+            1,
+            0
+          ]
+        }
+      },
+      "Continents": {
+        "n": 12,
+        "orders": {
+          "UNIT_WORKER": 5,
+          "UNIT_SETTLER": 7
+        },
+        "pantheons": [
+          0,
+          12
+        ],
+        "gained": 12,
+        "lost": 0,
+        "beliefs": [
+          {},
+          {
+            "BELIEF_SUN_GOD": 12
+          }
+        ],
+        "t50": {
+          "policies": [
+            45,
+            45
+          ],
+          "cities": [
+            25,
+            21
+          ],
+          "population": [
+            78,
+            68
+          ],
+          "workers": [
+            20,
+            22
+          ],
+          "improved_plots": [
+            62,
+            53
+          ],
+          "science": [
+            131,
+            124
+          ],
+          "military_units": [
+            33,
+            28
+          ],
+          "capital_lost": [
+            1,
+            1
+          ]
+        }
+      },
+      "Archipelago": {
+        "n": 12,
+        "orders": {
+          "UNIT_SETTLER": 5,
+          "UNIT_WORKER": 7
+        },
+        "pantheons": [
+          1,
+          12
+        ],
+        "gained": 11,
+        "lost": 0,
+        "beliefs": [
+          {
+            "BELIEF_SUN_GOD": 1
+          },
+          {
+            "BELIEF_SUN_GOD": 12
+          }
+        ],
+        "t50": {
+          "policies": [
+            47,
+            48
+          ],
+          "cities": [
+            27,
+            24
+          ],
+          "population": [
+            78,
+            71
+          ],
+          "workers": [
+            30,
+            31
+          ],
+          "improved_plots": [
+            84,
+            79
+          ],
+          "science": [
+            132,
+            126
+          ],
+          "military_units": [
+            37,
+            36
+          ],
+          "capital_lost": [
+            0,
+            0
+          ]
+        }
+      }
+    }
+  },
+  "readout": {
+    "train": {
+      "n": [
+        36,
+        28
+      ],
+      "both": 28,
+      "neither": 0,
+      "parity": 1.52587890625e-05,
+      "champion": {
+        "hits": [
+          0,
+          8
+        ],
+        "rates": [
+          0.0,
+          0.2857142857142857
+        ],
+        "balanced": 0.14285714285714285,
+        "joint": 0
+      },
+      "world": {
+        "hits": [
+          6,
+          13
+        ],
+        "rates": [
+          0.16666666666666666,
+          0.4642857142857143
+        ],
+        "balanced": 0.31547619047619047,
+        "joint": 1
+      },
+      "action": {
+        "hits": [
+          36,
+          28
+        ],
+        "rates": [
+          1.0,
+          1.0
+        ],
+        "balanced": 1.0,
+        "joint": 28
+      },
+      "null": {
+        "hits": [
+          5,
+          1
+        ],
+        "rates": [
+          0.1388888888888889,
+          0.03571428571428571
+        ],
+        "balanced": 0.0873015873015873,
+        "joint": 1
+      },
+      "passed": true
+    },
+    "test": {
+      "n": [
+        35,
+        23
+      ],
+      "both": 22,
+      "neither": 0,
+      "parity": 1.3589859008789062e-05,
+      "champion": {
+        "hits": [
+          0,
+          2
+        ],
+        "rates": [
+          0.0,
+          0.08695652173913043
+        ],
+        "balanced": 0.043478260869565216,
+        "joint": 0
+      },
+      "world": {
+        "hits": [
+          2,
+          10
+        ],
+        "rates": [
+          0.05714285714285714,
+          0.43478260869565216
+        ],
+        "balanced": 0.24596273291925466,
+        "joint": 0
+      },
+      "action": {
+        "hits": [
+          35,
+          23
+        ],
+        "rates": [
+          1.0,
+          1.0
+        ],
+        "balanced": 1.0,
+        "joint": 22
+      },
+      "null": {
+        "hits": [
+          5,
+          0
+        ],
+        "rates": [
+          0.14285714285714285,
+          0.0
+        ],
+        "balanced": 0.07142857142857142,
+        "joint": 0
+      },
+      "passed": true
+    }
+  },
+  "specificity": {
+    "parity": 2.0503997802734375e-05,
+    "passed": false,
+    "research": {
+      "adam_first": [
+        34,
+        35
+      ],
+      "selected": [
+        381,
+        381
+      ],
+      "selected_starts": 35,
+      "retained": [
+        0,
+        12
+      ],
+      "retained_starts": 1
+    },
+    "production": {
+      "adam_first": [
+        16,
+        23
+      ],
+      "selected": [
+        92,
+        98
+      ],
+      "selected_starts": 8,
+      "retained": [
+        285,
+        617
+      ],
+      "retained_starts": 36
+    }
+  },
+  "checks": {
+    "router": 0,
+    "frontier_plan": 0,
+    "focused": 0,
+    "plan": 0,
+    "staged": 0,
+    "gate1": 0,
+    "faith": 0,
+    "roll": 0,
+    "independent": 0,
+    "readout": 0,
+    "gate0": 0,
+    "specificity": 0
+  }
+}
