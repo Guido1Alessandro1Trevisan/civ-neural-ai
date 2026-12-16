@@ -1,0 +1,115 @@
+{
+  "stage": "Tested",
+  "verdict": "NO-PROMOTE",
+  "code_sha": "29de156c86ca1c3a249d8e8de4fa4812566d7e52",
+  "checks": {
+    "router": 0,
+    "reader": 0,
+    "focused": 0,
+    "plan": 0,
+    "verified": 0,
+    "staged": 0,
+    "gate1": 0,
+    "gate0": 0,
+    "parity": 0
+  },
+  "regression": "Bug #409. With 3, 6 and 10 GPT legal, T30, T33 and T36 each showed 3 GPT in all three compiled policy probes. The fix advances one slot per retry on lists divisible by three. Each tree passed 2,970 fixed-menu schedules. No cooldown or rival response changed.",
+  "calendar": {
+    "panels": {
+      "1349": {
+        "immediate": {
+          "early_losses": 11,
+          "control": 0,
+          "treatment": 9,
+          "one_or_more": 11
+        },
+        "delayed": {
+          "early_losses": 11,
+          "control": 0,
+          "treatment": 9,
+          "one_or_more": 11
+        }
+      },
+      "1312": {
+        "immediate": {
+          "early_losses": 20,
+          "control": 0,
+          "treatment": 16,
+          "one_or_more": 18
+        },
+        "delayed": {
+          "early_losses": 20,
+          "control": 0,
+          "treatment": 15,
+          "one_or_more": 18
+        }
+      },
+      "1328": {
+        "immediate": {
+          "early_losses": 11,
+          "control": 0,
+          "treatment": 9,
+          "one_or_more": 11
+        },
+        "delayed": {
+          "early_losses": 11,
+          "control": 0,
+          "treatment": 6,
+          "one_or_more": 11
+        }
+      },
+      "1335": {
+        "immediate": {
+          "early_losses": 11,
+          "control": 0,
+          "treatment": 8,
+          "one_or_more": 11
+        },
+        "delayed": {
+          "early_losses": 11,
+          "control": 0,
+          "treatment": 8,
+          "one_or_more": 10
+        }
+      },
+      "1342": {
+        "immediate": {
+          "early_losses": 17,
+          "control": 0,
+          "treatment": 14,
+          "one_or_more": 16
+        },
+        "delayed": {
+          "early_losses": 17,
+          "control": 0,
+          "treatment": 14,
+          "one_or_more": 16
+        }
+      }
+    },
+    "passed": true
+  },
+  "funds": {
+    "sources": 36,
+    "episodes": 192,
+    "counts": {
+      "war": 84,
+      "complete": 64,
+      "cash": 24,
+      "income": 2,
+      "both": 0
+    },
+    "coverage": {
+      "war": 0.5104166666666666,
+      "complete": 0.40625,
+      "cash": 0.18055555555555555,
+      "income": 0.006944444444444444,
+      "both": 0.0
+    },
+    "passed": false
+  },
+  "new_worker_usd": 0,
+  "new_games": 0,
+  "frontier": "Pending rebuild",
+  "archive_only": true
+}
