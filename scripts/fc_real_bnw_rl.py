@@ -786,27 +786,20 @@ def build_stratified_seed_val_split(
                     stratified_used = True
                     continue
             val_seeds.update(rng_sp.choice(pool_d, size=min(k_d, int(pool_d.size)), replace=False).tolist())
-        # Ensure at least 1 positive seed overall when outcome labels have both classes
-        if seed_pos_flags is not None and len(pos_seed_set) > 0 and len(pos_seed_set) < n_uniq:
-            has_pos = any(s in pos_seed_set for s in val_seeds)
-            has_neg = any(s not in pos_seed_set for s in val_seeds)
-            if not has_pos and len(val_seeds) >= 2:
-                # Swap one seed from a difficulty that contains a positive seed
-                pos_candidates = [int(s) for s in uniq_seeds[seed_pos_flags].tolist() if int(s) not in val_seeds]
-                if pos_candidates:
-                    p_pick = int(rng_sp.choice(np.asarray(pos_candidates, dtype=np.int64)))
-                    p_diff = int(seed_diffs[np.flatnonzero(uniq_seeds == p_pick)[0]])
-                    same_d_val = [s for s in val_seeds if int(seed_diffs[np.flatnonzero(uniq_seeds == s)[0]]) == p_diff]
-                    drop_s = int(same_d_val[0]) if same_d_val else int(sorted(val_seeds)[0])
-                    val_seeds.discard(drop_s)
-                    val_seeds.add(p_pick)
-                    stratified_used = True
-            elif not has_neg and len(val_seeds) >= 2:
-                neg_candidates = [int(s) for s in uniq_seeds[~seed_pos_flags].tolist() if int(s) not in val_seeds]
-                if neg_candidates:
-                    n_pick = int(rng_sp.choice(np.asarray(neg_candidates, dtype=np.int64)))
-                    val_seeds.discard(int(sorted(val_seeds)[0]))
-                    val_seeds.add(n_pick)
+        # Balance outcomes only within the allocated difficulty slots. Moving
+        # a singleton difficulty into validation would remove its entire
+        # curriculum contribution from both the actor and critic updates.
+        if seed_pos_flags is not None and len(val_seeds) >= 2:
+            held = np.isin(uniq_seeds, list(val_seeds))
+            held_flags = seed_pos_flags[held]
+            if held_flags.all() or not held_flags.any():
+                eligible = (~held & (seed_pos_flags != held_flags[0])
+                            & np.isin(seed_diffs, seed_diffs[held]))
+                if eligible.any():
+                    pick = int(rng_sp.choice(np.flatnonzero(eligible)))
+                    drop = int(np.flatnonzero(held & (seed_diffs == seed_diffs[pick]))[0])
+                    val_seeds.remove(int(uniq_seeds[drop]))
+                    val_seeds.add(int(uniq_seeds[pick]))
                     stratified_used = True
         diff_stratified_used = True
     elif seed_pos_flags is not None and n_val_s >= 2:

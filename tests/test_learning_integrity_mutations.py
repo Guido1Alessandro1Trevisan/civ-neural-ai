@@ -2509,3 +2509,16 @@ def test_gate_rejects_emperor_competition_in_deity_anchor(monkeypatch):
     monkeypatch.setitem(scheduler.STAGE_TARGET_WEIGHTS, "deity_anchor",
                         scheduler.STAGE_TARGET_WEIGHTS["emperor_deity"])
     assert "non-anchor games must be Deity" in gate.check_online_partitions()["reasons"]
+
+
+def test_gate_rejects_validation_taking_sole_prince_opening(monkeypatch):
+    learner = pytest.importorskip("fc_real_bnw_rl")
+    original = learner.build_stratified_seed_val_split
+
+    def force_anchor_into_validation(seeds, **kwargs):
+        train, val, info = original(seeds, **kwargs)
+        anchor = kwargs["diff_ids"] == 0
+        return train[~anchor[train]], np.union1d(val, np.flatnonzero(anchor)), info
+
+    monkeypatch.setattr(learner, "build_stratified_seed_val_split", force_anchor_into_validation)
+    assert "validation removed or split the sole Prince opening" in gate.check_online_partitions()["reasons"]

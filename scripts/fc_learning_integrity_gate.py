@@ -2138,6 +2138,15 @@ def check_online_partitions() -> Dict[str, Any]:
     if sum(j["difficulty"] == "deity" and j["diff_id"] == 4 and
            j["opp_handicap"] == "HANDICAP_DEITY" for j in planned) != 64 or len(planned) != 80:
         reasons.append("non-anchor games must be Deity")
+    if bnw_rl is not None:
+        # A capped batch can contain only one Prince opening, with all wins.
+        seeds = np.repeat(np.arange(11), 48)
+        diffs = np.where(seeds == 0, 0, 4)
+        train, val, _ = bnw_rl.build_stratified_seed_val_split(
+            seeds, val_frac=.15, rng_seed=42, official_outcome=(diffs == 0), diff_ids=diffs
+        )
+        if set(diffs[train]) != {0, 4} or set(diffs[val]) != {4} or np.intersect1d(seeds[train], seeds[val]).size:
+            reasons.append("validation removed or split the sole Prince opening")
     spec = {"difficulty_weights": {"king": 1.0}, "peaceful_archipelago_share": 0.0,
             "map_weights": {"Archipelago": .34, "Continents": .33, "Pangaea": .33}}
     seen = set()

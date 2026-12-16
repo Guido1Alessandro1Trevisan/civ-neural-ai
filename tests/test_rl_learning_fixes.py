@@ -4648,3 +4648,22 @@ def test_deity_anchor_excludes_competing_non_prince_chunks() -> None:
                 replicas = [j for j in target if j["seed"] == seed]
                 assert len({j["fc_seed"] for j in replicas}) == len(replicas) == 8
                 assert sorted(j["temp"] for j in replicas) == sorted([.15, .22, .28, .35] * 2)
+
+
+@pytest.mark.parametrize("anchor_wins", [True, False])
+def test_validation_preserves_singleton_curriculum_anchor(anchor_wins):
+    # One Prince opening and ten Deity openings. Outcome balancing must
+    # not transfer the sole opening of a difficulty to validation.
+    seeds = np.repeat(np.arange(11), 48)
+    diffs = np.where(seeds == 0, 0, 4)
+    outcomes = (diffs == (0 if anchor_wins else 4)).astype(np.float32)
+    for rng_seed in range(10):
+        train, val, info = bnw_rl.build_stratified_seed_val_split(
+            seeds, val_frac=.15, rng_seed=rng_seed, official_outcome=outcomes, diff_ids=diffs
+        )
+        assert set(diffs[train]) == {0, 4}
+        assert set(diffs[val]) == {4}
+        assert set(seeds[train]).isdisjoint(seeds[val])
+        assert info["val_n_seeds"] == 4
+        assert info["val_pos_seeds"] == (0 if anchor_wins else 4)
+        assert len(train) + len(val) == len(seeds)
