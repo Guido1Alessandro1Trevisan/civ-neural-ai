@@ -391,3 +391,50 @@ int main() {
                     "-I", str(root), "-x", "c++", "-", "-o", str(exe)],
                    input=src, text=True, check=True)
     subprocess.run([str(exe)], check=True)
+
+
+@pytest.mark.parametrize("policy", [
+    "policy", "path2_staged/wave17-bm1-criticrouter", "path2_staged/wave18-multi-victory",
+])
+def test_threat_map_loses_sight_after_disband(tmp_path, policy):
+    """A departing observer can see a ship that cannot threaten its own land tile."""
+    header = (CPP / policy / "CivFullControlUnits.h").read_text()
+    helpers = header[header.index("inline bool IsPlotRevealed("):header.index("inline bool IsUnitUsable(")]
+    methods = header[header.index("struct TurnThreatMap {"):header.index("    bool HasVisibleWarEnemyNear(")]
+    post_order = header[header.index("if (eDoneAct == ACT_DISBAND)"):
+                        header.index("if (!UnitsDetail::IsUnitMovable(pUnit))", header.index("if (eDoneAct == ACT_DISBAND)"))]
+    source = STUBS + helpers + methods + r"""};
+struct Player {
+    const CvUnit* getUnit(int) const { return nullptr; }
+} kPlayer;
+void NotifyWorldEntityDead(int,int,int) {}
+void removeObserver(TurnThreatMap& threatMap) {
+    const int ACT_DISBAND=16, eDoneAct=ACT_DISBAND, uid=1, ePlayer=0;
+    const CvUnit* pUnit=nullptr;
+    do {
+""" + post_order + r"""
+    } while(false);
+}
+int main() {
+    target = {1,true,true,true,false};
+    for (bool otherObserver : {true, false}) {
+        origin.visible = true;
+        TurnThreatMap live, fresh;
+        live.Rebuild(0,0);
+        origin.visible = otherObserver;
+        removeObserver(live);
+        live.EnsureBuilt(0,0);
+        fresh.Rebuild(0,0);
+        for (const auto* m : {&live, &fresh}) {
+            printf("%zu %d %d %d %d\n", m->unitEntries.size(), m->CountAdjEnemies(&target),
+                   m->EstimateThreat(&target,2), m->EstimateThreat(&target,3),
+                   m->EstimateNavalThreat(&target));
+        }
+    }
+}
+"""
+    exe = tmp_path / "lost_sight"
+    subprocess.run(["c++", "-std=c++11", "-x", "c++", "-", "-o", exe],
+                   input=source, text=True, check=True)
+    rows = subprocess.check_output([exe], text=True).splitlines()
+    assert rows == ["1 1 20 20 20"] * 2 + ["0 0 0 0 0"] * 2

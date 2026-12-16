@@ -6304,6 +6304,9 @@ inline void RunCombatAndReconUnits(CvPlayer& kPlayer,
                     NotifyWorldCombatResolved(ePlayer);
                 }
             } else if (eDoneAct == ACT_DISBAND) {
+                // Removing a spotter can end sight of a hostile on another tile.
+                // The world snapshot callback does not invalidate this local map.
+                threatMap.MarkDirty();
                 NotifyWorldEntityDead(ePlayer, uid, 2);
             }
 
