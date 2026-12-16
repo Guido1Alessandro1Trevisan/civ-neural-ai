@@ -1,0 +1,36 @@
+{"seed": 1392001, "map": "Pangaea", "counts": {"arrival_accepted": 6, "continue_accepted": 14}}
+{"seed": 1392002, "map": "Continents", "counts": {"arrival_accepted": 8, "continue_accepted": 38}}
+{"seed": 1392003, "map": "Archipelago", "counts": {"arrival_accepted": 9, "continue_accepted": 34}}
+{"seed": 1392004, "map": "Pangaea", "counts": {"arrival_accepted": 9, "continue_accepted": 48}}
+{"seed": 1392005, "map": "Continents", "counts": {"arrival_accepted": 5, "continue_accepted": 36}}
+{"seed": 1392006, "map": "Archipelago", "counts": {"arrival_accepted": 6, "continue_accepted": 22}}
+{"seed": 1392007, "map": "Pangaea", "counts": {"arrival_accepted": 5, "continue_accepted": 13}}
+{"seed": 1392008, "map": "Continents", "counts": {"arrival_accepted": 6, "continue_accepted": 27}}
+{"seed": 1392009, "map": "Archipelago", "counts": {"arrival_accepted": 6, "continue_accepted": 27}}
+{"seed": 1392010, "map": "Pangaea", "counts": {"arrival_accepted": 3, "continue_accepted": 21}}
+{"seed": 1392011, "map": "Continents", "counts": {"arrival_accepted": 5, "continue_accepted": 19}}
+{"seed": 1392012, "map": "Archipelago", "counts": {"arrival_accepted": 6, "continue_accepted": 27}}
+{"seed": 1392013, "map": "Pangaea", "counts": {"arrival_accepted": 6, "continue_accepted": 23}}
+{"seed": 1392014, "map": "Continents", "counts": {"arrival_accepted": 3, "continue_accepted": 13}}
+{"seed": 1392015, "map": "Archipelago", "counts": {"arrival_accepted": 5, "continue_accepted": 26}}
+{"seed": 1392016, "map": "Pangaea", "counts": {"arrival_accepted": 3, "continue_accepted": 16}}
+{"seed": 1392017, "map": "Continents", "counts": {"arrival_accepted": 5, "continue_accepted": 22}}
+{"seed": 1392018, "map": "Archipelago", "counts": {"arrival_accepted": 8, "continue_accepted": 33}}
+{"seed": 1392019, "map": "Pangaea", "counts": {"arrival_accepted": 6, "continue_accepted": 23}}
+{"seed": 1392020, "map": "Continents", "counts": {"arrival_accepted": 5, "continue_accepted": 22}}
+{"seed": 1392021, "map": "Archipelago", "counts": {"arrival_accepted": 7, "continue_accepted": 27}}
+{"seed": 1392022, "map": "Pangaea", "counts": {"arrival_accepted": 7, "continue_accepted": 27}}
+{"seed": 1392023, "map": "Continents", "counts": {"arrival_accepted": 6, "continue_accepted": 46}}
+{"seed": 1392024, "map": "Archipelago", "counts": {"arrival_accepted": 11, "arrival_missed": 3, "continue_accepted": 46}}
+{"seed": 1392025, "map": "Pangaea", "counts": {"arrival_accepted": 4, "continue_accepted": 19}}
+{"seed": 1392026, "map": "Continents", "counts": {"arrival_accepted": 4, "arrival_missed": 1, "continue_accepted": 23}}
+{"seed": 1392027, "map": "Archipelago", "counts": {"arrival_accepted": 5, "continue_accepted": 25}}
+{"seed": 1392028, "map": "Pangaea", "counts": {"arrival_accepted": 7, "continue_accepted": 20}}
+{"seed": 1392029, "map": "Continents", "counts": {"arrival_accepted": 4, "continue_accepted": 15}}
+{"seed": 1392030, "map": "Archipelago", "counts": {"arrival_accepted": 9, "continue_accepted": 33}}
+{"seed": 1392031, "map": "Pangaea", "counts": {"arrival_accepted": 6, "continue_accepted": 27}}
+{"seed": 1392032, "map": "Continents", "counts": {"arrival_accepted": 3, "continue_accepted": 18}}
+{"seed": 1392033, "map": "Archipelago", "counts": {"arrival_accepted": 9, "arrival_censored": 1, "continue_accepted": 39}}
+{"seed": 1392034, "map": "Pangaea", "counts": {"arrival_accepted": 5, "continue_accepted": 22}}
+{"seed": 1392035, "map": "Continents", "counts": {"arrival_accepted": 3, "continue_accepted": 11}}
+{"seed": 1392036, "map": "Archipelago", "counts": {"arrival_accepted": 5, "continue_accepted": 23}}
