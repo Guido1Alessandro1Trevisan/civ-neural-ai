@@ -1606,3 +1606,69 @@ int main() {
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++11", str(src), "-o", str(exe)], check=True)
     rows = subprocess.check_output([exe], text=True).splitlines()
     assert rows == ["2 0 0 0 0 -1 1 2 0 -1 2 0", "2 0 0 0 1 0 1 2 1 1 2 2"]
+
+
+@pytest.mark.parametrize("tree", ["policy", "path2_staged/wave17-bm1-criticrouter",
+                                  "path2_staged/wave18-multi-victory"])
+def test_paid_peace_quotes_advance_at_retry_interval(tree, tmp_path):
+    """A seat retrying after each refusal must see every legal price."""
+    import subprocess
+
+    header = (REPO_ROOT / "cpp" / tree / "CivFullControlDiplo.h").read_text()
+
+    def function(marker):
+        start = header.index(marker)
+        return header[start:header.index("\n}", start) + 2]
+
+    cooldown = next(line for line in header.splitlines()
+                    if line.startswith("static const int FC_DIPLO_PEACE_PROP_COOLDOWN_TURNS"))
+    src = tmp_path / "retry.cpp"
+    src.write_text(r"""
+#include <algorithm>
+#include <cstdio>
+#include <vector>
+using PlayerTypes=int; using ResourceTypes=int; using PeaceTreatyTypes=int;
+enum { NO_RESOURCE=-1, PEACE_TREATY_WHITE_PEACE=0 };
+int turn, mask;
+struct Game { Game& getGame(){return *this;} int getGameTurn(){return turn;} } GC;
+struct CvPlayer {
+    int GetID() const {return 0;}
+    CvPlayer* GetTreasury() const {return nullptr;}
+    int GetGold() const {return 0;}
+    int calculateGoldRate() const {return 12;}
+};
+struct CvDeal { CvDeal(int,int) {} };
+void FindOurSpareTradeables(const CvPlayer&,const CvPlayer&,int,int&,int&,int&) {}
+""" + cooldown + function("struct PeaceDealProposal {") + ";\n" + r"""
+bool BuildPeaceDeal(int,int,int,int,const PeaceDealProposal& p,CvDeal&) {
+    return mask & (1 << p.our_gpt);
+}
+""" + function("template <typename Proposal>") + function("inline PeaceDealProposal PublicPaidPeace(") + r"""
+int main() {
+    const int step = FC_DIPLO_PEACE_PROP_COOLDOWN_TURNS;
+    for (int start=30; start<30+3*step; ++start) {
+        auto probe = [&](int legal, int count) {
+            mask=legal;
+            for (int i=0; i<count; ++i) {
+                turn=start+i*step;
+                auto p=PublicPaidPeace(CvPlayer{},CvPlayer{},20,10);
+                printf("%d ",p.valid && p.is_paid ? p.our_gpt : 0);
+            }
+        };
+        probe((1<<3)|(1<<6)|(1<<10), 3);
+        probe((1<<3)|(1<<10), 2);
+        probe(1<<6, 1);
+        probe(0, 1);
+        puts("");
+    }
+}
+""")
+    exe = tmp_path / "retry"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++11", str(src), "-o", str(exe)], check=True)
+    rows = subprocess.check_output([exe], text=True).splitlines()
+    assert rows
+    for row in rows:
+        prices = list(map(int, row.split()))
+        assert sorted(prices[:3]) == [3, 6, 10], row
+        assert sorted(prices[3:5]) == [3, 10]
+        assert prices[5:] == [6, 0]

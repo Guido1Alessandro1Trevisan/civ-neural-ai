@@ -1042,6 +1042,14 @@ inline PeaceDealProposal PublicPaidPeace(const CvPlayer& kPlayer,
             terms.push_back(cand);
         }
     }
+    // Retrying every three turns would always select the same price
+    // from a three-item menu. Advance one slot per retry, keeping the
+    // starting phase public and preserving daily rotation for other sizes.
+    const size_t step = FC_DIPLO_PEACE_PROP_COOLDOWN_TURNS;
+    if (!terms.empty() && terms.size() % step == 0) {
+        const size_t turn = static_cast<size_t>(GC.getGame().getGameTurn());
+        return terms[(turn / step + turn % step) % terms.size()];
+    }
     return PublicTradeQuote(terms);
 }
 
