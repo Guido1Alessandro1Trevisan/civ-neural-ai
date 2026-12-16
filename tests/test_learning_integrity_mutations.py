@@ -49,6 +49,19 @@ def test_healthy_codebase_passes_learning_integrity_gate() -> None:
     assert report["elapsed_s"] < 10.0
 
 
+def test_gate_rejects_clipping_pbrs_after_differencing(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = rl_fix.compute_clipped_pbrs_decision_deltas
+
+    def clip_deltas(*args, pbrs_clip, **kwargs):
+        delta, stats = original(*args, pbrs_clip=0, **kwargs)
+        return np.clip(delta, -pbrs_clip, pbrs_clip), stats
+
+    monkeypatch.setattr(rl_fix, "compute_clipped_pbrs_decision_deltas", clip_deltas)
+    report = gate.run_gate()
+    assert "bounded_pbrs" in report["failed_checks"]
+    assert any("discounted returns" in msg for msg in report["checks"]["bounded_pbrs"]["reasons"])
+
+
 def test_gate_cli_json_healthy_exit_zero() -> None:
     proc = subprocess.run(
         [sys.executable, str(SCRIPTS_DIR / "fc_learning_integrity_gate.py"), "--json"],
@@ -2430,3 +2443,17 @@ def test_gate_rejects_missing_actor_macro_mixture(monkeypatch):
     monkeypatch.setattr(gate.bnw_rl, "macro_uniform_eps", lambda data, sid: None)
     report = gate.run_gate()
     assert "macro_behavior_replay" in report["failed_checks"]
+
+
+@pytest.mark.parametrize("defect", ["split", "undiscounted"])
+def test_gate_rejects_collector_credit_loss(monkeypatch: pytest.MonkeyPatch, defect: str) -> None:
+    if defect == "split":
+        monkeypatch.setattr(gate.bnw_rl, "cap_collection_episodes", lambda rows, n, rng: rows[:n])
+    else:
+        assign = gate.bnw_rl.assign_turn_rewards_to_decisions
+
+        def no_discount(rows, rewards, *, episode_id, gamma_turn):
+            assign(rows, rewards, episode_id=episode_id, gamma_turn=1.)
+
+        monkeypatch.setattr(gate.bnw_rl, "assign_turn_rewards_to_decisions", no_discount)
+    assert not gate.check_credit_boundaries()["ok"]

@@ -4584,3 +4584,15 @@ def test_macro_exploration_replays_actor_distribution_and_gradients():
     grad = torch.autograd.grad(actual.sum() + bonus, lg)[0]
     ref = torch.autograd.grad(expected.sum() + entropy * .25, lg)[0]
     torch.testing.assert_close(grad, ref, atol=1e-6, rtol=1e-6)
+
+
+def test_collector_cap_and_gap_preserve_terminal_credit():
+    rows = [{"turn": t} for t in (0, 0, 10)]
+    bnw_rl.assign_turn_rewards_to_decisions(rows, {5: 1., 12: 2.}, episode_id=1)
+    gamma = bnw_rl.DEFAULT_GAMMA_TURN
+    assert sum(r["turn_reward"] * gamma**r["turn"] for r in rows) == pytest.approx(gamma**5 + 2 * gamma**12)
+    with pytest.raises(ValueError, match="max-samples"):
+        bnw_rl.cap_collection_episodes(rows, 2, np.random.default_rng(1))
+    kept = bnw_rl.cap_collection_episodes(rows + [dict(r, episode_id=2) for r in rows], 5, np.random.default_rng(1))
+    assert [r["done"] for r in kept] == [False, False, True]
+    assert len({r["episode_id"] for r in kept}) == 1

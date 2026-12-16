@@ -1260,16 +1260,15 @@ def compute_clipped_pbrs_decision_deltas(
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Compute clipped policy-invariant Potential-Based Reward Shaping (Ng, Harada & Russell 1999).
 
-    Places each turn's shaping transition `f_k = clip(gamma^dt * Phi(s_{t_{k+1}}) - Phi(s_{t_k}), -c, +c)`
-    onto `deltas[turn_first_idx[k]]` (all other rows in that turn stay `0.0`), matching
-    `compute_decision_level_turn_gae`'s per-turn reward sum.
+    Assign gamma**dt * Phi(next) - Phi(current) to the first decision of
+    each turn. With a positive bound c, constrain Phi to [-c/2, c/2]
+    before differencing. Clipping individual deltas breaks telescoping.
+    Set the initial potential to zero in bounded mode so even episodes
+    with different initial states preserve their discounted return.
+    With c=0 the supplied potential is unchanged (total offset -Phi_0).
 
-    Exact boundary invariants:
-      - Terminated episodes (`any(done)` on the episode's final turn): `Phi(s_terminal) = 0.0`,
-        so `f_last = clip(0.0 - Phi(s_last), -c, +c)`. When unclipped, the discounted shaping sum
-        telescopes identically to `-Phi(s_0)` independent of actions.
-      - Truncated episodes (`done == False` on the final turn): `f_last = 0.0` (no spurious
-        terminal cliff; truncated GAE bootstrap handles continuation).
+    Terminal states have zero potential. A truncated last turn has no
+    observed successor and contributes no artificial terminal payment.
     """
     n = int(n_decisions)
     ep_np = _to_1d_int64_np(episode_ids, "episode_ids")
@@ -1283,6 +1282,8 @@ def compute_clipped_pbrs_decision_deltas(
     if int(phi.shape[0]) != k_tot:
         raise ValueError(f"turn_potentials length {phi.shape[0]} != turn_first_idx length {k_tot}")
     gamma_f = float(gamma)
+    if not 0.0 <= gamma_f <= 1.0:
+        raise ValueError(f"gamma must be in [0, 1], got {gamma}")
     clip_f = float(pbrs_clip)
     if clip_f < 0.0 or not bool(np.isfinite(clip_f)):
         raise ValueError(f"pbrs_clip must be finite and >= 0, got {pbrs_clip}")
@@ -1292,6 +1293,7 @@ def compute_clipped_pbrs_decision_deltas(
             "n_turn_buckets": 0,
             "n_episodes": 0,
             "clip_frac": 0.0,
+            "potential_clip_frac": 0.0,
             "mean_abs_delta": 0.0,
             "max_abs_delta": 0.0,
             "mean_phi": 0.0,
@@ -1300,39 +1302,34 @@ def compute_clipped_pbrs_decision_deltas(
     phi = np.where(np.isfinite(phi), phi, 0.0)
     b_ep = ep_np[fidx]
     b_tr = tr_np[fidx]
-    # Determine per-bucket done flag (True if ANY decision in that bucket has done=True)
-    b_done = np.zeros(k_tot, dtype=np.bool_)
-    for bi in range(k_tot):
-        st = int(fidx[bi])
-        ed = int(fidx[bi + 1]) if (bi + 1 < k_tot) else n
-        b_done[bi] = bool(dn_np[st:ed].any())
+    first = np.r_[True, b_ep[1:] != b_ep[:-1]]
+    last = np.r_[first[1:], True]
+    terminal = last & np.logical_or.reduceat(dn_np, fidx)
+    discount = gamma_f ** np.maximum(1, np.diff(b_tr))
 
-    raw_f = np.zeros(k_tot, dtype=np.float64)
-    n_eps = 0
-    for bi in range(k_tot):
-        is_last_in_ep = (bi + 1 == k_tot) or (b_ep[bi + 1] != b_ep[bi])
-        if is_last_in_ep:
-            n_eps += 1
-            if b_done[bi]:
-                raw_f[bi] = -phi[bi]
-            else:
-                raw_f[bi] = 0.0
-        else:
-            dt = max(1, int(b_tr[bi + 1] - b_tr[bi]))
-            raw_f[bi] = (gamma_f ** dt) * phi[bi + 1] - phi[bi]
+    def transitions(potential: np.ndarray) -> np.ndarray:
+        out = np.zeros_like(potential)
+        out[:-1] = discount * potential[1:] - potential[:-1]
+        out[last] = 0.0
+        out[terminal] = -potential[terminal]
+        return out
 
+    raw_f = transitions(phi)
+    eff_f = raw_f
+    potential_clip_frac = 0.0
     if clip_f > 0.0:
-        clipped_mask = np.abs(raw_f) > clip_f
-        eff_f = np.clip(raw_f, -clip_f, clip_f)
-    else:
-        clipped_mask = np.zeros(k_tot, dtype=np.bool_)
-        eff_f = raw_f
+        bounded = np.clip(phi, -clip_f / 2, clip_f / 2)
+        potential_clip_frac = float(np.mean(bounded != phi))
+        bounded[first] = 0.0
+        eff_f = transitions(bounded)
 
     deltas[fidx] = eff_f.astype(np.float32)
     stats = {
         "n_turn_buckets": int(k_tot),
-        "n_episodes": int(n_eps),
-        "clip_frac": round(float(clipped_mask.mean()), 5),
+        "n_episodes": int(first.sum()),
+        # Preserve the historical raw transition exceedance metric.
+        "clip_frac": round(float(np.mean(np.abs(raw_f) > clip_f)), 5) if clip_f else 0.0,
+        "potential_clip_frac": round(potential_clip_frac, 5),
         "mean_abs_delta": round(float(np.abs(eff_f).mean()), 6),
         "max_abs_delta": round(float(np.abs(eff_f).max()), 6),
         "mean_phi": round(float(phi.mean()), 6),

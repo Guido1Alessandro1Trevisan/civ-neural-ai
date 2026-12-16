@@ -2198,6 +2198,15 @@ def check_credit_boundaries() -> Dict[str, Any]:
     from civ_ai.civ5.models.recurrent_plan import compute_smdp_plan_advantages as plan
 
     reasons = []
+    if bnw_rl is not None:
+        sample = [{"turn": t} for t in (0, 10)]
+        bnw_rl.assign_turn_rewards_to_decisions(sample, {5: 1., 10: 2.}, episode_id=1, gamma_turn=.98)
+        if not math.isclose(sample[0]["turn_reward"], .98**5):
+            reasons.append("undiscounted sparse collector reward")
+        other = [dict(row, episode_id=2) for row in sample]
+        kept = bnw_rl.cap_collection_episodes(sample + other, 3, np.random.default_rng(1))
+        if len(kept) != 2 or not kept[-1]["done"] or kept[-1]["turn_reward"] != 2.:
+            reasons.append("collector cap split episode")
     for interval in (5, 200):
         _, ret, _ = plan([0., 1.], [0., 0.], [152, 257], [0, 1],
                          commit_interval=interval, lam_opt=1., gamma=DEFAULT_GAMMA_TURN)
@@ -2372,6 +2381,29 @@ def check_exit_balance() -> Dict[str, Any]:
     return {"ok": not reasons, "reasons": reasons, "skipped": False, "warnings": [], "metrics": {}}
 
 
+def check_bounded_pbrs() -> Dict[str, Any]:
+    """Check the production bound on unequal turn gaps and terminal boundaries."""
+    gamma = DEFAULT_GAMMA_TURN
+    turns = np.array([0, 2, 2, 7, 10, 0, 2, 2, 7, 10, 3, 6])
+    episodes = np.repeat([1, 2, 3], [5, 5, 2])
+    done = np.zeros(len(turns), dtype=bool)
+    done[[4, 9]] = True
+    idx = rl_fix.extract_episode_turn_first_indices(episodes, turns)
+    phi = [.02, .12, .06, -.13, .02, -.12, -.06, .13, .03, -.09]
+    delta, _ = rl_fix.compute_clipped_pbrs_decision_deltas(
+        len(turns), episodes, turns, done, idx, phi, gamma=gamma, pbrs_clip=.08,
+    )
+    offsets = (delta[:10] * gamma**turns[:10]).reshape(2, 5).sum(axis=1)
+    reasons = []
+    if not np.allclose(offsets, 0, atol=1e-7):
+        reasons.append("Bounded PBRS changed complete discounted returns")
+    if not 0 < np.max(np.abs(delta)) <= .08 + 1e-7:
+        reasons.append("Bounded PBRS inactive or outside the per-turn bound")
+    if delta[2] or delta[7] or delta[-1] or not np.isclose(delta[-2], -.04 * gamma**3):
+        reasons.append("Bounded PBRS misplaced a decision or truncated transition")
+    return {"ok": not reasons, "reasons": reasons, "discounted_offsets": offsets.tolist()}
+
+
 def run_gate(
     *,
     engine_profile: str = "v26_space_conv_r6",
@@ -2386,6 +2418,7 @@ def run_gate(
         "shard_metadata_pairing": check_shard_metadata_pairing(),
         "es_receipts": check_es_receipts(),
         "credit_boundaries": check_credit_boundaries(),
+        "bounded_pbrs": check_bounded_pbrs(),
         "macro_behavior_replay": check_macro_behavior_replay(),
         "online_partitions": check_online_partitions(),
         "highbatch_control": check_highbatch_control(),

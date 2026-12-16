@@ -157,6 +157,22 @@ def test_dr_grpo_eliminates_per_group_std_bias_and_dynamic_sampling_drops_zero_v
     assert std_ratio < 15.0  # confirms standard GRPO over-weights tiny noise group by >7x vs Dr.GRPO
 
 
+def test_bounded_pbrs_cannot_reward_a_detour() -> None:
+    # Same start, different intermediate critic scores. Clipping individual
+    # transitions leaves an action-dependent residual even with gamma near 1.
+    gamma = 0.9985
+    turns = np.array([0, 2, 2, 7, 10] * 2)
+    episodes = np.repeat([1, 2], 5)
+    first = extract_episode_turn_first_indices(episodes, turns)
+    delta, _ = compute_clipped_pbrs_decision_deltas(
+        len(turns), episodes, turns, [False] * 4 + [True] + [False] * 4 + [True],
+        first, [0, .12, .06, 0, 0, 0, 0, 0], gamma=gamma, pbrs_clip=.08,
+    )
+    assert delta[2] == 0 and delta[7] == 0
+    assert 0 < np.abs(delta).max() <= .08 + 1e-7
+    np.testing.assert_allclose((delta * gamma**turns).reshape(2, 5).sum(axis=1), 0, atol=1e-7)
+
+
 def test_clipped_pbrs_exact_telescoping_and_truncation_safety() -> None:
     """Verify Ng-Harada-Russell exact telescoping on terminated episodes, clip bounds,
     zero non-first-decision placement, and zero cliff on truncated episodes."""
@@ -192,6 +208,8 @@ def test_clipped_pbrs_exact_telescoping_and_truncation_safety() -> None:
     )
     assert float(np.max(np.abs(deltas_clipped))) <= 0.08 + 1e-6
     assert stats["clip_frac"] > 0.0
+    assert deltas_clipped[-1] == 0.0
+    assert abs(np.dot(gamma**turns[:7], deltas_clipped[:7])) < 1e-7
     # Ensure GAE runs cleanly on base_rew + deltas_clipped without NaN/Inf
     base_rew = np.zeros(len(ep_ids), dtype=np.float32)
     base_rew[6] = 2.20

@@ -1827,12 +1827,13 @@ def assign_turn_rewards_to_decisions(
     turn_rewards: Mapping[int, float],
     *,
     episode_id: int,
+    gamma_turn: float = DEFAULT_GAMMA_TURN,
 ) -> None:
     """Assign exact per-turn rewards ONLY to the first decision of each `(episode_id, turn)`.
 
     Guarantees `compute_decision_level_turn_gae` bucket sums equal exact `turn_r[t]`, and rolls
     any unobserved turn reward (e.g. terminal turn after last decision) onto the last preceding
-    observed decision turn so terminal credit is never dropped.
+    observed decision turn with the elapsed discount so terminal credit is preserved.
     """
     if not records:
         return
@@ -1841,7 +1842,7 @@ def assign_turn_rewards_to_decisions(
     for t_g, r_g in sorted((int(k), float(v)) for k, v in turn_rewards.items()):
         pos = bisect.bisect_right(obs_turns, t_g) - 1
         target_t = obs_turns[max(0, pos)]
-        assigned_by_turn[target_t] += r_g
+        assigned_by_turn[target_t] += r_g * gamma_turn ** max(0, t_g - target_t)
 
     last_turn = obs_turns[-1]
     seen_turns: set[int] = set()
@@ -2259,6 +2260,7 @@ def parse_fct1_with_returns(
     require_outcome: bool = False,
     turn_rewards: Optional[Mapping[int, float]] = None,
     episode_id: Optional[int] = None,
+    gamma_turn: float = DEFAULT_GAMMA_TURN,
 ) -> List[Dict[str, Any]]:
     """Parse Seat-0 decisions from legacy & varlen `.fct1(.gz)` with exact `old_logp` and per-turn return `G_t`."""
     if not G_by_turn:
@@ -2427,6 +2429,7 @@ def parse_fct1_with_returns(
         assign_turn_rewards_to_decisions(
             records,
             turn_rewards,
+            gamma_turn=gamma_turn,
             episode_id=(int(episode_id) if episode_id is not None else int(seed)),
         )
     return records
@@ -2692,6 +2695,27 @@ print(f"DONE ok={{ok}}/{{len(jobs)}}")
     print(f"[bnw-rl] shard {shard_idx} ({vm['name']}, {len(jobs)} games) done in {time.monotonic() - t0:.1f}s ({r.stdout.strip()})", flush=True)
 
 
+def cap_collection_episodes(
+    records: List[Dict[str, Any]], limit: int, rng: np.random.Generator,
+) -> List[Dict[str, Any]]:
+    """Stop at a whole episode boundary in random order, before packing for GAE."""
+    if limit <= 0 or len(records) <= limit:
+        return records
+    episodes: Dict[int, List[Dict[str, Any]]] = {}
+    for row in records:
+        episodes.setdefault(int(row["episode_id"]), []).append(row)
+    selected: List[Dict[str, Any]] = []
+    for key in rng.permutation(list(episodes)):
+        episode = episodes[int(key)]
+        if len(selected) + len(episode) > limit:
+            # Never skip a long game to preferentially fill with short games.
+            if not selected:
+                raise ValueError(f"--max-samples={limit} cannot fit first episode ({len(episode)} rows)")
+            break
+        selected.extend(episode)
+    return selected
+
+
 def cmd_collect(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir)
     raw_dir = out_dir / "raw"
@@ -2827,6 +2851,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             micro_keep_prob=args.micro_keep_prob,
             rng=rng,
             turn_rewards=turn_r_map,
+            gamma_turn=args.gamma_turn,
             episode_id=ep_id,
         )
         cap_ev = extract_capital_events_from_game(sum_csv, ev_csv, seat=0)
@@ -2853,25 +2878,7 @@ def cmd_collect(args: argparse.Namespace) -> int:
             rec["cap_risk_20t_valid"] = bool(cap_vals[idx_r])
         all_recs.extend(recs)
 
-    if args.max_samples > 0 and len(all_recs) > args.max_samples:
-        ep_turn_r: Dict[Tuple[int, int], float] = {}
-        for r in all_recs:
-            if "turn_reward" in r and "episode_id" in r:
-                key = (int(r["episode_id"]), int(r["turn"]))
-                ep_turn_r[key] = ep_turn_r.get(key, 0.0) + float(r["turn_reward"])
-        idx = rng.choice(len(all_recs), size=args.max_samples, replace=False)
-        idx.sort()
-        all_recs = [all_recs[int(i)] for i in idx]
-        if ep_turn_r:
-            seen_ep_turn: set[Tuple[int, int]] = set()
-            for r in all_recs:
-                if "turn_reward" in r and "episode_id" in r:
-                    key = (int(r["episode_id"]), int(r["turn"]))
-                    if key not in seen_ep_turn:
-                        r["turn_reward"] = float(ep_turn_r.get(key, 0.0))
-                        seen_ep_turn.add(key)
-                    else:
-                        r["turn_reward"] = 0.0
+    all_recs = cap_collection_episodes(all_recs, args.max_samples, rng)
 
     batch_npz = out_dir / "real_bnw_rl_batch.npz"
     b_meta = pack_rl_batch_npz(all_recs, batch_npz)
