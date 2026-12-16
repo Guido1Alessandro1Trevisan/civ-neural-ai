@@ -276,6 +276,8 @@ def build_golden_space_funnel_fct1_bytes(l_world: int, *, is_varlen: bool = True
 
 def check_varlen_fct1_space_signal() -> Dict[str, Any]:
     """Verify real `fc_eval.parse_fct1_space_funnel` and worker varlen parser across all buckets."""
+    import fc_depth_expansion as depth
+
     reasons: List[str] = []
     bucket_metrics: Dict[str, Any] = {}
 
@@ -308,6 +310,12 @@ def check_varlen_fct1_space_signal() -> Dict[str, Any]:
 
             for fmt_label, fpath in (("raw", raw_path), ("gz", gz_path)):
                 key = f"L{l_world}_{fmt_label}"
+                try:
+                    batches = depth._load_real_state_batches([fpath], max_samples_per_file=3)
+                    if [b["world_feat"].shape[1] for b in batches] != [l_world] * 3:
+                        reasons.append(f"{key}: depth parity lost native decisions or world slots")
+                except ValueError as exc:
+                    reasons.append(f"{key}: depth parity rejected native FCT1: {exc}")
                 funnel = fc_eval.parse_fct1_space_funnel(fpath, seat=0)
                 bucket_metrics[key] = dict(funnel)
                 if funnel.get("rocketry_turn") != 240:

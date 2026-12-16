@@ -49,6 +49,16 @@ def test_healthy_codebase_passes_learning_integrity_gate() -> None:
     assert report["elapsed_s"] < 10.0
 
 
+def test_gate_rejects_routing_native_trace_to_bc_reader(monkeypatch):
+    import fc_depth_expansion as depth
+
+    monkeypatch.setattr(depth, "_native_trace_batches", lambda path, limit: None)
+    report = gate.run_gate()
+    assert not report["all_ok"]
+    assert "varlen_fct1_space_signal" in report["failed_checks"]
+    assert "depth parity rejected native FCT1" in str(report["failure_reasons"])
+
+
 def test_gate_rejects_clipping_pbrs_after_differencing(monkeypatch: pytest.MonkeyPatch) -> None:
     original = rl_fix.compute_clipped_pbrs_decision_deltas
 

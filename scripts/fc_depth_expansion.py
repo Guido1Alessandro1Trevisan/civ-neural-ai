@@ -673,6 +673,45 @@ def _make_synthetic_subsystem_batch(
     }
 
 
+def _native_trace_batches(path: Path, limit: int) -> Optional[List[Dict[str, Any]]]:
+    """Return None for BC shards. Native records have per-decision K and per-world L."""
+    from civ_ai.civ5.training.fct1_stream_reader import _read_raw_bytes, read_cpp_fct1_stream
+
+    raw, _ = _read_raw_bytes(path)
+    # Word 4 is world length (64) for BC and feature dtype (0/1) for the recorder.
+    if len(raw) >= 20 and struct.unpack_from("<I", raw, 16)[0] == L_WORLD:
+        return None
+    stream = read_cpp_fct1_stream(raw, allow_truncated=False)
+    batches = []
+    for dec in stream.decisions[:limit]:
+        key = (dec.seat, dec.world_epoch_id)
+        if key not in stream.world_index_by_seat_epoch or not dec.num_cands:
+            raise ValueError(f"Invalid native decision in {path} at {key}")
+        world = stream.worlds[stream.world_index_by_seat_epoch[key]]
+        batches.append({
+            "source": f"native:{path.name}",
+            "world_feat": torch.from_numpy(world.feat)[None],
+            "world_type": torch.from_numpy(world.type_id).long()[None],
+            "world_mask": torch.from_numpy(world.mask)[None],
+            "world_hex_qr": torch.from_numpy(world.hex_qr).long()[None],
+            "world_rel": torch.from_numpy(world.get_rel_id()).long()[None],
+            "mem_prev": torch.from_numpy(world.mem)[None] if world.mem is not None else torch.zeros(1, D_MEM),
+            "plan_probs": torch.from_numpy(world.plan_probs)[None] if world.plan_probs is not None else None,
+            "act_feat": torch.from_numpy(dec.act_feat)[None],
+            "act_qr": torch.from_numpy(dec.act_qr).long()[None],
+            "sub_id": torch.tensor([dec.sub_id]),
+            "cand_feat": torch.from_numpy(dec.cand_feat)[None],
+            "cand_verb": torch.from_numpy(dec.cand_verb).long()[None],
+            "cand_ptr": torch.from_numpy(dec.cand_ptr).long()[None],
+            "cand_rel_qr": torch.from_numpy(dec.cand_rel_qr).long()[None],
+            "cand_mask": torch.ones(1, dec.num_cands, dtype=torch.bool),
+            "map_w": world.effective_map_w,
+        })
+    if not batches:
+        raise ValueError(f"No native decisions to compare in {path}")
+    return batches
+
+
 def _load_real_state_batches(
     state_paths: Sequence[Union[str, os.PathLike[str]]],
     *,
@@ -753,6 +792,11 @@ def _load_real_state_batches(
                 load_bc_dataset,
             )
 
+            if not name_lower.endswith(".jsonl"):
+                native = _native_trace_batches(p, max_samples_per_file)
+                if native is not None:
+                    batches.extend(native)
+                    continue
             ds = load_bc_dataset([p])
             n_take = min(len(ds), int(max_samples_per_file))
             if n_take <= 0:
@@ -847,7 +891,7 @@ def verify_python_action_prob_parity(
         real_batches = _load_real_state_batches(
             state_paths, max_samples_per_file=max_real_samples_per_file
         )
-        real_sources = [b["source"] for b in real_batches]
+        real_sources = list(dict.fromkeys(b["source"] for b in real_batches))
         batches.extend(real_batches)
 
     max_prob_diff = 0.0
@@ -879,15 +923,19 @@ def verify_python_action_prob_parity(
             cm = batch["cand_mask"].to(dev)
             map_w = int(batch["map_w"])
 
-            out_b = base_model(
-                wf, wt, wm, wh, wr, mp, af, aqr, sub_id, cf, cv, cp, cr, cm,
-                map_w=map_w, world_side=ws, use_sdpa=False,
-            )
-            out_e = exp_model(
-                wf, wt, wm, wh, wr, mp, af, aqr, sub_id, cf, cv, cp, cr, cm,
-                map_w=map_w, world_side=ws, use_sdpa=False,
-            )
+            plan = batch.get("plan_probs")
 
+            def evaluate(model: PureCivFormer) -> Dict[str, torch.Tensor]:
+                h, mem, probs = model.encode_world(
+                    wf, wt, wm, wh, wr, mp, map_w=map_w, world_side=ws, use_sdpa=False,
+                    plan_probs_override=plan.to(dev) if plan is not None else None,
+                )
+                logits = model.score_actions(
+                    h, wm, wh, af, aqr, sub_id, cf, cv, cp, cr, cm, map_w=map_w, use_sdpa=False,
+                )
+                return dict(logits=logits, H_world=h, mem_next=mem, plan_probs=probs)
+
+            out_b, out_e = evaluate(base_model), evaluate(exp_model)
             p_b = _masked_action_probs(out_b["logits"], cm)
             p_e = _masked_action_probs(out_e["logits"], cm)
 

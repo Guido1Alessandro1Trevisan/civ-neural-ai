@@ -563,3 +563,35 @@ def test_cli_subcommands_end_to_end(tmp_path: Path) -> None:
     assert cmp_data["spend_gate"]["spend_authorized"] is False
     assert cmp_data["map_holdout_split"]["disjoint_verified"] is True
     assert cmp_data["equal_compute_schedule"]["expanded_plus1_steps"] < cmp_data["equal_compute_schedule"]["base_steps"]
+
+
+def test_depth_parity_reads_native_v18_trace(tmp_path: Path) -> None:
+    """The engine recorder and BC shards share magic/version but have different headers."""
+    import struct
+
+    trace = tmp_path / "native.fct1"
+    length = 192
+    raw = bytearray(struct.pack("<6I", 0x31544346, 1, 32, 16, 0, 1))
+    raw += struct.pack("<IIii2h4B", 1, 27, 8, 0, 66, 42, 1, 3, 1, length)
+    raw += bytes([0, 1, 2]) + bytes(length - 3)
+    raw += bytes([1, 1, 1]) + bytes(length - 3)
+    raw += bytes(4 * length + length * length // 4)
+    raw += np.ones((3, 32), dtype="<f4").tobytes()
+    raw += np.full(D_MEM, .25, dtype="<f4").tobytes()
+    raw += np.eye(10, dtype="<f4")[4].tobytes()
+    raw += struct.pack("<I2i4BI4h2f", 2, 8, 0, 11, 0, 1, 2, 27, 5, 6, 1, 0, -.5, .25)
+    raw += bytes(16 * 4) + bytes([60, 61]) + struct.pack("<2h", -1, 191)
+    raw += bytes(2 * (4 + 16 * 4))
+    trace.write_bytes(raw)
+    batch, = fde._load_real_state_batches([trace], max_samples_per_file=1)
+    assert batch["world_feat"].shape == (1, length, 32)
+    assert batch["mem_prev"][0, 0] == .25
+    assert batch["plan_probs"][0, 4] == 1
+    assert batch["cand_ptr"].tolist() == [[-1, 191]]
+    base = PureCivFormer(d_world_in=32)
+    expanded, _ = fde.expand_model_add_one_block(base)
+    report = fde.verify_python_action_prob_parity(base, expanded, state_paths=[trace])
+    assert report["passed"] and report["total_decisions"] == 61
+    trace.write_bytes(raw[:-1])
+    with pytest.raises(ValueError):
+        fde._load_real_state_batches([trace], max_samples_per_file=1)
