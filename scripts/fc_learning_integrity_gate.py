@@ -2330,7 +2330,7 @@ def check_credit_boundaries() -> Dict[str, Any]:
     score = torch.where(seeds == 0, ids.float(), 0.)
     raw = torch.where(seeds == 0, ids.float(), 100.)
     blended, _ = bnw_rl.compute_normalized_advantages(
-        raw, score, torch.zeros_like(ids), seeds, ids, dr_grpo=True,
+        raw, score, torch.zeros_like(ids), seeds, ids, dr_grpo=True, done_t=torch.arange(len(ids)) % 8 == 7,
         dynamic_sampling_min_std=.02, crn_grpo_weight=.75)
     if blended[32:].any() or not torch.allclose(blended[:32].mean(), torch.tensor(0.), atol=1e-6):
         reasons.append("dropped group contaminates blended GAE")
