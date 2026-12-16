@@ -13,7 +13,7 @@ Verifies:
      - Per-category trade cooldowns (`DiploTradeCategory`, 1-2 turns) replace the single
        5-turn global per-rival cooldown so Embassy/OB never lock out luxury sales, RAs,
        Peace, or War Bribes.
-     - `FindPeaceDeal` & `BuildPeaceDeal` support demanding non-capital revealed cities
+     - `FindPeaceDeal` & `BuildPeaceDeal` support demanding currently visible non-capital cities
        (strict human FoW), gold, GPT, and luxuries when winning a war.
   2. `AI_conquerCity` hook wired (`cpp/patches/w15_full_control_mode.diff` & `CivFullControlPlayer.h`):
      - `CvPlayerAI::AI_conquerCity` calls `CivFC::RunFullControlConquerCity(*this, pCity, bGift, bAllowSphereRemoval)`
@@ -210,14 +210,23 @@ def test_find_peace_deal_winning_extraction_gold_lux_city_and_fow() -> None:
     build_fn = _extract_cpp_function(src, r"\binline\s+bool\s+BuildPeaceDeal\s*\(")
     assert "TRADE_ITEM_CITIES" in build_fn
     assert "kDealOut.AddCityTrade(eOther, prop.their_city_id)" in build_fn
-    assert "!pCity->isCapital()" in build_fn or "pCity->isCapital()" in build_fn
+    assert build_fn.index("!pCity->plot()->isVisible(GET_PLAYER(eMyPlayer).getTeam())") < build_fn.index(
+        "pCity->isCapital()"
+    ) < build_fn.index("kDealOut.AddCityTrade(")
 
     find_fn = _extract_cpp_function(src, r"\binline\s+PeaceDealProposal\s+FindPeaceDeal\s*\(")
     assert "eOffer > PEACE_TREATY_WHITE_PEACE" in find_fn
     assert "kOther.GetWarScore(eMyPlayer)" in find_fn
     assert "pRivalDealAI->GetCityValueForDeal(" in find_fn
-    # Strict human FoW: only revealed non-capital cities may be demanded
-    assert "pLoopCity->plot()->isRevealed(eMyTeam)" in find_fn
+    # Both selection passes and the comparison budget require current sight.
+    loops = list(re.finditer(r"for\s*\(CvCity\* pLoopCity[^{}]+\{", find_fn))
+    assert len(loops) == 3
+    for loop in loops:
+        block = _extract_brace_block(find_fn, loop.end() - 1)
+        guard = block.index("!pLoopCity->plot()->isVisible(eMyTeam)) continue;")
+        assert guard < block.index("pRivalDealAI->GetCityValueForDeal(")
+        if "TRADE_ITEM_CITIES" in block:
+            assert guard < block.index("if (pLoopCity->isCapital()) continue;") < block.index("TRADE_ITEM_CITIES")
     # Winning peace extraction must NOT reject via RivalAcceptsTradeDeal (which requires netVal >= 0!)
     m_ext = re.search(r"if\s*\(\s*eOffer\s*>\s*PEACE_TREATY_WHITE_PEACE\s*\)\s*\{", find_fn)
     assert m_ext is not None

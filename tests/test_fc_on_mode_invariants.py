@@ -1200,3 +1200,87 @@ int main() {
     code = _strip_cpp_comments(header)
     assert "IsDoFAcceptable(" not in code and "IsTooEarlyForDoF(" not in code
     assert "FROM_UI_DIPLO_EVENT_HUMAN_DISCUSSION_WORK_WITH_US" in code
+
+
+@pytest.mark.parametrize("tree", ["policy", "path2_staged/wave17-bm1-criticrouter",
+                                  "path2_staged/wave18-multi-victory"])
+def test_major_peace_requires_activated_treaty(tree, tmp_path):
+    """A rejected deal must leave the war in place, even on a free offer."""
+    import subprocess
+
+    header = (REPO_ROOT / "cpp" / tree / "CivFullControlDiplo.h").read_text()
+    start = header.index("if (RivalAcceptsWhitePeace(")
+    menu = header[start:header.index("// 2. Paid peace", start)]
+    start = header.index("if (chosen.id == DIPLO_PROPOSE_PEACE)")
+    execution = header[start:header.index("else if (chosen.id == DIPLO_DECLARE_WAR)", start)]
+    src = tmp_path / "peace.cpp"
+    src.write_text(r"""
+#include <cstdio>
+struct PeaceDealProposal {
+    bool valid=false, is_paid=false, is_extract=false;
+    int cost_score=0;
+};
+struct CvDeal { CvDeal(int,int) {} };
+struct Team {
+    bool war=true;
+    int forced=0;
+    bool isAtWar(int) { return war; }
+    bool canChangeWarPeace(int) { return true; }
+    void makePeace(int,bool,bool,int) { war=false; ++forced; }
+} kMyTeam;
+struct Audit {
+    int result=-1;
+    void RecordOrderExecution(int,int,const char*,bool ok,int) { result=ok; }
+} audit;
+constexpr int eMyPlayer=0, eOther=1, eOtherTeam=1, iDealDur=20, iPeaceDur=10;
+bool legal, accepted, activated;
+int commits;
+namespace diplo_detail {
+bool RivalAcceptsWhitePeace(int,int) { return true; }
+bool BuildPeaceDeal(int,int,int,int,const PeaceDealProposal&,CvDeal&) { return legal; }
+bool CommitDeal(int,int,CvDeal&) {
+    ++commits;
+    if (accepted && activated) kMyTeam.war=false;
+    return accepted;
+}
+PeaceDealProposal offer() {
+    PeaceDealProposal best;
+""" + menu + r"""
+    return best;
+}
+}
+int run(int kind) {
+    constexpr int DIPLO_PROPOSE_PEACE=1, SUB_DIPLOMACY_PROACTIVE=12;
+    int iSeat=0, iOther=1, iTurn=30, actionsExecuted=0;
+    struct { int last_peace_prop_turn[1][2]; } cd{};
+    struct { int id; } chosen{DIPLO_PROPOSE_PEACE};
+    PeaceDealProposal peaceProp;
+    peaceProp.valid=true;
+    peaceProp.is_paid=kind==1;
+    peaceProp.is_extract=kind==2;
+    auto traceCommitFail = [](int,const char*) {};
+""" + execution + r"""
+    return actionsExecuted;
+}
+int main() {
+    for (int bits=0; bits<8; ++bits) {
+        legal=bits&1; accepted=bits&2; activated=bits&4;
+        for (int kind=0; kind<3; ++kind) {
+            commits=0; audit=Audit(); kMyTeam=Team();
+            int count=run(kind);
+            std::printf("%d %d %d %d %d %d\n", count, audit.result, commits,
+                        kMyTeam.war, kMyTeam.forced, diplo_detail::offer().valid);
+        }
+    }
+}
+""")
+    exe = tmp_path / "peace"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++11", str(src), "-o", str(exe)], check=True)
+    rows = subprocess.check_output([exe], text=True).splitlines()
+    assert len(rows) == 24
+    for i, row in enumerate(rows):
+        bits, kind = divmod(i, 3)
+        success = int(bits == 7)
+        assert list(map(int, row.split())) == [
+            success, success, bits & 1, 1 - success, 0, bits & 1
+        ], (bits, kind, row)

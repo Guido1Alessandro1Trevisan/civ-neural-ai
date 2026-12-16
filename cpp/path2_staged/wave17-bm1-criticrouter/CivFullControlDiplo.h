@@ -989,9 +989,10 @@ inline PeaceDealProposal FindPeaceDeal(const CvPlayer& kPlayer,
 
     // 1B. White peace (preferred baseline, zero cost)
     if (RivalAcceptsWhitePeace(eMyPlayer, eOther)) {
-        best.valid = true;
+        CvDeal kDeal(eMyPlayer, eOther);
         best.is_paid = false;
         best.cost_score = 0;
+        best.valid = BuildPeaceDeal(eMyPlayer, eOther, iDealDur, iPeaceDur, best, kDeal);
         return best;
     }
 
@@ -1729,12 +1730,13 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
             if (peaceProp.valid) {
                 CvDeal kDeal(eMyPlayer, eOther);
                 if (diplo_detail::BuildPeaceDeal(eMyPlayer, eOther, iDealDur, iPeaceDur, peaceProp, kDeal)) {
-                    bPeaceMade = diplo_detail::CommitDeal(eMyPlayer, eOther, kDeal);
-                }
-                if (!bPeaceMade && !peaceProp.is_paid &&
-                    kMyTeam.isAtWar(eOtherTeam) && kMyTeam.canChangeWarPeace(eOtherTeam)) {
-                    kMyTeam.makePeace(eOtherTeam, /*bBumpUnits*/ true, /*bSuppressNotification*/ false, eMyPlayer);
-                    bPeaceMade = !kMyTeam.isAtWar(eOtherTeam);
+                    // Only an activated treaty may end a major war. A failed deal
+                    // must never be converted into unilateral peace.
+                    if (diplo_detail::CommitDeal(eMyPlayer, eOther, kDeal)) {
+                        bPeaceMade = !kMyTeam.isAtWar(eOtherTeam);
+                    } else {
+                        traceCommitFail(49, "ProposePeace");
+                    }
                 }
             }
             audit.RecordOrderExecution(eMyPlayer, SUB_DIPLOMACY_PROACTIVE,
