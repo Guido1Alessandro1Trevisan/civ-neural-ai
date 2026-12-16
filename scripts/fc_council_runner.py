@@ -58,7 +58,8 @@ EVIDENCE_TAXONOMY_RULES = (
     "Never invent bugs; returning 'NO_NEW_HIGH_SEVERITY_FINDINGS' is rewarded over speculation."
 )
 
-DIFF_NAMES = {0: "prince", 1: "king", 2: "emperor", 3: "deity"}
+# Match the actor and learner wire IDs without importing the training stack.
+DIFF_NAMES = {0: "prince", 1: "king", 2: "emperor", 3: "immortal", 4: "deity", 5: "selfplay"}
 
 METHOD_ROI_FAMILIES: Tuple[str, ...] = (
     "es",
@@ -447,18 +448,22 @@ def audit_batch_distribution(npz_path: Path) -> Dict[str, Any]:
                 out["ep_len_mean"] = round(float(np.mean(e_cnts)), 1)
                 out["ep_len_p90"] = round(float(np.percentile(e_cnts, 90)), 1)
                 if "diff_id" in keys:
-                    d_arr = np.asarray(z["diff_id"], dtype=np.int64)
                     ep_diffs = d_arr[e_idx]
                     ep_len_by_diff: Dict[str, float] = {}
+                    episodes_by_diff: Dict[str, int] = {}
                     for dv in np.unique(ep_diffs):
                         mask = ep_diffs == dv
-                        ep_len_by_diff[DIFF_NAMES.get(int(dv), f"diff_{int(dv)}")] = round(
-                            float(np.mean(e_cnts[mask])), 1
-                        )
+                        name = DIFF_NAMES.get(int(dv), f"diff_{int(dv)}")
+                        episodes_by_diff[name] = int(mask.sum())
+                        ep_len_by_diff[name] = round(float(np.mean(e_cnts[mask])), 1)
+                    out["episodes_by_diff"] = episodes_by_diff
                     out["ep_len_mean_by_diff"] = ep_len_by_diff
             if "official_outcome" in keys:
                 o_arr = np.asarray(z["official_outcome"], dtype=np.int64)
                 out["positive_outcome_row_share"] = round(float(np.mean(o_arr > 0)), 4)
+                if "episode_id" in keys:
+                    # Actors repeat the official outcome on every decision of the episode.
+                    out["positive_outcome_episode_share"] = round(float(np.mean(o_arr[e_idx] > 0)), 4)
 
             # Enrich with sibling metrics.json (effective per-subsystem gradient contribution) & manifest.json (lag/retention)
             iteration = training_iteration_dir(p)

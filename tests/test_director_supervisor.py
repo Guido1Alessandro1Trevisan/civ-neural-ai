@@ -1922,3 +1922,21 @@ def test_anti_plateau_basin_retirement_leap_quota_o2_breaker_and_discounted_ucb(
 
 
 
+
+
+def test_council_reports_consumed_episodes_by_actor_difficulty(tmp_path: Path) -> None:
+    from fc_online_actor_worker import DIFF_TO_ID
+
+    batch = tmp_path / "batch.npz"
+    np.savez(
+        batch,
+        episode_id=[10, 10, 10, 11, 12],
+        diff_id=[DIFF_TO_ID["immortal"]] * 4 + [DIFF_TO_ID["deity"]],
+        official_outcome=[2, 2, 2, -1, 0],
+    )
+    report = council.audit_batch_distribution(batch)
+    assert report["diff_row_share"] == {"immortal": 0.8, "deity": 0.2}
+    assert report["ep_len_mean_by_diff"] == {"immortal": 2.0, "deity": 1.0}
+    assert report["episodes_by_diff"] == {"immortal": 2, "deity": 1}
+    assert report["positive_outcome_episode_share"] == 0.3333
+    assert report["positive_outcome_row_share"] == 0.6
