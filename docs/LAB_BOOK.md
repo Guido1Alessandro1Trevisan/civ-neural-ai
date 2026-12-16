@@ -4157,3 +4157,8 @@ Retire these configurations. Arb1188 Gen 4 failed certification. Arb1196 rolled 
 - **Tested on existing receipts, USD 0** No run this turn. The online launchers cap each PPO update at 280,000 decisions. In arb1275 that was 44 to 64 complete games per update, and 88 in arb1303, while 24 VMs with 24 games each were running and 128k to 265k surplus decisions were carried into each later update. arb1303 cost about USD .058 per training game against about USD .0026 per game on the evaluation fleet. The decision cap, not fleet capacity, sets the number of terminal outcomes per update.
 - **Proposed** H486. Check locally whether the learner can take one update of at least 500 complete games under the Gate 1 sampling rules before another online design is funded. Whether larger updates would have changed any null result is untested. No spend, no strength claim.
 
+
+### 2026-12-16 · arb1318 · Can one online update hold 500 games?
+
+- **Tested on existing receipts, USD 0** No run this turn. The controller has no GPU, so H486 could not be run locally. From arb1275 metrics, one learner update took 301 to 354 seconds for 222k to 239k decisions at three epochs. Scaling linearly, 2M decisions is about 45 minutes on one A100. The trainer loads the whole batch onto the GPU; tensor shapes at the 64-entity bucket give roughly 8 KB per decision, about 16 GB for 2M decisions before activations. Peak memory was never logged, so this is an estimate. Stale drops in arb1275 rose to 109 per iteration and fell mostly on games of 250 or more turns.
+- **Proposed** Replay archived shards as one 1M to 2M decision update on a single A100 and log peak memory, wall time and stale drops by game length, with a registered prediction. No spend, no strength claim.
