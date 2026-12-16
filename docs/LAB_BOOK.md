@@ -4151,3 +4151,9 @@ Retire these configurations. Arb1188 Gen 4 failed certification. Arb1196 rolled 
 
 - **Proposed** No run this turn. Across seven champion control panels already reported (arb1267, 1271, 1287, 1292, 1297, 1308, 1312) the incumbent won 2 of 252 non-sealed Dev-Deity games. Engines differ between panels, so this is a floor and not a single estimate. At that floor a 36-pair panel only reaches exact p<.05 for a lift of roughly 15 points. A 36-game panel costs about USD .09, so the next Deity screen should use at least 108 pairs or be judged on Emperor and Immortal wins.
 - **Proposed, held** arb1315 (seven-layer identity init with DAPO, about USD 16) will not launch as written. It starts at the champion function and its screen is too small. The 960030 certificate miss on the war_mid_late probes is fail-closed coverage (every retry an explained reveal, five other probes pass) on both the `TACTICS=6` arm and the arb1284 control. No leak shown, none excluded. No spend, no strength claim.
+
+### 2026-12-16 · arb1317 · How many outcomes does one online update see?
+
+- **Tested on existing receipts, USD 0** No run this turn. The online launchers cap each PPO update at 280,000 decisions. In arb1275 that was 44 to 64 complete games per update, and 88 in arb1303, while 24 VMs with 24 games each were running and 128k to 265k surplus decisions were carried into each later update. arb1303 cost about USD .058 per training game against about USD .0026 per game on the evaluation fleet. The decision cap, not fleet capacity, sets the number of terminal outcomes per update.
+- **Proposed** H486. Check locally whether the learner can take one update of at least 500 complete games under the Gate 1 sampling rules before another online design is funded. Whether larger updates would have changed any null result is untested. No spend, no strength claim.
+
