@@ -1751,3 +1751,50 @@ def test_settle_site_unchanged_in_control_stays_unexplained(monkeypatch):
     b = _settle_stream(9, 5, prev_site=same)
     monkeypatch.setattr(cert, "read_cpp_fct1_stream", lambda p, **k: {"a": a, "b": b}[p])
     assert cert._classify_mid_turn_reveal("a", "b", 55)["verdict"] == "UNEXPLAINED_WORLD_DIFF"
+
+
+@pytest.mark.parametrize("mutation", [
+    None, "seen", "no_move", "two_hexes", "distance", "hp", "other", "relations", "mask", "prefix",
+])
+def test_reordered_enemy_hop(monkeypatch, mutation):
+    # The probe displaces one hidden unit. Moving into sight reveals the displaced
+    # unit behind two previously visible rows in the priority-sorted enemy list.
+    w = SimpleNamespace(seat=0, turn=39, world_epoch_id=2, mask=np.ones(5),
+                        type_id=np.array([3, 7, 8, 8, 8]), rel_id=np.zeros((5, 5)),
+                        hex_qr=np.array([[0, 0], [8, 0], [9, 0], [8, 4], [7, 6]]),
+                        feat=np.zeros((5, 32), dtype=np.float32))
+    w.feat[2:, 7] = np.array([9, 12, 13]) / 25
+    prev = copy.deepcopy(w)
+    prev.world_epoch_id = 1
+    if mutation != "seen":
+        prev.mask[2] = 0
+    if mutation != "no_move":
+        prev.hex_qr[1] = [5, 0]
+    if mutation == "relations":
+        w.rel_id[2, 0] = 1
+    if mutation == "mask":
+        w.mask[3] = 0
+    d = SimpleNamespace(seat=0, turn=39, world_epoch_id=1, chosen_idx=0)
+    a = SimpleNamespace(worlds=[prev, w], decisions=[d])
+    b = copy.deepcopy(a)
+    v = b.worlds[-1]
+    v.hex_qr[2:] = [[8, 4], [7, 6], [10, 0]]
+    v.feat[2:, 7] = np.array([12, 13, 10]) / 25
+    if mutation == "two_hexes":
+        v.hex_qr[4] = [11, 0]
+        v.feat[4, 7] = 11 / 25
+    elif mutation == "distance":
+        v.feat[4, 7] = 8 / 25
+    elif mutation == "hp":
+        v.feat[4, 4] = 1
+    elif mutation == "other":
+        v.feat[2, 4] = 1
+    elif mutation == "prefix":
+        b.decisions[0].chosen_idx = 1
+    monkeypatch.setattr(cert, "read_cpp_fct1_stream", lambda p, **kw: {"a": a, "b": b}[p])
+    for x, y in (("a", "b"), ("b", "a")):
+        result = cert._classify_mid_turn_reveal(x, y, 39)
+        if mutation is None:
+            assert result["verdict"] == "LEGIT_REVEAL" and result["reordered_enemy_hop"]
+        else:
+            assert result["verdict"] == ("PREFIX_DIFF" if mutation == "prefix" else "UNEXPLAINED_WORLD_DIFF")

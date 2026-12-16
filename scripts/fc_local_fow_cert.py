@@ -953,6 +953,48 @@ def _classify_post_turn_incoming(
             "divergent_requests": [len(ds[0]) - i, len(ds[1]) - i]}
 
 
+def _reordered_enemy_hop(a: Any, b: Any, changed: np.ndarray, seen: set, previous: Any) -> bool:
+    """Explain one newly visible unit changing sort priority with distance to our cities.
+
+    Called only after identical metadata, relations and decision prefixes. Removing the
+    moved row must restore the exact original order, including previously seen units.
+    This only authorizes a retry, never a passing probe.
+    """
+    if (len(changed) < 2 or np.any(np.diff(changed) != 1)
+            or np.shape(getattr(a, "rel_id", None)) != (len(a.mask), len(a.mask))
+            or not np.all(a.mask[changed]) or not np.all(a.type_id[changed] == _TOK_ENEMY_UNIT)):
+        return False
+
+    def positions(w, token):
+        return {tuple(w.hex_qr[j]) for j in np.flatnonzero(w.mask) if w.type_id[j] == token}
+
+    cities = positions(a, _TOK_OWN_CITY)
+    arrivals = positions(a, _TOK_OWN_UNIT) - positions(previous, _TOK_OWN_UNIT)
+    if not cities or not arrivals:
+        return False
+    # Increasing distance lowers priority. Try either direction of the stable shift.
+    for src, dst in ((a, b), (b, a)):
+        i, j = int(changed[0]), int(changed[-1])
+        x, y = tuple(src.hex_qr[i]), tuple(dst.hex_qr[j])
+        if x in seen or y in seen or _hex_distance(a, x, y) != 1:
+            continue
+        if not any(max(_hex_distance(a, h, u) for h in (x, y)) <= 3 for u in arrivals):
+            continue
+        dx, dy = (min(_hex_distance(a, h, c) for c in cities) for h in (x, y))
+        if dy != dx + 1 or dy > 50:
+            continue
+        if (src.feat[i, 7] != np.float32(dx / 25) or dst.feat[j, 7] != np.float32(dy / 25)
+                or not np.array_equal(np.flatnonzero(src.feat[i] != dst.feat[j]), [7])):
+            continue
+        order = np.arange(len(a.mask))
+        order[i:j + 1] = np.roll(changed, 1)
+        if (np.array_equal(src.hex_qr[i + 1:j + 1], dst.hex_qr[i:j])
+                and np.array_equal(src.feat[i + 1:j + 1], dst.feat[i:j])
+                and np.array_equal(src.rel_id, dst.rel_id[np.ix_(order, order)])):
+            return True
+    return False
+
+
 def _classify_mid_turn_reveal(f0: Path, f1: Path, turn: int) -> Dict[str, Any]:
     s0 = read_cpp_fct1_stream(str(f0), allow_truncated=False)
     s1 = read_cpp_fct1_stream(str(f1), allow_truncated=False)
@@ -987,7 +1029,7 @@ def _classify_mid_turn_reveal(f0: Path, f1: Path, turn: int) -> Dict[str, Any]:
         return post_inc
     # The city intervention changes HP only. Feature 8 means visible now,
     # feature 9 identifies minor civs. Enemy units are emitted only in sight.
-    # Fail closed on reordered tokens, different metadata and previously visible hexes.
+    # Validate metadata before considering a distance-driven enemy reorder.
     reject = {"verdict": "UNEXPLAINED_WORLD_DIFF", "epoch": int(ep)}
     seen = {tuple(w.hex_qr[r]) for w in prefix for r in np.flatnonzero(w.mask)
             if w.type_id[r] == 8 or (w.type_id[r] == 4 and w.feat[r, 8] == 1)}
@@ -1003,6 +1045,10 @@ def _classify_mid_turn_reveal(f0: Path, f1: Path, turn: int) -> Dict[str, Any]:
                               np.any(a.hex_qr != b.hex_qr, axis=1))
     if not len(changed):
         return reject
+    if _reordered_enemy_hop(a, b, changed, seen, prefix[-1]):
+        return {"verdict": "LEGIT_REVEAL", "epoch": int(ep), "diff_types": [8],
+                "reordered_enemy_hop": True, "identical_turn_frames_before": len(prefix),
+                "identical_turn_decisions_before": sum(d.turn == turn for d in pre[0])}
     own = [tuple(int(v) for v in a.hex_qr[j]) for j in np.flatnonzero(a.mask)
            if int(a.type_id[j]) in (_TOK_OWN_CITY, _TOK_OWN_UNIT)]
     for r in changed:
