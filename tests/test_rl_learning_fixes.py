@@ -4668,3 +4668,40 @@ def test_validation_preserves_singleton_curriculum_anchor(anchor_wins, n_opening
         assert info["val_n_seeds"] == n_val
         assert info["val_pos_seeds"] == (0 if anchor_wins else n_val)
         assert len(train) + len(val) == len(seeds)
+
+
+@pytest.mark.parametrize("quota", ["difficulty", "scenario", "uncapped"])
+def test_held_crn_merge_keeps_replicas_together(tmp_path, quota):
+    # A complete octet fits, followed by room for just three of the next eight.
+    # Interleave the replicas to make row adjacency insufficient.
+    path = tmp_path / "replicas.npz"
+    out = tmp_path / "batch.npz"
+    seeds = np.array([100] * 8 + [101, 102] * 8)
+    diff = np.where(seeds == 100, 4, 0)
+    turns = (diff == 0).astype(int) if quota == "scenario" else np.zeros(24, int)
+    np.savez(path, episode_id=np.arange(24), decision_id=np.arange(24),
+             diff_id=diff, seed=seeds, turn=turns, done=np.ones(24, bool))
+    opts = {}
+    if quota == "difficulty":
+        opts.update(max_diff_row_shares={0: .60}, min_diff_row_shares={0: .25})
+    if quota == "scenario":
+        opts.update(max_scenario_row_share=.60)
+    meta = online_rl.merge_and_validate_npz_shards(
+        [path], out, max_decisions=19, hold_complete_crn_groups=True, **opts)
+    with np.load(out) as z:
+        assert z["episode_id"].tolist() == list(range(8)) + list(range(8, 24, 2))
+        assert z["done"].all()
+    assert meta["n_episodes"] == meta["n_samples"] == 16
+    if quota == "scenario":
+        assert meta["scenario_episodes"] == meta["full_episodes"] == 8
+
+
+def test_held_crn_merge_never_overflows_or_splits_first_group(tmp_path):
+    path = tmp_path / "replicas.npz"
+    out = tmp_path / "batch.npz"
+    np.savez(path, episode_id=np.arange(8), seed=np.ones(8, int),
+             diff_id=np.full(8, 4), done=np.ones(8, bool))
+    with pytest.raises(ValueError, match="complete CRN group"):
+        online_rl.merge_and_validate_npz_shards(
+            [path], out, max_decisions=7, hold_complete_crn_groups=True)
+    assert not out.exists()

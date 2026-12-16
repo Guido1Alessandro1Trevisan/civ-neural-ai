@@ -1432,6 +1432,7 @@ def merge_and_validate_npz_shards(
     *,
     observed_cp_leak: int = 0,
     target_k: int = 64,
+    hold_complete_crn_groups: bool = False,
     max_decisions: int = 0,
     max_diff_row_shares: Optional[Mapping[int, float]] = None,
     min_diff_row_shares: Optional[Mapping[int, float]] = None,
@@ -1538,133 +1539,95 @@ def merge_and_validate_npz_shards(
         merged_scenario_eps = 0
         merged_full_eps = 0
 
-        if (norm_diff_caps or norm_scen_cap is not None) and "episode_id" in keys and "diff_id" in keys:
+        # The actor has already buffered replicas. Preserve its (difficulty, seed)
+        # groups through *every* quota, even across non-adjacent shard spans.
+        grouped = hold_complete_crn_groups and "seed" in keys
+        if (grouped or norm_diff_caps or norm_scen_cap is not None) and "episode_id" in keys and "diff_id" in keys:
             eff_cap = cap if cap > 0 else total_input_rows
-            uncapped_full_eps: List[Tuple[int, int, int, int]] = []  # (shard_idx, start, end, diff_id)
-            scen_eps: List[Tuple[int, int, int, int]] = []  # strictly causal turn[ep_start] > 0
-            capped_eps_by_diff: Dict[int, List[Tuple[int, int, int, int]]] = {d: [] for d in norm_diff_caps}
-            has_turn_col = "turn" in keys
+            units: Dict[Tuple[int, ...], List[Tuple[int, int, int]]] = {}
             for s_idx, (p, shard_n, _l_s, _hdrs) in enumerate(scanned):
                 with np.load(p, allow_pickle=False) as z:
-                    ep_col = np.asarray(z["episode_id"])
-                    diff_col = np.asarray(z["diff_id"])
-                    turn_col = np.asarray(z["turn"]) if has_turn_col else None
-                if shard_n <= 0:
-                    continue
-                ep_start = 0
-                cur_ep = int(ep_col[0])
-                for r_idx in range(1, shard_n + 1):
-                    if r_idx == shard_n or int(ep_col[r_idx]) != cur_ep:
-                        ep_d = int(diff_col[ep_start])
-                        is_scen_ep = bool(turn_col is not None and int(turn_col[ep_start]) > 0)
-                        rec = (s_idx, ep_start, r_idx, ep_d)
-                        if norm_scen_cap is not None and is_scen_ep:
-                            scen_eps.append(rec)
-                        elif ep_d in norm_diff_caps:
-                            capped_eps_by_diff[ep_d].append(rec)
-                        else:
-                            uncapped_full_eps.append(rec)
-                        if r_idx < shard_n:
-                            ep_start = r_idx
-                            cur_ep = int(ep_col[r_idx])
-                del ep_col, diff_col, turn_col
+                    episodes = z["episode_id"]
+                    diffs = z["diff_id"]
+                    turns = z["turn"] if norm_scen_cap is not None and "turn" in keys else None
+                    seeds = z["seed"] if grouped else None
+                bounds = np.r_[0, np.flatnonzero(episodes[1:] != episodes[:-1]) + 1, shard_n]
+                for start, end in zip(bounds[:-1], bounds[1:]):
+                    st, en = int(start), int(end)
+                    scenario = int(turns is not None and turns[st] > 0)
+                    identity = (int(seeds[st]),) if grouped else (s_idx, st)
+                    key = (int(diffs[st]), scenario, *identity)
+                    units.setdefault(key, []).append((s_idx, st, en))
 
-            if uncapped_full_eps or (norm_scen_cap is not None and scen_eps):
-                diff_quota_applied = bool(norm_diff_caps)
+            uncapped = []
+            scenarios = []
+            capped = {d: [] for d in norm_diff_caps}
+            for (diff, scenario, *_), spans in units.items():
+                pool = scenarios if scenario else capped.get(diff, uncapped)
+                pool.append(spans)
+
+            if grouped or uncapped or scenarios:
+                diff_quota_applied = bool(norm_diff_caps and (uncapped or scenarios))
                 chosen_by_shard: Dict[int, List[Tuple[int, int]]] = {}
-                # Strictly causal Turn-0 diff_id floor reservation: if a capped diff (e.g. Prince)
-                # has a configured floor AND available episodes, reserve up to its floor rows first
-                # so high-volume King/Emperor chunks never starve Prince down to 0%.
-                floor_reserved_rows = 0
-                floor_used_by_diff: Dict[int, int] = {}
-                floor_taken_eps: Dict[int, set[Tuple[int, int, int]]] = {}
-                for d_id, min_share in sorted(norm_diff_floors.items()):
-                    if d_id not in capped_eps_by_diff or not capped_eps_by_diff[d_id]:
-                        continue
-                    floor_budget = int(math.floor(float(eff_cap) * min_share))
-                    cap_budget = int(math.floor(float(eff_cap) * norm_diff_caps.get(d_id, 1.0)))
-                    d_used = 0
-                    taken_set: set[Tuple[int, int, int]] = set()
-                    for s_idx, st, en, _d in capped_eps_by_diff[d_id]:
-                        ep_len = en - st
-                        if d_used > 0 and d_used + ep_len > cap_budget:
-                            continue
-                        if d_used == 0 and ep_len > max(floor_budget, cap_budget):
-                            continue
-                        chosen_by_shard.setdefault(s_idx, []).append((st, en))
-                        taken_set.add((s_idx, st, en))
-                        d_used += ep_len
-                        merged_full_eps += 1
-                        if d_used >= floor_budget:
-                            break
-                    floor_used_by_diff[d_id] = d_used
-                    floor_taken_eps[d_id] = taken_set
-                    floor_reserved_rows += d_used
 
-                # Bug #33: Strictly causal scenario-bank quota (turn[ep_start] > 0) — reserve up to
-                # `eff_cap * norm_scen_cap` for scenario episodes while leaving full-game capacity
-                # guaranteed whenever full games are present (never 100% scenario or 0% scenario!).
-                scen_rows_used = 0
-                if norm_scen_cap is not None and scen_eps:
-                    scenario_quota_applied = True
-                    has_full_pool = bool(uncapped_full_eps or any(capped_eps_by_diff.values()))
-                    scen_budget = (
-                        int(math.floor(float(eff_cap) * norm_scen_cap))
-                        if has_full_pool
-                        else eff_cap
-                    )
-                    for s_idx, st, en, _d in scen_eps:
-                        ep_len = en - st
-                        if scen_rows_used > 0 and scen_rows_used + ep_len > scen_budget:
+                def take(pool, budget, *, floor=None, allow_oversize=False):
+                    """Select whole units in input order, leaving all other spans untouched."""
+                    nonlocal episode_boundary_cut, single_episode_exceeded_cap
+                    used = count = 0
+                    for spans in pool:
+                        size = sum(en - st for _, st, en in spans)
+                        if used + size > budget:
                             episode_boundary_cut = True
-                            continue
-                        if scen_rows_used == 0 and ep_len > scen_budget and has_full_pool:
-                            continue
-                        chosen_by_shard.setdefault(s_idx, []).append((st, en))
-                        scen_rows_used += ep_len
-                        merged_scenario_rows += ep_len
-                        merged_scenario_eps += 1
-                        if scen_rows_used >= scen_budget:
-                            episode_boundary_cut = True
-                            break
-
-                uncapped_cap = max(1, eff_cap - floor_reserved_rows - scen_rows_used)
-                uncapped_rows = 0
-                for s_idx, st, en, _d in uncapped_full_eps:
-                    ep_len = en - st
-                    if uncapped_rows > 0 and uncapped_rows + ep_len > uncapped_cap:
-                        episode_boundary_cut = True
-                        continue
-                    chosen_by_shard.setdefault(s_idx, []).append((st, en))
-                    uncapped_rows += ep_len
-                    merged_full_eps += 1
-                    if uncapped_rows >= uncapped_cap:
-                        if uncapped_rows + floor_reserved_rows + scen_rows_used > eff_cap:
+                            if used or not allow_oversize:
+                                continue
                             single_episode_exceeded_cap = True
-                        episode_boundary_cut = True
-                        break
+                        for idx, st, en in spans:
+                            chosen_by_shard.setdefault(idx, []).append((st, en))
+                        used += size
+                        count += len(spans)
+                        if used >= (budget if floor is None else floor):
+                            break
+                    return used, count
 
-                selected_rows = uncapped_rows + floor_reserved_rows + scen_rows_used
-                non_capped_rows = uncapped_rows + scen_rows_used
-                for d_id, max_share in sorted(norm_diff_caps.items()):
-                    if selected_rows >= eff_cap or max_share <= 0.0:
+                # With only one capped difficulty there is no competing pool.
+                if not uncapped and not scenarios:
+                    uncapped = list(units.values())
+                    capped = {}
+                reserved = {}
+                remaining = eff_cap
+                for diff, share in sorted(norm_diff_floors.items()):
+                    pool = capped.get(diff)
+                    if not pool:
                         continue
-                    max_by_ratio = int(math.floor(float(non_capped_rows) * max_share / max(1e-9, 1.0 - max_share)))
-                    d_already = int(floor_used_by_diff.get(d_id, 0))
-                    d_budget = min(max(0, max_by_ratio - d_already), max(0, eff_cap - selected_rows))
-                    d_used = 0
-                    taken_set = floor_taken_eps.get(d_id, set())
-                    for s_idx, st, en, _d in capped_eps_by_diff.get(d_id, []):
-                        if (s_idx, st, en) in taken_set:
-                            continue
-                        ep_len = en - st
-                        if d_used + ep_len > d_budget:
-                            episode_boundary_cut = True
-                            continue
-                        chosen_by_shard.setdefault(s_idx, []).append((st, en))
-                        d_used += ep_len
-                        selected_rows += ep_len
-                        merged_full_eps += 1
+                    budget = min(remaining, int(eff_cap * norm_diff_caps[diff]))
+                    used, count = take(pool, budget, floor=int(eff_cap * share))
+                    reserved[diff] = used
+                    remaining -= used
+                    merged_full_eps += count
+
+                if scenarios:
+                    scenario_quota_applied = True
+                    limit = int(eff_cap * norm_scen_cap) if uncapped or any(capped.values()) else eff_cap
+                    merged_scenario_rows, merged_scenario_eps = take(scenarios, min(remaining, limit))
+                    remaining -= merged_scenario_rows
+
+                used, count = take(uncapped, remaining, allow_oversize=not grouped)
+                remaining -= used
+                merged_full_eps += count
+                non_capped_rows = used + merged_scenario_rows
+                for diff, pool in sorted(capped.items()):
+                    share = norm_diff_caps[diff]
+                    limit = int(non_capped_rows * share / max(1e-9, 1.0 - share))
+                    budget = min(remaining, limit - reserved.get(diff, 0))
+                    if budget <= 0:
+                        continue
+                    available = [spans for spans in pool
+                                 if spans[0][1:] not in chosen_by_shard.get(spans[0][0], ())]
+                    used, count = take(available, budget)
+                    remaining -= used
+                    merged_full_eps += count
+                if grouped and not chosen_by_shard:
+                    raise ValueError("No complete CRN group fits the decision cap and quotas")
 
                 for s_idx, (p, shard_n, l_s, hdrs) in enumerate(scanned):
                     spans = chosen_by_shard.get(s_idx)
@@ -8791,6 +8754,7 @@ class OnlineRLLineage:
                 merged_path,
                 observed_cp_leak=0,
                 max_decisions=self.config.max_decisions_per_update,
+                hold_complete_crn_groups=bool(self.config.hold_complete_crn_groups),
                 max_diff_row_shares=({0: max_prince_row_share} if max_prince_row_share is not None else None),
                 min_diff_row_shares=({0: min_prince_row_share} if min_prince_row_share is not None else None),
                 max_scenario_row_share=max_scenario_row_share,

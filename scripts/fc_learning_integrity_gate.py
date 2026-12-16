@@ -553,6 +553,7 @@ def check_reference_gae_truncation_parity() -> Dict[str, Any]:
             reasons.append(f"fc_real_bnw_rl.compute_turn_gae mismatch: max_abs_diff={bnw_parity_diff:.3e} >= 1e-5")
 
     # Verify fc_online_rl.merge_and_validate_npz_shards never splits an episode or forges mid-game done=True
+    group_cut_ok: Optional[bool] = None
     shard_cut_ok: Optional[bool] = None
     shard_false_terminals = 0
     if hasattr(online_rl, "merge_and_validate_npz_shards"):
@@ -594,6 +595,20 @@ def check_reference_gae_truncation_parity() -> Dict[str, Any]:
                     f"false_terminals={shard_false_terminals}"
                 )
 
+            # A difficulty quota can split a held K=8 group without splitting
+            # any episode. The final three slots must remain unused.
+            np.savez(shard_p, episode_id=np.arange(24), decision_id=np.arange(24),
+                     seed=np.repeat([10, 11, 12], 8), diff_id=np.repeat([4, 0, 0], 8),
+                     done=np.ones(24, dtype=bool))
+            online_rl.merge_and_validate_npz_shards(
+                [shard_p], out_p, max_decisions=19, hold_complete_crn_groups=True,
+                max_diff_row_shares={0: .60}, min_diff_row_shares={0: .25},
+            )
+            with np.load(out_p, allow_pickle=False) as zm:
+                group_cut_ok = np.array_equal(zm["episode_id"], np.arange(16))
+            if not group_cut_ok:
+                reasons.append("Difficulty quota split or displaced a held CRN group")
+
     return {
         "ok": len(reasons) == 0,
         "reasons": reasons,
@@ -607,6 +622,7 @@ def check_reference_gae_truncation_parity() -> Dict[str, Any]:
             "decision_level_ret_diff": dec_ret_diff,
             "bnw_rl_parity_diff": bnw_parity_diff,
             "shard_episode_boundary_cut_ok": shard_cut_ok,
+            "shard_crn_group_cut_ok": group_cut_ok,
             "shard_false_terminals": shard_false_terminals,
         },
     }

@@ -2525,3 +2525,15 @@ def test_gate_rejects_validation_taking_sole_prince_opening(monkeypatch, n_openi
 
     monkeypatch.setattr(learner, "build_stratified_seed_val_split", force_anchor_into_validation)
     assert "validation removed or split the sole Prince opening" in gate.check_online_partitions()["reasons"]
+
+
+def test_mutation_quota_splits_held_crn_group(monkeypatch):
+    original = online_rl.merge_and_validate_npz_shards
+
+    def episode_only(*args, **kwargs):
+        kwargs.pop("hold_complete_crn_groups", None)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(online_rl, "merge_and_validate_npz_shards", episode_only)
+    report = gate.run_gate()
+    assert "reference_gae_truncation_parity" in report["failed_checks"]
