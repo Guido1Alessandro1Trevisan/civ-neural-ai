@@ -175,9 +175,11 @@ def clear_probe_cache() -> None:
 
 
 def canonical_env_sha(env_map: Mapping[str, Any]) -> str:
-    """Deterministic SHA256 over the sorted probe environment (plus ensemble member SHAs)."""
+    """Bind the probe environment to the contents of referenced policy files."""
     items = sorted((str(k), str(v)) for k, v in env_map.items())
     payload: Dict[str, Any] = {"env": items}
+    if env_map.get("CIV5_FC_REPLAY_SCRIPT"):
+        payload["replay_sha256"] = sha_file(Path(env_map["CIV5_FC_REPLAY_SCRIPT"]))
     ens_raw = str(env_map.get("CIV5_FC_ENSEMBLE_WEIGHTS") or "").strip()
     if ens_raw:
         ens_hashes: List[Tuple[str, str]] = []
@@ -1442,6 +1444,8 @@ def certify_arm(
         else:
             par = {"n_checked": 0, "max_abs_diff": 1.0, "feat_dtype": "missing"}
 
+    if env_map.get("CIV5_FC_REPLAY_SCRIPT") and canonical_env_sha(env_map) != env_sha:
+        reasons.append("replay policy changed during certification")
     if len(passing) < 4:
         reasons.append(f"fewer than 4 passing probes ({len(passing)})")
     if len({p["map"] for p in passing}) < 3:
@@ -1470,6 +1474,7 @@ def certify_arm(
         "checkpoint_sha256": checkpoint_sha,
         "ensemble_sha256": ens_sha,
         "env": env_map,
+        "env_sha256": env_sha,
         "parity": par,
         "cache_hits": int(cache_hits),
         "passing_probes": passing,

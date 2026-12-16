@@ -455,6 +455,26 @@ def _select_frontier_water_pair(
     return valid[0]
 
 
+def _frontier_policy_env(environ):
+    """Use identical policy inputs for site discovery and both water mutations."""
+    knobs = (
+        "CIV5_FC_REPLAY_SCRIPT",
+        "CIV5_FC_PATH2_TACTICS",
+        "CIV5_FC_PATH2_DIPLO",
+        "CIV5_FC_PLAN_BIAS",
+        "CIV5_FC_PLAN_BIAS_STRENGTH",
+        "CIV5_FC_PLAN_START_TURN",
+        "CIV5_FC_PLAN_END_TURN",
+        "CIV5_FC_PLAN_SUB_MASK",
+        "CIV5_FC_MACRO_EPS",
+        "CIV5_FC_SEED",
+        "CIV5_FC_TEMP",
+        "CIV5_FC_V18_CULTURE_OBS",
+        "CIV5_FC_V18_CS_GIFT_UNCAP",
+    )
+    return {key: environ[key] for key in knobs if key in environ}
+
+
 def test_live_unrevealed_water_invariance(monkeypatch):
     """Replay the frontier counterexample with G8 or an explicitly pinned candidate."""
     import os
@@ -533,24 +553,7 @@ end)
                     script.write_text(lua_src)
                 env = dict(cert.BASE_ENV, CIV5_FC_PATH2_WORKERS="0", CIV5_FC_FCT1_PATH=str(path),
                            CIV5_FC_RECORD_BC_PATH=str(work / "choices.jsonl"))
-                # Bug #197 & #259: the frontier probe must run the exact arm under test (including
-                # plan-bias, SUB-mask, MACRO_EPS, seed, and temp), not greedy BASE_ENV defaults.
-                for knob in (
-                    "CIV5_FC_PATH2_TACTICS",
-                    "CIV5_FC_PATH2_DIPLO",
-                    "CIV5_FC_PLAN_BIAS",
-                    "CIV5_FC_PLAN_BIAS_STRENGTH",
-                    "CIV5_FC_PLAN_START_TURN",
-                    "CIV5_FC_PLAN_END_TURN",
-                    "CIV5_FC_PLAN_SUB_MASK",
-                    "CIV5_FC_MACRO_EPS",
-                    "CIV5_FC_SEED",
-                    "CIV5_FC_TEMP",
-                    "CIV5_FC_V18_CULTURE_OBS",
-                    "CIV5_FC_V18_CS_GIFT_UNCAP",
-                ):
-                    if os.environ.get(knob) is not None:
-                        env[knob] = os.environ[knob]
+                env.update(_frontier_policy_env(os.environ))
                 if mode != "primary":
                     env.update(ensemble)
                 result = cert._run_local_game(work, binary=Path(binary).resolve(), checkpoint=elite,
@@ -624,9 +627,7 @@ end)
             script.write_text(discover_lua)
             env = dict(cert.BASE_ENV, CIV5_FC_PATH2_WORKERS="0", CIV5_FC_FCT1_PATH=str(disc_fct1),
                        CIV5_FC_RECORD_BC_PATH=str(disc_dir / "choices.jsonl"))
-            for knob in ("CIV5_FC_PATH2_TACTICS", "CIV5_FC_PATH2_DIPLO"):
-                if os.environ.get(knob) is not None:
-                    env[knob] = os.environ[knob]
+            env.update(_frontier_policy_env(os.environ))
             env.update(ensemble)
             res_d = cert._run_local_game(disc_dir / "w", binary=Path(binary).resolve(), checkpoint=elite,
                                          seed=960050, map_name="Continents", turns=12, env_map=env)
@@ -816,7 +817,10 @@ int main() {
         assert cpp.read_bytes() == drift
 
 
-def test_ensemble_cert_runs_primary_parity_in_workspace(monkeypatch, tmp_path):
+@pytest.mark.parametrize("replace_order", [False, True])
+def test_ensemble_cert_runs_primary_parity_in_workspace(monkeypatch, tmp_path, replace_order):
+    order = tmp_path / "order.jsonl"
+    order.write_text('{"turn":0,"sub_id":1,"tag":"UNIT_WORKER"}\n')
     members = [tmp_path / name for name in ("primary", "second")]
     for p in members:
         p.write_text(p.name)
@@ -837,6 +841,8 @@ def test_ensemble_cert_runs_primary_parity_in_workspace(monkeypatch, tmp_path):
 
     def parity(path, model, **kw):
         assert path.is_file() and model == str(members[0])
+        if replace_order:
+            order.write_text('{"turn":0,"sub_id":1,"tag":"BUILDING_MONUMENT"}\n')
         return dict(n_checked=200, max_abs_diff=0.0, feat_dtype="fp32")
 
     monkeypatch.setattr(cert, "run_probe", probe)
@@ -844,10 +850,15 @@ def test_ensemble_cert_runs_primary_parity_in_workspace(monkeypatch, tmp_path):
     monkeypatch.setattr(cert, "load_cvfc_binary", str)
     monkeypatch.setattr(cert, "verify_live_fct1_logprob_parity", parity)
     result = cert.certify_arm(key="ens", binary=members[0], checkpoint=members[0], probes=probes,
-                              env_overrides=dict(CIV5_FC_ENSEMBLE_WEIGHTS=str(members[1]),
+                              env_overrides=dict(CIV5_FC_REPLAY_SCRIPT=str(order),
+                                                 CIV5_FC_ENSEMBLE_WEIGHTS=str(members[1]),
                                                  CIV5_FC_ENSEMBLE_MODE="prob"),
                               out_json=tmp_path / "cert.json")
-    assert result["passed"] and result["ensemble_sha256"] == [cert.sha_file(members[1])]
+    assert result["ensemble_sha256"] == [cert.sha_file(members[1])]
+    assert result["passed"] is not replace_order
+    assert (result["env_sha256"] != cert.canonical_env_sha(result["env"])) == replace_order
+    if replace_order:
+        assert result["reasons"] == ["replay policy changed during certification"]
 
 
 @pytest.mark.parametrize("mutation", ["none", "changed", "missing", "late", "other", "prefix"])
@@ -1798,3 +1809,48 @@ def test_reordered_enemy_hop(monkeypatch, mutation):
             assert result["verdict"] == "LEGIT_REVEAL" and result["reordered_enemy_hop"]
         else:
             assert result["verdict"] == ("PREFIX_DIFF" if mutation == "prefix" else "UNEXPLAINED_WORLD_DIFF")
+
+
+def test_replay_content_changes_probe_key(tmp_path):
+    script = tmp_path / "opening.jsonl"
+    env = {"CIV5_FC_REPLAY_SCRIPT": str(script)}
+    script.write_text('{"turn":0,"sub_id":1,"tag":"UNIT_WORKER"}\n')
+    worker = cert.canonical_env_sha(env)
+    script.write_text('{"turn":0,"sub_id":1,"tag":"BUILDING_MONUMENT"}\n')
+    assert cert.canonical_env_sha(env) != worker
+    script.unlink()
+    with pytest.raises(FileNotFoundError):
+        cert.canonical_env_sha(env)
+
+
+@pytest.mark.parametrize("discovery", [False, True])
+def test_frontier_uses_candidate_opening(monkeypatch, tmp_path, discovery):
+    """Inspect both the canonical game and the fallback site discovery game."""
+    checkpoint = tmp_path / "candidate"
+    checkpoint.write_bytes(b"test")
+    script = tmp_path / "order.jsonl"
+    script.write_text('{"turn":0,"sub_id":1,"tag":"BUILDING_MONUMENT"}\n')
+    settings = {"CIV5_FC_REPLAY_SCRIPT": str(script), "CIV5_FC_V18_CULTURE_OBS": "1"}
+    for name, value in settings.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("CIV5_FOW_TEST_BINARY", str(tmp_path / "binary"))
+    monkeypatch.setenv("CIV5_FOW_TEST_ELITE", str(checkpoint))
+    monkeypatch.setenv("CIV5_FOW_TEST_CHECKPOINT_SHA256", cert.sha_file(checkpoint))
+    monkeypatch.delenv("CIV5_FC_ENSEMBLE_WEIGHTS", raising=False)
+    monkeypatch.delenv("CIV5_FOW_TEST_ENSEMBLE_SHA256", raising=False)
+
+    class Observed(Exception):
+        pass
+
+    def inspect(work, *, env_map, **kwargs):
+        if discovery and work.parent.name == "canonical":
+            work.mkdir()
+            (work / "stderr.log").write_text("")
+            return {"rc": 0, "cp_leak": 0, "unhandled": 0}
+        assert work.parent.name == ("discover" if discovery else "canonical")
+        assert {k: env_map.get(k) for k in settings} == settings
+        raise Observed
+
+    monkeypatch.setattr(cert, "_run_local_game", inspect)
+    with pytest.raises(Observed):
+        test_live_unrevealed_water_invariance(monkeypatch)
