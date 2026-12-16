@@ -2410,6 +2410,20 @@ def check_bounded_pbrs() -> Dict[str, Any]:
     return {"ok": not reasons, "reasons": reasons, "discounted_offsets": offsets.tolist()}
 
 
+def check_map_collapse_routing() -> Dict[str, Any]:
+    """Replay the capital-loss counts of the arb1285 Immortal control."""
+    rows = [
+        dict(map=name, cap_lost=i < losses, combat_kd_ratio=.643,
+             shaping_score=float(i >= losses), official_win=False)
+        for name, losses in (("Pangaea", 8), ("Continents", 10), ("Archipelago", 3))
+        for i in range(12)
+    ]
+    result = fc_eval.compute_reward_quality_and_routing(rows)
+    ok = ("map_specific_collapse" in result["triggered_audits"]
+          and result["recommended_track"] == "tactical_combat")
+    return {"ok": ok, "reasons": [] if ok else ["Missed non-Pangaea capital collapse"]}
+
+
 def run_gate(
     *,
     engine_profile: str = "v26_space_conv_r6",
@@ -2424,6 +2438,7 @@ def run_gate(
         "shard_metadata_pairing": check_shard_metadata_pairing(),
         "es_receipts": check_es_receipts(),
         "credit_boundaries": check_credit_boundaries(),
+        "map_collapse_routing": check_map_collapse_routing(),
         "bounded_pbrs": check_bounded_pbrs(),
         "macro_behavior_replay": check_macro_behavior_replay(),
         "online_partitions": check_online_partitions(),

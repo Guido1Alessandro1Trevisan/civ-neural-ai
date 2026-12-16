@@ -783,3 +783,22 @@ def test_bug340_bug341_counterfactual_integrity_and_fleet_100p_min(tmp_path) -> 
     )
     assert out["promotion_gate"]["verdict"] == "NO-PROMOTE"
     assert out["promotion_gate"]["checks"]["min_paired_games"] == 100
+
+
+@pytest.mark.parametrize(("anomaly", "track"), [
+    ("infra_friction", "infra_debug"),
+    ("economy_drift", "methodology_research_audit"),
+    ("funnel_cliff", "endgame_conversion"),
+])
+def test_isolated_anomaly_prevents_scale_up(anomaly, track):
+    rows = [_make_row(seed=i, map_name="Continents", bankrupt_turns=20) for i in range(6)]
+    history = []
+    if anomaly == "infra_friction":
+        rows[0]["rc"] = 1
+    elif anomaly == "economy_drift":
+        history = [{"difficulty": "king", "mean_bankrupt_turns": 5}]
+    else:
+        rows[0]["ss_parts_picked"] = 6
+    result = fc_eval.compute_reward_quality_and_routing(rows, ledger_history=history)
+    assert result["triggered_audits"] == [anomaly]
+    assert result["recommended_track"] == track

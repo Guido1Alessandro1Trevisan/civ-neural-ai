@@ -4596,3 +4596,23 @@ def test_collector_cap_and_gap_preserve_terminal_credit():
     kept = bnw_rl.cap_collection_episodes(rows + [dict(r, episode_id=2) for r in rows], 5, np.random.default_rng(1))
     assert [r["done"] for r in kept] == [False, False, True]
     assert len({r["episode_id"] for r in kept}) == 1
+
+
+@pytest.mark.parametrize("map_name", ["Continents", "Archipelago"])
+def test_map_collapse_blocks_scaling_even_with_healthy_pooled_combat(map_name):
+    import fc_eval
+
+    rows = [
+        dict(map=m, cap_lost=i < losses, combat_kd_ratio=.8,
+             shaping_score=float(i >= losses), official_win=False)
+        for m, losses in (("Pangaea", 6), (map_name, 9))
+        for i in range(12)
+    ]
+    result = fc_eval.compute_reward_quality_and_routing(rows)
+    assert result["triggered_audits"] == ["map_specific_collapse"]
+    assert result["recommended_track"] == "tactical_combat"
+    halted = fc_eval.compute_reward_quality_and_routing(rows, circuit_breaker_tripped=True)
+    assert halted["recommended_track"] == "methodology_research_audit"
+    rows[-4]["cap_lost"] = False
+    rows[-4]["shaping_score"] = 1.
+    assert fc_eval.compute_reward_quality_and_routing(rows)["recommended_track"] == "scale_up"

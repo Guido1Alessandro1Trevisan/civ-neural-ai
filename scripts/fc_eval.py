@@ -4069,12 +4069,17 @@ def compute_reward_quality_and_routing(
         for flag in ("shaping_cap_saturation", "low_shaping_auc", "two_flat_waves", "circuit_breaker_tripped")
     ):
         recommended_track = "methodology_research_audit"
-    elif (combat_kd_mean is not None and combat_kd_mean < 0.60) or (
-        pangaea_cap_lost_frac is not None and pangaea_cap_lost_frac >= 0.75
+    elif (
+        "map_specific_collapse" in triggered_audits
+        or (combat_kd_mean is not None and combat_kd_mean < 0.60)
+        or (pangaea_cap_lost_frac is not None and pangaea_cap_lost_frac >= 0.75)
     ):
         recommended_track = "tactical_combat"
-    elif apollo_count > 0 and (float(ss_parts_added) / float(max(1, apollo_count))) < 0.50:
+    elif "funnel_cliff" in triggered_audits or (apollo_count > 0 and ss_parts_added / apollo_count < 0.50):
         recommended_track = "endgame_conversion"
+    elif triggered_audits:
+        # Playbook §5.3 blocks scaling even when aggregate metrics look healthy.
+        recommended_track = "infra_debug" if infra_error_count else "methodology_research_audit"
     else:
         recommended_track = "scale_up"
 

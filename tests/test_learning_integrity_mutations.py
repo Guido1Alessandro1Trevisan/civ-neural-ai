@@ -2461,3 +2461,16 @@ def test_gate_rejects_collector_credit_loss(monkeypatch: pytest.MonkeyPatch, def
 
         monkeypatch.setattr(gate.bnw_rl, "assign_turn_rewards_to_decisions", no_discount)
     assert not gate.check_credit_boundaries()["ok"]
+
+
+def test_gate_rejects_scale_up_despite_map_collapse(monkeypatch):
+    route = fc_eval.compute_reward_quality_and_routing
+
+    def ignore_map_collapse(*args, **kwargs):
+        result = route(*args, **kwargs)
+        if "map_specific_collapse" in result["triggered_audits"]:
+            result["recommended_track"] = "scale_up"
+        return result
+
+    monkeypatch.setattr(fc_eval, "compute_reward_quality_and_routing", ignore_map_collapse)
+    assert "map_collapse_routing" in gate.run_gate()["failed_checks"]
