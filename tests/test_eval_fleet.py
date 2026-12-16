@@ -635,6 +635,15 @@ def test_bug338_renew_vm_claims_fallback_uses_claims_lock(tmp_path: Path, monkey
 @pytest.mark.parametrize("digest", [
     "7572583055a31b8f3557cef4e84a4a9c8351876cf6cf2fb101af0e0173e90049",
     "cbad3204d7184a8fde60f42c179ad732fb853e59a21069ad87a5963b595a8bc2",
+    "4c8f5892f0d261653e2a598cfeb5889bd3f43d8c7b889ab2b554689b7b6f80f9",
+    "d1b8160da1bcc70993476eda18fafb61ed4e18bd25f1b6608df1cd87089317b1",
+    "15134fcfdf5178f13fa4ef0a46d640d920104c83a7b17cb20c29e8d68ea568f5",
+    "a51ffde0183bd4cf8b8c706fcc6946daccac15eb48459a90da9b07427e5ed040",
+    "5e6b6bad1e4c2a44ccecf3a028e23870454ca5d52f7e9e4780245bfe0232f9e8",
+    "f05de66011f503114197289ef03b1a191637cd7ca5d4d35a012e88d3e1d7331c",
+    "fe4fde6142d13122af108f1d7d355756481c1ec5e8c5c90f5c0de8d4fbf1339a",
+    "8dc3eed2f7093b2baac5322213db952b927102131fd8bc5fd7063d769b04cf40",
+    "97d771ed621af314b6f1c8808b697d11cfd2579b365c5eab7cfdd6e4cbe2a954",
 ])
 def test_quarantined_engine_rejected_before_claims(tmp_path, monkeypatch, digest):
     binary = tmp_path / "renamed-build"

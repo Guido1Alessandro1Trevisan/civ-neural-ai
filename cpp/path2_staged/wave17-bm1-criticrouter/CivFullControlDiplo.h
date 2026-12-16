@@ -1485,9 +1485,10 @@ inline int RunProactiveDiplomacy(CvPlayer& kPlayer, BrainT& brain, AuditT& audit
         }
 
         // 7. DIPLO_PROPOSE_DOF (Declaration of Friendship — unlocks Research Agreements & Defensive Pacts! #11)
+        // The human discussion menu exposes the message cooldown. The rival
+        // decides whether to accept only after the player submits the request.
         if (!bAtWar && !bDoF && !bWeDenRival && !bRivalDenUs &&
-            !pRivalDiplo->IsTooEarlyForDoF(eMyPlayer) &&
-            pRivalDiplo->IsDoFAcceptable(eMyPlayer)) {
+            !pRivalDiplo->IsDoFMessageTooSoon(eMyPlayer)) {
             const float fPrior = 0.65f;
             Candidate cDoF = MakeCandidate(DIPLO_PROPOSE_DOF, iOther, -1, -1, "diplo_propose_dof", fPrior);
             cDoF.feat[0] = 0.85f;

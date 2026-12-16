@@ -1147,3 +1147,56 @@ int main() {
     exe = tmp_path / "count"
     subprocess.run([os.environ.get("CXX", "c++"), "-std=c++14", str(src), "-o", str(exe)], check=True)
     assert subprocess.check_output([exe], text=True).split() == ["1", "1", "2"]
+
+
+@pytest.mark.parametrize("tree", ["policy", "path2_staged/wave17-bm1-criticrouter",
+                                  "path2_staged/wave18-multi-victory"])
+def test_friendship_menu_hides_private_response(tree, tmp_path):
+    """A human may ask before knowing how the rival will respond."""
+    import subprocess
+
+    header = (REPO_ROOT / "cpp" / tree / "CivFullControlDiplo.h").read_text()
+    start = header.index("// 7. DIPLO_PROPOSE_DOF")
+    end = header.index("// 8. DIPLO_PROPOSE_EMBASSY", start)
+    src = tmp_path / "friendship.cpp"
+    src.write_text(r"""
+#include <cstdio>
+#include <vector>
+struct Candidate { float feat[16]; };
+constexpr int DIPLO_PROPOSE_DOF = 7;
+Candidate MakeCandidate(int, int, int, int, const char*, float) { return {}; }
+int reads = 0;
+struct Rival {
+    bool accepts, early, cooldown;
+    bool IsDoFAcceptable(int) { ++reads; return accepts; }
+    bool IsTooEarlyForDoF(int) { ++reads; return early; }
+    bool IsDoFMessageTooSoon(int) { return cooldown; }
+};
+int menu(bool accepts, bool early, bool cooldown=false, bool bAtWar=false,
+         bool bDoF=false, bool bWeDenRival=false, bool bRivalDenUs=false) {
+    Rival rival{accepts, early, cooldown};
+    Rival* pRivalDiplo = &rival;
+    int iOther=1, eMyPlayer=0;
+    auto fillSharedRivalFeats = [](Candidate&) {};
+    std::vector<Candidate> cands;
+""" + header[start:end] + r"""
+    return cands.size();
+}
+int main() {
+    for (bool early : {false,true})
+        for (bool willing : {false,true})
+            std::printf("%d ", menu(willing, early));
+    std::printf("%d %d %d %d %d ", menu(true,false,true), menu(true,false,false,true),
+        menu(true,false,false,false,true), menu(true,false,false,false,false,true),
+        menu(true,false,false,false,false,false,true));
+    std::printf("%d\n", reads);
+}
+""")
+    exe = tmp_path / "friendship"
+    subprocess.run([os.environ.get("CXX", "c++"), "-std=c++11", str(src), "-o", str(exe)], check=True)
+    values = list(map(int, subprocess.check_output([exe], text=True).split()))
+    assert values[:4] == [1] * 4, f"private response changed the menu {values}"
+    assert values[4:] == [0] * 6
+    code = _strip_cpp_comments(header)
+    assert "IsDoFAcceptable(" not in code and "IsTooEarlyForDoF(" not in code
+    assert "FROM_UI_DIPLO_EVENT_HUMAN_DISCUSSION_WORK_WITH_US" in code
