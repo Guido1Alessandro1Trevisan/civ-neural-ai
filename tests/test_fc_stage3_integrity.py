@@ -1707,3 +1707,47 @@ def test_single_policy_frontier_env_pins_live_replay(tmp_path, monkeypatch):
     assert env["CIV5_FOW_TEST_BINARY"] == str(binary)
     assert _frontier_checkpoint(env) == candidate
     assert not _frontier_ensemble(env)
+
+
+def _settle_stream(food, prod, *, unit_hex=(28, 14), prev_site=None, extra_col=None):
+    """Bug #368: 991022@64 shape — a settle site surfaces right after an own unit moves next to it."""
+    def world(ep, rows):
+        n = len(rows)
+        w = SimpleNamespace(seat=0, turn=55, world_epoch_id=ep, mask=np.ones(n, dtype=np.uint8),
+                            type_id=np.array([t for t, _, _ in rows]), hex_qr=np.array([h for _, h, _ in rows]),
+                            feat=np.zeros((n, 24), dtype=np.float32), map_w=0, wrap_x=False)
+        for i, (_, _, f) in enumerate(rows):
+            for c, v in (f or {}).items():
+                w.feat[i, c] = v
+        return w
+    site = {0: food / 20.0, 1: prod / 15.0, 9: (food + 1.1 * prod + 5.0) / 40.0}
+    if extra_col is not None:
+        site[extra_col] = 1.0
+    w0 = world(1, [(7, (24, 18), None), (9, (29, 14) if prev_site else (40, 40), prev_site)])
+    w1 = world(2, [(7, unit_hex, None), (9, (29, 14), site)])
+    d = SimpleNamespace(seat=0, turn=55, world_epoch_id=1, chosen_idx=1)
+    return SimpleNamespace(worlds=[w0, w1], decisions=[d])
+
+
+@pytest.mark.parametrize("b_food,b_prod,kw,ok", [
+    (9, 5, {}, True),                      # two newly sighted plots swapped grass<->plains
+    (9, 7, {}, False),                     # food appears from nowhere: not a terrain swap
+    (9, 5, {"unit_hex": (10, 10)}, False),  # no own unit near the site to reveal anything
+    (9, 5, {"extra_col": 4}, False),       # fresh-water flag differs: outside the mutation
+])
+def test_settle_site_terrain_reveal_is_explained_only_for_exact_swap(monkeypatch, b_food, b_prod, kw, ok):
+    a = _settle_stream(7, 7, unit_hex=kw.get("unit_hex", (28, 14)))
+    b = _settle_stream(b_food, b_prod, **kw)
+    monkeypatch.setattr(cert, "read_cpp_fct1_stream", lambda p, **k: {"a": a, "b": b}[p])
+    got = cert._classify_mid_turn_reveal("a", "b", 55)
+    assert (got["verdict"] == "LEGIT_REVEAL") == ok, got
+    if ok:
+        assert got["diff_types"] == [9]
+
+
+def test_settle_site_unchanged_in_control_stays_unexplained(monkeypatch):
+    same = {0: 7 / 20.0, 1: 7 / 15.0, 9: (7 + 1.1 * 7 + 5.0) / 40.0}
+    a = _settle_stream(7, 7, prev_site=same)
+    b = _settle_stream(9, 5, prev_site=same)
+    monkeypatch.setattr(cert, "read_cpp_fct1_stream", lambda p, **k: {"a": a, "b": b}[p])
+    assert cert._classify_mid_turn_reveal("a", "b", 55)["verdict"] == "UNEXPLAINED_WORLD_DIFF"

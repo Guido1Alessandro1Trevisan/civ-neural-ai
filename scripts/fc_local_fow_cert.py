@@ -423,6 +423,45 @@ _TOK_EMP, _TOK_OWN_CITY, _TOK_OPP_CIV, _TOK_OWN_UNIT, _TOK_ENEMY_UNIT = 0, 3, 5,
 _MET_DERIVED_EMP_COLS = {21, 22, 23}
 
 
+_TOK_SETTLE = 9
+
+
+def _settle_terrain_reveal(a: Any, b: Any, r: int, prefix: Sequence[Any], own: Sequence[Sequence[int]]) -> bool:
+    """True only for a settle-site token whose newly sighted neighbours carry the probe's
+    grass<->plains swap (Bug #368, 991022@64).
+
+    The terrain mutation touches never-revealed plots only and swaps 1 food for 1 production.
+    Settle tokens sum yields over *visible* adjacent plots, so a mid-turn own-unit move that
+    newly reveals a mutated neighbour legitimately shifts food/prod/score. Fail closed unless:
+    same hex, only cols {0 food/20, 1 prod/15, 9 score/40} differ, the shift conserves
+    food+prod with a non-zero integer swap and the exact score identity (food + 1.1*prod),
+    the site's features are new in this frame (absent or different in the previous same-turn
+    frame of the unmutated run), and an own unit/city stands within 3 hexes of the site.
+    """
+    x, y = tuple(int(v) for v in a.hex_qr[r]), tuple(int(v) for v in b.hex_qr[r])
+    if x != y or not a.mask[r] or not b.mask[r] or int(b.type_id[r]) != _TOK_SETTLE:
+        return False
+    cols = set(int(c) for c in np.flatnonzero(a.feat[r] != b.feat[r]))
+    if not cols or cols - {0, 1, 9}:
+        return False
+    d_food = (float(b.feat[r, 0]) - float(a.feat[r, 0])) * 20.0
+    d_prod = (float(b.feat[r, 1]) - float(a.feat[r, 1])) * 15.0
+    d_score = (float(b.feat[r, 9]) - float(a.feat[r, 9])) * 40.0
+    k = round(d_food)
+    if k == 0 or abs(d_food - k) > 1e-3 or abs(d_food + d_prod) > 1e-3:
+        return False
+    if abs(d_score - (d_food + 1.1 * d_prod)) > 1e-3:
+        return False
+    if not prefix:
+        return False
+    prev = prefix[-1]
+    for j in np.flatnonzero(prev.mask):
+        if (int(prev.type_id[j]) == _TOK_SETTLE and tuple(int(v) for v in prev.hex_qr[j]) == x
+                and np.array_equal(prev.feat[j], a.feat[r])):
+            return False  # Site unchanged in the unmutated run: nothing was newly revealed.
+    return any(_hex_distance(a, x, o) <= 3 for o in own)
+
+
 def _hex_distance(world: Any, a: Sequence[int], b: Sequence[int]) -> int:
     dq, dr = (int(x) - int(y) for x, y in zip(a, b))
     width = int(getattr(world, "map_w", 0)) if getattr(world, "wrap_x", False) else 0
@@ -981,6 +1020,9 @@ def _classify_mid_turn_reveal(f0: Path, f1: Path, turn: int) -> Dict[str, Any]:
             same_hex_swap = (x == y and any(_hex_distance(a, x, o) <= 3 for o in own))
             one_hex_hop = (_hex_distance(a, x, y) == 1 and not (cols - {7}))
             if not (one_hex_hop or same_hex_swap):
+                return reject
+        elif a.type_id[r] == _TOK_SETTLE:
+            if not _settle_terrain_reveal(a, b, int(r), prefix, own):
                 return reject
         else:
             return reject
