@@ -2527,6 +2527,19 @@ def test_gate_rejects_validation_taking_sole_prince_opening(monkeypatch, n_openi
     assert "validation removed or split the sole Prince opening" in gate.check_online_partitions()["reasons"]
 
 
+def test_gate_rejects_unbuffered_default_crn_blend(monkeypatch):
+    original = online_rl.OnlineRLConfig.__post_init__
+
+    def drop_default_hold(self):
+        omitted = self.crn_grpo_weight is None and self.hold_complete_crn_groups is None
+        original(self)
+        if omitted:
+            self.hold_complete_crn_groups = False
+
+    monkeypatch.setattr(online_rl.OnlineRLConfig, "__post_init__", drop_default_hold)
+    assert "default CRN blend and actor buffering disagree" in gate.check_online_partitions()["reasons"]
+
+
 def test_mutation_quota_splits_held_crn_group(monkeypatch):
     original = online_rl.merge_and_validate_npz_shards
 

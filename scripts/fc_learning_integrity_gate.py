@@ -2155,6 +2155,12 @@ def check_online_partitions() -> Dict[str, Any]:
            j["opp_handicap"] == "HANDICAP_DEITY" for j in planned) != 64 or len(planned) != 80:
         reasons.append("non-anchor games must be Deity")
     if bnw_rl is not None:
+        # The default actor must collect whole groups for the learner's
+        # positive CRN blend, even if neither CLI override was supplied.
+        cfg = online_rl.OnlineRLConfig(lineage_id="gate_crn", actor_mode="stream", group_k=4)
+        if (cfg.crn_grpo_weight != bnw_rl.DEFAULT_CRN_GRPO_WEIGHT
+                or not cfg.hold_complete_crn_groups):
+            reasons.append("default CRN blend and actor buffering disagree")
         # A capped batch can contain only one Prince opening, with all wins.
         for openings in (8, 11):  # One validation slot or four.
             seeds = np.repeat(np.arange(openings), 48)

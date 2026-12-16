@@ -3997,6 +3997,42 @@ def test_critic_free_crn_grpo_weight_and_vf_coef_wiring(tmp_path: Path) -> None:
     assert "--crn-grpo-weight" in cmd and cmd[cmd.index("--crn-grpo-weight") + 1] == "1"
 
 
+@pytest.mark.parametrize("flags, expected", [
+    ([], True),
+    (["--crn-grpo-weight", "0"], False),
+    (["--crn-grpo-weight", ".6"], True),
+    (["--no-hold-complete-crn-groups"], False),
+    (["--crn-grpo-weight", "0", "--hold-complete-crn-groups"], True),
+    (["--group-k", "1"], False),
+])
+def test_stream_buffer_matches_learner_default(flags, expected, tmp_path, monkeypatch):
+    args = online_rl.build_arg_parser().parse_args(
+        ["plan", "--lineage-id", "crn_defaults", "--actor-mode", "stream", *flags]
+    )
+    cfg = online_rl._config_from_args(args)
+    cmd = online_rl.build_gpu_learner_command(
+        init_cvfc=tmp_path / "in.cvfc", anchor_cvfc=tmp_path / "ref.cvfc",
+        rl_batch=str(tmp_path / "batch.npz"), out_cvfc=tmp_path / "out.cvfc",
+        metrics_json=tmp_path / "metrics.json", crn_grpo_weight=cfg.crn_grpo_weight,
+    )
+    # Exercise the real learner parser without loading a model or starting training.
+    monkeypatch.setattr(bnw_rl, "cmd_train", lambda parsed: parsed)
+    learner = bnw_rl.main(cmd[2:])
+    assert learner.crn_grpo
+    assert learner.crn_grpo_weight == (
+        bnw_rl.DEFAULT_CRN_GRPO_WEIGHT if args.crn_grpo_weight is None else args.crn_grpo_weight
+    )
+    assert cfg.hold_complete_crn_groups is expected, learner.crn_grpo_weight
+
+
+def test_fast_backend_does_not_inherit_real_bnw_crn_default():
+    cfg = online_rl.OnlineRLConfig(
+        lineage_id="fast_defaults", actor_mode="stream", trainer_backend="fast_single_process",
+    )
+    assert cfg.crn_grpo_weight is None
+    assert not cfg.hold_complete_crn_groups
+
+
 def test_merged_rl_batch_no_copy_and_exact_relation_staging():
     import fc_real_bnw_rl as trainer
     import torch

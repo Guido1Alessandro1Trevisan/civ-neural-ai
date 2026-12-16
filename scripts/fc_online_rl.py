@@ -6023,6 +6023,10 @@ class OnlineRLConfig:
         )
         self.games_per_vm = max(1, int(self.games_per_vm))
         self.group_k = max(1, int(self.group_k))
+        # Resolve the online default once for both actor buffering and the
+        # learner command. An explicit zero disables the group term.
+        if self.crn_grpo_weight is None and self.trainer_backend == "real_bnw_rl":
+            self.crn_grpo_weight = 0.25
         if self.hold_complete_crn_groups is None:
             self.hold_complete_crn_groups = bool(self.group_k >= 2 and float(self.crn_grpo_weight or 0.0) > 0.0)
         else:
